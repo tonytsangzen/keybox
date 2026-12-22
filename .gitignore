@@ -1,0 +1,28 @@
+# Build outputs
+build/
+web/dist/
+web/node_modules/
+compile_commands.json
+
+# Local caches / logs / temp files
+.cache/
+web/.vite/
+*.log
+*.tmp
+*.swp
+*.orig
+*.rej
+*.bak
+*.tsbuildinfo
+
+# Local runtime data
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
