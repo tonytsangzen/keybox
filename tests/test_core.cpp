@@ -6089,8 +6089,11 @@ void test_mcp_auto_rule() {
         CHECK_THROWS_CODE(mgr.approve_request(rid, {{"auto_approve", true}, {"auto_approve_seconds", 2 * 86400}}), "invalid_input");
         CHECK_THROWS_CODE(mgr.approve_request(rid, {{"auto_approve", true}, {"auto_approve_seconds", 7 * 86400}}), "invalid_input");
         CHECK_EQ(mgr.list_pending_requests()["requests"].size(), static_cast<size_t>(1));
-        json ap = mgr.approve_request(rid, {{"ttl_seconds", 600}, {"auto_approve", true}, {"auto_approve_seconds", 900}});
+        json ap = mgr.approve_request(rid, {{"ttl_seconds", 600}, {"auto_approve", true}, {"auto_approve_seconds", 900},
+                                            {"auto_approve_allow_low_risk", true}, {"auto_approve_allow_high_risk", true}});
         CHECK_EQ(ap["grant"]["auto_approved"].get<bool>(), false);
+        CHECK_EQ(ap["auto_rule"]["allow_low_risk"].get<bool>(), true);
+        CHECK_EQ(ap["auto_rule"]["allow_high_risk"].get<bool>(), true);
         CHECK(ap["auto_rule"].is_object());
         CHECK_EQ(ap["auto_rule"]["client_name"].get<std::string>(), std::string("auto-agent"));
         CHECK_EQ(ap["auto_rule"]["client_version"].get<std::string>(), std::string("1.0"));
@@ -6294,6 +6297,128 @@ void test_mcp_auto_rule() {
         json after_revoke = mcp_create(mgr, {{"client_name", "relock-agent"}, {"client_version", "1.0"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, fp_b);
         CHECK_EQ(after_revoke["status"].get<std::string>(), std::string("pending"));
         mgr.deny_request(after_revoke["request_id"].get<std::string>());
+    }
+
+    // Auto-approval risk filters: low/high switches decide whether matching requests skip the popup.
+    {
+        const std::string fp_filter = "SECRET_FP_FILTER_0003";
+        json seed = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}}, fp_filter);
+        json ap = mgr.approve_request(seed["request_id"].get<std::string>(),
+                                      {{"ttl_seconds", 600}, {"auto_approve", true}, {"auto_approve_seconds", 600},
+                                       {"auto_approve_allow_low_risk", true}, {"auto_approve_allow_high_risk", false}});
+        CHECK_EQ(ap["auto_rule"]["allow_low_risk"].get<bool>(), true);
+        CHECK_EQ(ap["auto_rule"]["allow_high_risk"].get<bool>(), false);
+        const std::string filter_rule_id = ap["auto_rule"]["id"].get<std::string>();
+
+        json low = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, fp_filter);
+        CHECK_EQ(low["status"].get<std::string>(), std::string("approved"));
+        CHECK_EQ(low["auto_approved"].get<bool>(), true);
+        CHECK_EQ(low["auto_approval_risk_level"].get<std::string>(), std::string("low"));
+
+        json med = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 2 * 86400}}, fp_filter);
+        CHECK_EQ(med["status"].get<std::string>(), std::string("pending"));
+        CHECK_EQ(med["auto_approval_blocked_by_filter"].get<bool>(), true);
+        CHECK_EQ(med["auto_approval_risk_level"].get<std::string>(), std::string("medium"));
+        CHECK(med["approval_hint"].get<std::string>().find("中风险") != std::string::npos);
+        mgr.deny_request(med["request_id"].get<std::string>());
+
+        json high = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 7 * 86400}}, fp_filter);
+        CHECK_EQ(high["status"].get<std::string>(), std::string("pending"));
+        CHECK_EQ(high["auto_approval_blocked_by_filter"].get<bool>(), true);
+        CHECK_EQ(high["auto_approval_risk_level"].get<std::string>(), std::string("high"));
+        mgr.deny_request(high["request_id"].get<std::string>());
+
+        // Recreate/update the rule with high-risk allowed and low-risk denied.
+        CHECK_EQ(mgr.revoke_auto_rule(filter_rule_id)["revoked"].get<bool>(), true);
+        json seed2 = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}}, fp_filter);
+        json ap2 = mgr.approve_request(seed2["request_id"].get<std::string>(),
+                                       {{"ttl_seconds", 600}, {"auto_approve", true}, {"auto_approve_seconds", 600},
+                                        {"auto_approve_allow_low_risk", false}, {"auto_approve_allow_high_risk", true}});
+        CHECK_EQ(ap2["auto_rule"]["allow_low_risk"].get<bool>(), false);
+        CHECK_EQ(ap2["auto_rule"]["allow_high_risk"].get<bool>(), true);
+
+        json low2 = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, fp_filter);
+        CHECK_EQ(low2["status"].get<std::string>(), std::string("pending"));
+        CHECK_EQ(low2["auto_approval_blocked_by_filter"].get<bool>(), true);
+        CHECK_EQ(low2["auto_approval_risk_level"].get<std::string>(), std::string("low"));
+        mgr.deny_request(low2["request_id"].get<std::string>());
+
+        json high2 = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 7 * 86400}}, fp_filter);
+        CHECK_EQ(high2["status"].get<std::string>(), std::string("approved"));
+        CHECK_EQ(high2["auto_approved"].get<bool>(), true);
+        CHECK_EQ(high2["duration_seconds"].get<int64_t>(), 86400);
+        CHECK_EQ(high2["auto_approval_risk_level"].get<std::string>(), std::string("high"));
+
+        // Bad switch types are rejected when approving.
+        json inv = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, fp_filter);
+        CHECK_EQ(inv["status"].get<std::string>(), std::string("pending"));
+        CHECK_THROWS_CODE(mgr.approve_request(inv["request_id"].get<std::string>(),
+                                              {{"auto_approve", true}, {"auto_approve_seconds", 600},
+                                               {"auto_approve_allow_high_risk", "yes"}}),
+                          "invalid_input");
+        CHECK_THROWS_CODE(mgr.approve_request(inv["request_id"].get<std::string>(),
+                                              {{"auto_approve", true}, {"auto_approve_seconds", 600},
+                                               {"auto_approve_allow_low_risk", 1}}),
+                          "invalid_input");
+        mgr.deny_request(inv["request_id"].get<std::string>());
+        mgr.revoke_all();
+    }
+
+    // Queue cleanup: creating/updating an auto rule automatically approves matching queued requests.
+    {
+        const std::string fp_queue = "SECRET_FP_QUEUE_0004";
+        auto mk_req = [&](int64_t duration) {
+            return mcp_create(mgr, {{"client_name", "queue-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", duration}}, fp_queue);
+        };
+        json a = mk_req(600);
+        json b = mk_req(300);
+        CHECK_EQ(a["status"].get<std::string>(), std::string("pending"));
+        CHECK_EQ(b["status"].get<std::string>(), std::string("pending"));
+        CHECK_EQ(mgr.list_pending_requests()["requests"].size(), static_cast<size_t>(2));
+        json ap_a = mgr.approve_request(a["request_id"].get<std::string>(),
+                                        {{"ttl_seconds", 600}, {"auto_approve", true}, {"auto_approve_seconds", 600},
+                                         {"auto_approve_allow_low_risk", true}, {"auto_approve_allow_high_risk", false}});
+        CHECK_EQ(ap_a["auto_approved_queued"].get<int>(), 1);
+        CHECK(mgr.list_pending_requests()["requests"].empty());
+        json poll_b = mgr.poll_auth_request(b["request_id"].get<std::string>(), b["poll_secret"].get<std::string>());
+        CHECK_EQ(poll_b["status"].get<std::string>(), std::string("approved"));
+        CHECK(poll_b["token"].get<std::string>().rfind("kmcp_", 0) == 0);
+        CHECK_EQ(mgr.handle_rpc(poll_b["token"].get<std::string>(), {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "ping"}}).http_status, 200);
+
+        // Queued requests blocked by the current filter stay pending until a rule update allows them.
+        json c = mk_req(7 * 86400);
+        json d = mk_req(7 * 86400);
+        CHECK_EQ(c["status"].get<std::string>(), std::string("pending"));
+        CHECK_EQ(d["status"].get<std::string>(), std::string("pending"));
+        CHECK_EQ(c["auto_approval_blocked_by_filter"].get<bool>(), true);
+        CHECK_EQ(d["auto_approval_blocked_by_filter"].get<bool>(), true);
+        CHECK_EQ(mgr.list_pending_requests()["requests"].size(), static_cast<size_t>(2));
+        json ap_c = mgr.approve_request(c["request_id"].get<std::string>(),
+                                        {{"ttl_seconds", 600}, {"auto_approve", true}, {"auto_approve_seconds", 600},
+                                         {"auto_approve_allow_low_risk", true}, {"auto_approve_allow_high_risk", true}});
+        CHECK_EQ(ap_c["auto_approved_queued"].get<int>(), 1);
+        CHECK(mgr.list_pending_requests()["requests"].empty());
+        json poll_d = mgr.poll_auth_request(d["request_id"].get<std::string>(), d["poll_secret"].get<std::string>());
+        CHECK_EQ(poll_d["status"].get<std::string>(), std::string("approved"));
+        CHECK(poll_d["token"].get<std::string>().rfind("kmcp_", 0) == 0);
+        CHECK_EQ(poll_d["duration_seconds"].get<int64_t>(), 7 * 86400);
+        mgr.revoke_all();
+    }
+
+    // Manual approval/denial without an auto rule must not clear other queued requests.
+    {
+        const std::string fp_queue2 = "SECRET_FP_QUEUE_0005";
+        json x = mcp_create(mgr, {{"client_name", "queue-manual"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}}, fp_queue2);
+        json y = mcp_create(mgr, {{"client_name", "queue-manual"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}}, fp_queue2);
+        CHECK_EQ(mgr.list_pending_requests()["requests"].size(), static_cast<size_t>(2));
+        json ap_x = mgr.approve_request(x["request_id"].get<std::string>(), {{"ttl_seconds", 600}});
+        CHECK_EQ(ap_x["auto_approved_queued"].get<int>(), 0);
+        CHECK_EQ(mgr.list_pending_requests()["requests"].size(), static_cast<size_t>(1));
+        json poll_y = mgr.poll_auth_request(y["request_id"].get<std::string>(), y["poll_secret"].get<std::string>());
+        CHECK_EQ(poll_y["status"].get<std::string>(), std::string("pending"));
+        mgr.deny_request(y["request_id"].get<std::string>());
+        CHECK(mgr.list_pending_requests()["requests"].empty());
+        mgr.revoke_all();
     }
 
     // Audit records auto rule create / auto approve / rule revoke without fingerprints or tokens.
@@ -7723,6 +7848,48 @@ void test_ai_config_chat_review() {
     }
     CHECK(found_pending_ai);
     mgr.deny_request(second["request_id"].get<std::string>());
+
+    // AI participates in auto-approval risk filtering: verdict warn escalates a low static risk to medium,
+    // which the default low-only filter rejects (pending with filter-blocked reason, not silent approval).
+    server.push_response("{\"verdict\":\"warn\",\"risk_level\":\"low\",\"summary\":\"AI 提醒需注意\",\"reasons\":[\"轻微副作用\"]}");
+    json warn_req = mcp_create(mgr, {{"client_name", "ai-mcp-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}},
+                             "AI_MCP_FP_MARK_0001");
+    CHECK_EQ(warn_req["status"].get<std::string>(), std::string("pending"));
+    CHECK_EQ(warn_req["auto_approved"].get<bool>(), false);
+    CHECK_EQ(warn_req["auto_approval_blocked_by_ai"].get<bool>(), false);
+    CHECK_EQ(warn_req["auto_approval_blocked_by_filter"].get<bool>(), true);
+    CHECK_EQ(warn_req["auto_approval_risk_level"].get<std::string>(), std::string("medium"));
+    CHECK_EQ(warn_req["ai_review"]["verdict"].get<std::string>(), std::string("warn"));
+    mgr.deny_request(warn_req["request_id"].get<std::string>());
+
+    // High-risk auto-approval switch: AI block/high escalates risk to high and is allowed when the
+    // rule explicitly enables high-risk auto approval; AI review error remains a hard fail-closed block.
+    const std::string ai_rule_id = approved["auto_rule"]["id"].get<std::string>();
+    CHECK_EQ(mgr.revoke_auto_rule(ai_rule_id)["revoked"].get<bool>(), true);
+    server.push_response("{\"verdict\":\"block\",\"risk_level\":\"high\",\"summary\":\"高风险\",\"reasons\":[\"高风险命令\"]}");
+    json high_seed = mcp_create(mgr, {{"client_name", "ai-mcp-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}},
+                             "AI_MCP_FP_MARK_0001");
+    CHECK_EQ(high_seed["status"].get<std::string>(), std::string("pending"));
+    json high_approved = mgr.approve_request(high_seed["request_id"].get<std::string>(),
+                                             {{"ttl_seconds", 600}, {"auto_approve", true}, {"auto_approve_seconds", 600},
+                                              {"auto_approve_allow_low_risk", true}, {"auto_approve_allow_high_risk", true}});
+    CHECK_EQ(high_approved["auto_rule"]["allow_high_risk"].get<bool>(), true);
+    server.push_response("{\"verdict\":\"block\",\"risk_level\":\"high\",\"summary\":\"高风险\",\"reasons\":[\"高风险命令\"]}");
+    json high_auto = mcp_create(mgr, {{"client_name", "ai-mcp-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}},
+                             "AI_MCP_FP_MARK_0001");
+    CHECK_EQ(high_auto["status"].get<std::string>(), std::string("approved"));
+    CHECK_EQ(high_auto["auto_approved"].get<bool>(), true);
+    CHECK_EQ(high_auto["auto_approval_risk_level"].get<std::string>(), std::string("high"));
+    CHECK(high_auto["token"].get<std::string>().rfind("kmcp_", 0) == 0);
+    CHECK_EQ(high_auto["ai_review"]["verdict"].get<std::string>(), std::string("block"));
+    server.push_response("not-json-review-response");
+    json err_req = mcp_create(mgr, {{"client_name", "ai-mcp-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}},
+                              "AI_MCP_FP_MARK_0001");
+    CHECK_EQ(err_req["status"].get<std::string>(), std::string("pending"));
+    CHECK_EQ(err_req["auto_approved"].get<bool>(), false);
+    CHECK_EQ(err_req["auto_approval_blocked_by_ai"].get<bool>(), true);
+    CHECK_EQ(err_req["ai_review"]["status"].get<std::string>(), std::string("error"));
+    mgr.deny_request(err_req["request_id"].get<std::string>());
     mgr.revoke_all();
     mgr.shutdown();
     ssh.shutdown();

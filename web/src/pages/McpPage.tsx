@@ -61,6 +61,10 @@ export function McpPage({ now, onRefresh }: Props) {
   const [ruleRevokeBusy, setRuleRevokeBusy] = useState(false);
   const [pendingTtl, setPendingTtl] = useState<Record<string, string>>({});
   const [pendingBusy, setPendingBusy] = useState<string | null>(null);
+  const [pendingAuto, setPendingAuto] = useState<Record<string, boolean>>({});
+  const [pendingAutoTtl, setPendingAutoTtl] = useState<Record<string, string>>({});
+  const [pendingAutoLow, setPendingAutoLow] = useState<Record<string, boolean>>({});
+  const [pendingAutoHigh, setPendingAutoHigh] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
@@ -156,15 +160,32 @@ export function McpPage({ now, onRefresh }: Props) {
   const approvePending = async (req: McpAuthRequest) => {
     if (pendingBusy) return;
     const ttlSeconds = Number(pendingTtl[req.id] ?? (req.duration_seconds || 3600));
+    const autoApprove = pendingAuto[req.id] ?? false;
+    const autoRuleTtl = Number(pendingAutoTtl[req.id] ?? '3600');
+    const autoLowRisk = pendingAutoLow[req.id] ?? true;
+    const autoHighRisk = pendingAutoHigh[req.id] ?? false;
     setPendingBusy(req.id);
     setPending((prev) => prev.filter((r) => r.id !== req.id));
     try {
-      const res = await api.approveMcpRequest(req.id, { ttl_seconds: ttlSeconds });
+      const res = await api.approveMcpRequest(req.id, {
+        ttl_seconds: ttlSeconds,
+        ...(autoApprove
+          ? {
+              auto_approve: true,
+              auto_approve_seconds: autoRuleTtl,
+              auto_approve_allow_low_risk: autoLowRisk,
+              auto_approve_allow_high_risk: autoHighRisk,
+            }
+          : {}),
+      });
       const count = res.grant.commands?.length ?? req.commands.length;
+      const autoNote = res.auto_rule
+        ? `；已开启同指纹自动授权 ${formatTtl(res.auto_rule.expires_at - res.auto_rule.created_at)}（低风险=${autoLowRisk ? '允许' : '拒绝'}，高风险=${autoHighRisk ? '允许' : '拒绝'}）`
+        : '';
       toast({
         kind: 'success',
         title: '已授权 MCP 客户端',
-        message: `${res.grant.client_name} 获批 ${count} 条命令，令牌有效期 ${formatTtl(ttlSeconds)}`,
+        message: `${res.grant.client_name} 获批 ${count} 条命令，令牌有效期 ${formatTtl(ttlSeconds)}${autoNote}`,
       });
       window.dispatchEvent(new Event('keymaker:mcp-changed'));
       await load(true);
@@ -243,8 +264,7 @@ export function McpPage({ now, onRefresh }: Props) {
         <div>
           <strong>面向 Agent 的受控操作接口（MCP · Streamable HTTP）</strong>
           <p>
-            Agent 通过本机 <code>{endpoint || 'http://127.0.0.1:&lt;port&gt;/mcp'}</code> 发起授权请求，必须携带<strong>明确的命令列表</strong>（<code>commands</code>）、<strong>授权时长</strong>（<code>duration_seconds</code>）与<strong>请求者指纹</strong>（<code>fingerprint</code>）；Keymaker 弹窗逐条展示命令与请求时长，由你确认后发放临时令牌。原始指纹不显示、不公开、不落盘，仅保存不可逆摘要用于跨重启匹配；审批记录与令牌加密保存在本机数据库，可跨重启复用，按指纹自动授权最长 24 小时。
-            Agent 只能执行已批准命令列表中的具体命令，并通过 Keymaker 托管凭据访问 SSH 主机与 kubectl，全程不接触 SSH 私钥、密钥口令、主机密码或 kubeconfig 正文。
+            Agent 使用本机 <code>{endpoint || 'http://127.0.0.1:&lt;port&gt;/mcp'}</code> 的临时令牌访问 MCP。授权请求必须提供命令列表（<code>commands</code>）、授权时长（<code>duration_seconds</code>）与请求者指纹（<code>fingerprint</code>）；指纹仅保存不可逆摘要，不显示、不落盘。Agent 只能执行已批准命令，且不会接触密钥、密码或 kubeconfig 正文。
           </p>
         </div>
       </div>
@@ -259,7 +279,7 @@ export function McpPage({ now, onRefresh }: Props) {
             </span>
             <div>
               <h3>接入信息</h3>
-              <div className="mcp-card-sub">独立固定端口（默认 17321，可用 --mcp-port 或 KEYMAKER_MCP_PORT 修改），重启后端点保持不变；仅监听 127.0.0.1；授权记录与令牌使用保险库密钥加密保存在本机数据库，可跨重启复用，锁定保险库或撤销后失效（待处理请求仅保存在内存）。</div>
+              <div className="mcp-card-sub">固定端口（默认 17321，可用 --mcp-port 或 KEYMAKER_MCP_PORT 修改），仅监听 127.0.0.1；授权记录与令牌加密持久化，锁定保险库或撤销后失效。</div>
             </div>
           </div>
           {loading && !info ? (
@@ -363,8 +383,8 @@ export function McpPage({ now, onRefresh }: Props) {
             <h3>待处理授权请求</h3>
             <div className="mcp-card-sub">
               {pending.length > 0
-                ? `${pending.length} 个 MCP 客户端正在等待授权；即使授权弹窗被关闭，也可以在这里继续允许或拒绝。`
-                : '当前没有待处理的 MCP 授权请求；新的请求会以全局弹窗提示，也可在这里查看和处理。'}
+                ? `${pending.length} 个请求等待授权；请核对命令、风险提示与 AI 预审核后处理。`
+                : '暂无待处理请求；新请求会在应用内弹窗并在此显示。'}
             </div>
           </div>
           {pending.length > 0 && <span className="mcp-pending-count">{pending.length}</span>}
@@ -381,6 +401,10 @@ export function McpPage({ now, onRefresh }: Props) {
               const opts = mcpTtlOptions(req.duration_seconds || 3600);
               const busy = pendingBusy === req.id;
               const risk = req.risk;
+              const autoApprove = pendingAuto[req.id] ?? false;
+              const autoRuleTtl = pendingAutoTtl[req.id] ?? '3600';
+              const autoLowRisk = pendingAutoLow[req.id] ?? true;
+              const autoHighRisk = pendingAutoHigh[req.id] ?? false;
               return (
                 <article
                   key={req.id}
@@ -407,6 +431,65 @@ export function McpPage({ now, onRefresh }: Props) {
                     <div className="mcp-grant-commands-label">请求命令列表（{req.commands.length} 条）</div>
                     <McpCommandList commands={req.commands} compact riskReasons={risk?.reasons} />
                   </div>
+                  <details className="mcp-pending-auto">
+                    <summary>
+                      <Zap size={12} /> 指纹自动授权规则（可选）
+                    </summary>
+                    <div className="mcp-pending-auto-body">
+                      <label className="mcp-pending-auto-check">
+                        <input
+                          type="checkbox"
+                          className="check-input"
+                          checked={autoApprove}
+                          onChange={(e) => setPendingAuto((prev) => ({ ...prev, [req.id]: e.target.checked }))}
+                          disabled={busy}
+                        />
+                        <span>允许后，在有效期内按请求者指纹自动授权后续申请（最长 24 小时）</span>
+                      </label>
+                      {autoApprove && (
+                        <>
+                          <div className="mcp-pending-auto-row">
+                            <label>
+                              <span>规则有效期</span>
+                              <select
+                                className="input input-sm"
+                                value={autoRuleTtl}
+                                onChange={(e) => setPendingAutoTtl((prev) => ({ ...prev, [req.id]: e.target.value }))}
+                                disabled={busy}
+                                aria-label={`${req.client_name} 自动授权规则有效期`}
+                              >
+                                <option value="900">15 分钟</option>
+                                <option value="3600">1 小时</option>
+                                <option value="14400">4 小时</option>
+                                <option value="86400">24 小时</option>
+                              </select>
+                            </label>
+                            <label className="mcp-pending-auto-switch">
+                              <input
+                                type="checkbox"
+                                checked={autoLowRisk}
+                                onChange={(e) => setPendingAutoLow((prev) => ({ ...prev, [req.id]: e.target.checked }))}
+                                disabled={busy}
+                              />
+                              低风险
+                            </label>
+                            <label className="mcp-pending-auto-switch">
+                              <input
+                                type="checkbox"
+                                checked={autoHighRisk}
+                                onChange={(e) => setPendingAutoHigh((prev) => ({ ...prev, [req.id]: e.target.checked }))}
+                                disabled={busy}
+                              />
+                              高风险（含需注意）
+                            </label>
+                          </div>
+                          <div className="mcp-pending-auto-note">
+                            按风险过滤器自动批准；启用 AI 时其风险等级参与决策，AI 审核失败则暂停自动授权。
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </details>
                   <div className="mcp-pending-actions">
                     <label className="mcp-pending-ttl">
                       <span>授权有效期</span>
@@ -449,8 +532,8 @@ export function McpPage({ now, onRefresh }: Props) {
             <h3>请求者指纹自动授权规则</h3>
             <div className="mcp-card-sub">
               {autoRules.length > 0
-                ? `${autoRules.length} 条规则生效中：有效期内（最长 24 小时）携带同一请求者指纹的后续授权申请会自动批准，无需再次弹窗；仅保存不可逆指纹摘要用于跨重启匹配，原始指纹不显示、不公开、不落盘。`
-                : '没有开启自动授权规则；授权时在弹窗中勾选「在有效期内按请求者指纹自动授权后续申请」可创建规则（最长 24 小时，规则加密持久化可跨重启复用，原始指纹不显示、不落盘）。'}
+                ? `${autoRules.length} 条规则生效中（最长 24 小时）：按低风险 / 高风险过滤器与 AI 预审核自动批准同指纹请求，仅保存不可逆指纹摘要。`
+                : '暂无自动授权规则；授权时可勾选按请求者指纹自动授权并设置风险过滤器。'}
             </div>
           </div>
           {autoRules.length > 0 && <span className="mcp-pending-count">{autoRules.length}</span>}
@@ -470,6 +553,8 @@ export function McpPage({ now, onRefresh }: Props) {
                       <strong>{rule.client_name}</strong>
                       {rule.client_version && <span className="mcp-grant-ver">v{rule.client_version}</span>}
                       <span className="mcp-auto-tag">自动授权</span>
+                      <span className="mcp-auto-filter-tag">低风险：{rule.allow_low_risk !== false ? '允许' : '拒绝'}</span>
+                      <span className="mcp-auto-filter-tag">高风险：{rule.allow_high_risk ? '允许' : '拒绝'}</span>
                     </div>
                     <span className="mcp-pending-expire">
                       <Clock size={12} /> 剩余 <strong className="mono">{formatCountdown(remaining)}</strong> · 到期{' '}
@@ -477,7 +562,7 @@ export function McpPage({ now, onRefresh }: Props) {
                     </span>
                   </div>
                   <div className="mcp-pending-actions">
-                    <span className="mcp-auto-rule-note">有效期内携带同一请求者指纹的后续授权申请将自动批准（命令列表以新申请为准；摘要持久化跨重启复用，原始指纹不显示、不落盘）</span>
+                    <span className="mcp-auto-rule-note">过滤：低风险{rule.allow_low_risk !== false ? '允许' : '拒绝'} · 高风险（含需注意）{rule.allow_high_risk ? '允许' : '拒绝'}；启用 AI 时 AI 结论参与决策（审核失败暂停自动授权）；摘要持久化跨重启复用。</span>
                     <div className="mcp-pending-buttons">
                       <button type="button" className="btn btn-secondary btn-sm" onClick={() => setRevokingRule(rule)} disabled={ruleRevokeBusy}>
                         <Trash2 size={14} /> 撤销规则

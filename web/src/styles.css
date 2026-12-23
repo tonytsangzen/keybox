@@ -10942,3 +10942,132 @@ code.deploy-preview-value {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* MCP auto-approval risk filters */
+.mcp-auto-risk-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 8px 0 2px;
+}
+
+.mcp-auto-filter-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 9px;
+  background: var(--paper-0);
+  cursor: pointer;
+}
+
+.mcp-auto-filter-option > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mcp-auto-filter-option strong {
+  font-size: 12.5px;
+  color: var(--ink-800);
+}
+
+.mcp-auto-filter-option em {
+  font-style: normal;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink-500);
+}
+
+.mcp-auto-filter-summary {
+  margin-top: 7px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink-500);
+}
+
+.mcp-auto-filter-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #1d4e89;
+  background: #e8f1fb;
+  border: 1px solid #c3d9f2;
+}
+
+.mcp-pending-auto {
+  margin-top: 9px;
+  border: 1px solid var(--line-soft);
+  border-radius: 9px;
+  background: var(--paper-0);
+  padding: 7px 10px;
+}
+
+.mcp-pending-auto > summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink-600);
+  list-style: none;
+}
+
+.mcp-pending-auto > summary::-webkit-details-marker {
+  display: none;
+}
+
+.mcp-pending-auto-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.mcp-pending-auto-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-700);
+  cursor: pointer;
+}
+
+.mcp-pending-auto-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  font-size: 11.5px;
+  color: var(--ink-600);
+}
+
+.mcp-pending-auto-row > label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.mcp-pending-auto-row select {
+  height: 28px;
+  min-width: 110px;
+}
+
+.mcp-pending-auto-switch {
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.mcp-pending-auto-note {
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--ink-500);
+}

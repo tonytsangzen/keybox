@@ -25,8 +25,11 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
   const [dismissedIds, setDismissedIds] = useState<Set<string>>(new Set());
   const [ttl, setTtl] = useState('3600');
   const [autoApprove, setAutoApprove] = useState(false);
+  const [autoLowRisk, setAutoLowRisk] = useState(true);
+  const [autoHighRisk, setAutoHighRisk] = useState(false);
   const [autoTtl, setAutoTtl] = useState('3600');
   const [busy, setBusy] = useState<'approve' | 'deny' | null>(null);
+  const [syncingQueue, setSyncingQueue] = useState(false);
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const reqIdRef = useRef<string | null>(null);
   const busyRef = useRef(busy);
@@ -43,8 +46,9 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
     pendingNotifyRef.current?.(list.length);
   }, []);
 
-  const poll = useCallback(async () => {
+  const poll = useCallback(async (force = false) => {
     if (!unlocked) return;
+    if (!force && busyRef.current) return;
     try {
       const res = await api.listMcpRequests();
       applyRequests(res.requests.filter((r) => !handledRef.current.has(r.id)));
@@ -86,7 +90,9 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
   }, []);
 
   const visibleRequests = requests.filter((r) => !dismissedIds.has(r.id));
-  const current = visibleRequests[0] ?? null;
+  // While an approval/denial is syncing, keep the remaining queue in memory but do not advance the popup
+  // until the latest server pending list (after re-evaluating same-fingerprint auto rules) is fetched.
+  const current = syncingQueue ? null : visibleRequests[0] ?? null;
   const currentId = current?.id ?? null;
   const requested = current?.duration_seconds ?? 3600;
 
@@ -96,6 +102,8 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
       const reqDuration = Number.isInteger(requested) && requested >= 60 && requested <= 7 * 86400 ? requested : 3600;
       setTtl(String(reqDuration));
       setAutoApprove(false);
+      setAutoLowRisk(true);
+      setAutoHighRisk(false);
       setAutoTtl('3600');
     }
     if (!currentId) reqIdRef.current = null;
@@ -105,6 +113,7 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
     handledRef.current.add(id);
     if (handledRef.current.size > 200) handledRef.current.clear();
     handledRef.current.add(id);
+    // Keep other queued requests; they are re-filtered against the latest server state after this action.
     applyRequests(requestsRef.current.filter((r) => r.id !== id));
   };
 
@@ -129,32 +138,44 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
     if (!current || busy) return;
     const target = current;
     const ttlSeconds = Number(ttl);
+    busyRef.current = 'approve';
     setBusy('approve');
-    // Close the authorization window right away; API errors are reported via toast and re-sync.
+    setSyncingQueue(true);
+    // Close only the current popup; keep the remaining queue until the latest server state is fetched.
     closeImmediately(target.id);
     try {
       const res = await api.approveMcpRequest(target.id, {
         ttl_seconds: ttlSeconds,
-        ...(autoApprove ? { auto_approve: true, auto_approve_seconds: Number(autoTtl) } : {}),
+        ...(autoApprove
+          ? {
+              auto_approve: true,
+              auto_approve_seconds: Number(autoTtl),
+              auto_approve_allow_low_risk: autoLowRisk,
+              auto_approve_allow_high_risk: autoHighRisk,
+            }
+          : {}),
       });
       const count = res.grant.commands?.length ?? target.commands.length;
       const autoNote = res.auto_rule
-        ? `；已在 ${formatTtl(res.auto_rule.expires_at - res.auto_rule.created_at)} 内对同一请求者指纹自动授权后续申请`
+        ? `；已在 ${formatTtl(res.auto_rule.expires_at - res.auto_rule.created_at)} 内按过滤器自动授权同一请求者指纹的后续申请（低风险=${autoLowRisk ? '允许' : '拒绝'}，高风险=${autoHighRisk ? '允许' : '拒绝'}）`
         : '';
+      const queuedNote = res.auto_approved_queued ? `；同指纹排队请求按最新规则自动批准 ${res.auto_approved_queued} 条` : '';
       toast({
         kind: 'success',
         title: '已授权 MCP 客户端',
-        message: `${res.grant.client_name} 获批 ${count} 条命令，令牌有效期 ${formatTtl(ttlSeconds)}${autoNote}`,
+        message: `${res.grant.client_name} 获批 ${count} 条命令，令牌有效期 ${formatTtl(ttlSeconds)}${autoNote}${queuedNote}`,
       });
       onChanged?.();
       window.dispatchEvent(new Event('keymaker:mcp-changed'));
-      void poll();
+      await poll(true);
     } catch (e) {
       handledRef.current.delete(target.id);
       toast({ kind: 'error', title: '授权失败', message: errorText(e, '请重试') });
       window.dispatchEvent(new Event('keymaker:mcp-changed'));
-      void poll();
+      await poll(true);
     } finally {
+      busyRef.current = null;
+      setSyncingQueue(false);
       setBusy(null);
     }
   };
@@ -162,20 +183,24 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
   const deny = async () => {
     if (!current || busy) return;
     const target = current;
+    busyRef.current = 'deny';
     setBusy('deny');
+    setSyncingQueue(true);
     closeImmediately(target.id);
     try {
       await api.denyMcpRequest(target.id);
       toast({ kind: 'info', title: '已拒绝 MCP 授权请求', message: `${target.client_name} 未获得任何访问权限` });
       onChanged?.();
       window.dispatchEvent(new Event('keymaker:mcp-changed'));
-      void poll();
+      await poll(true);
     } catch (e) {
       handledRef.current.delete(target.id);
       toast({ kind: 'error', title: '拒绝失败', message: errorText(e, '请重试') });
       window.dispatchEvent(new Event('keymaker:mcp-changed'));
-      void poll();
+      await poll(true);
     } finally {
+      busyRef.current = null;
+      setSyncingQueue(false);
       setBusy(null);
     }
   };
@@ -255,9 +280,9 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
             disabled={busy !== null}
           />
           <span className="mcp-auto-rule-text">
-            <strong>在有效期内按请求者指纹自动授权后续申请（最长 24 小时）</strong>
+            <strong>按请求者指纹自动授权后续申请（最长 24 小时）</strong>
             <span>
-              开启后，携带同一请求者指纹的后续授权申请（客户端名称 / 版本可不同，命令列表以新申请为准）会在有效期内自动批准，无需再次弹窗；原始指纹不显示、不公开、不落盘，仅保存不可逆摘要用于服务端匹配及跨重启复用（授权/规则记录加密保存于本机数据库），自动授权最长 24 小时，可在「MCP 接口」页面随时撤销该规则。
+              同指纹后续申请在有效期内按风险过滤器自动批准；仅保存不可逆指纹摘要，可在「MCP 接口」页面撤销。
             </span>
           </span>
         </label>
@@ -275,14 +300,48 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
                 { value: '86400', label: '24 小时' },
               ]}
             />
+            <div className="mcp-auto-risk-filters">
+              <label className="mcp-auto-filter-option">
+                <input
+                  type="checkbox"
+                  className="check-input"
+                  checked={autoLowRisk}
+                  onChange={(e) => setAutoLowRisk(e.target.checked)}
+                  disabled={busy !== null}
+                />
+                <span>
+                  <strong>允许低风险请求自动授权</strong>
+                  <em>有效风险为低风险时自动批准。</em>
+                </span>
+              </label>
+              <label className="mcp-auto-filter-option">
+                <input
+                  type="checkbox"
+                  className="check-input"
+                  checked={autoHighRisk}
+                  onChange={(e) => setAutoHighRisk(e.target.checked)}
+                  disabled={busy !== null}
+                />
+                <span>
+                  <strong>允许高风险请求自动授权（含中风险 / 需注意）</strong>
+                  <em>允许中 / 高风险自动批准；AI 结论参与风险定级，审核失败仍暂停。</em>
+                </span>
+              </label>
+            </div>
             {hasRisk && (
               <div className="mcp-auto-risk-note" role="alert">
                 <TriangleAlert size={13} />
                 <span>
-                  当前请求包含{risk?.level === 'high' ? '高风险' : '需注意'}操作；按请求者指纹开启自动授权后，同一指纹在有效期内的后续申请（包括类似高风险命令）也会跳过弹窗自动获批，建议谨慎开启或缩短有效窗口。
+                  {autoHighRisk
+                    ? `当前请求包含${risk?.level === 'high' ? '高风险' : '中风险（需注意）'}操作，且已开启高风险自动授权开关；同一指纹在有效期内的类似风险申请会跳过弹窗自动获批，建议谨慎开启或缩短有效窗口。`
+                    : `当前请求包含${risk?.level === 'high' ? '高风险' : '中风险（需注意）'}操作；高风险自动授权开关未开启，同一指纹在有效期内的中 / 高风险申请将继续弹出授权窗口，由你人工确认。`}
                 </span>
               </div>
             )}
+            <div className="mcp-auto-filter-summary">
+              当前过滤器：低风险 {autoLowRisk ? '允许自动授权' : '需人工确认'} · 高风险（含需注意）{autoHighRisk ? '允许自动授权' : '需人工确认'}
+              {current.ai_review?.status === 'ok' ? ' · AI 预审核参与决策' : ''}
+            </div>
           </div>
         )}
 

@@ -166,7 +166,7 @@ export function AiPage() {
                   checked={securityReview}
                   onChange={setSecurityReview}
                   label="启用安全预审核"
-                  description="对 MCP 授权请求、终端助手建议执行的命令进行 AI 安全预审核；高风险结果会要求人工确认，并阻止指纹自动授权直接放行。"
+                  description="对 MCP 授权请求、终端助手建议执行的命令进行 AI 安全预审核；AI 风险等级与结论参与自动授权过滤器决策，审核失败始终暂停自动授权；终端命令非 allow 结果会要求人工确认。"
                   disabled={busy !== null}
                 />
               </div>
@@ -278,7 +278,7 @@ export function AiPage() {
                 <Sparkles size={15} />
                 <div>
                   <strong>安全预审核调用</strong>
-                  <p>MCP 授权请求会附带 AI 预审核结论（建议允许 / 需注意 / 建议阻止与原因）。高风险结果会暂停请求者指纹自动授权并转为人工确认；终端助手建议执行的命令在发送前也会先做 AI 预审核。</p>
+                  <p>MCP 授权请求会附带 AI 预审核结论（建议允许 / 需注意 / 建议阻止与原因）。AI 建议阻止或判定高风险会按高风险管理（需在自动授权规则中开启高风险开关才会自动批准），审核失败始终暂停自动授权；终端助手建议执行的命令在发送前也会先做 AI 预审核。</p>
                 </div>
               </div>
               <div className="ai-info-item">

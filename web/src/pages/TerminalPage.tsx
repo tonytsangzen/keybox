@@ -123,7 +123,7 @@ function TerminalPane({
       fontSize: 13,
       lineHeight: 1.25,
       letterSpacing: 0,
-      scrollback: 6000,
+      scrollback: 3000,
       allowTransparency: false,
       theme: TERM_THEME,
     });

@@ -345,9 +345,15 @@ export const api = {
   listMcpRequests: () => request<{ requests: McpAuthRequest[] }>('GET', '/mcp/requests'),
   approveMcpRequest: (
     id: string,
-    params: { ttl_seconds?: number; auto_approve?: boolean; auto_approve_seconds?: number } = {},
+    params: {
+      ttl_seconds?: number;
+      auto_approve?: boolean;
+      auto_approve_seconds?: number;
+      auto_approve_allow_low_risk?: boolean;
+      auto_approve_allow_high_risk?: boolean;
+    } = {},
   ) =>
-    request<{ grant: McpGrantList['grants'][number]; request: McpAuthRequest; auto_rule?: McpAutoRule | null }>(
+    request<{ grant: McpGrantList['grants'][number]; request: McpAuthRequest; auto_rule?: McpAutoRule | null; auto_approved_queued?: number }>(
       'POST',
       `/mcp/requests/${id}/approve`,
       params,

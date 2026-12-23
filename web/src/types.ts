@@ -568,6 +568,8 @@ export interface McpAutoRule {
   id: string;
   client_name: string;
   client_version: string;
+  allow_low_risk?: boolean;
+  allow_high_risk?: boolean;
   created_at: number;
   expires_at: number;
 }

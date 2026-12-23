@@ -2343,10 +2343,12 @@ async function main() {
     eq(boot.status, 'pending', 'auto rule first request starts pending');
     check(!JSON.stringify(boot).includes(autoFp), 'auth request response never exposes fingerprint');
     eq('fingerprint' in boot, false, 'auth request response has no fingerprint field');
-    const approved = data(await api('POST', `/mcp/requests/${boot.request_id}/approve`, { ttl_seconds: 600, auto_approve: true, auto_approve_seconds: 600 }));
+    const approved = data(await api('POST', `/mcp/requests/${boot.request_id}/approve`, { ttl_seconds: 600, auto_approve: true, auto_approve_seconds: 600, auto_approve_allow_low_risk: true, auto_approve_allow_high_risk: true }));
     check(Boolean(approved.auto_rule && approved.auto_rule.id.startsWith('arule_')), 'approve returns auto rule');
     eq(approved.auto_rule.client_name, autoClient, 'auto rule client name');
     eq(approved.auto_rule.client_version, '1.0', 'auto rule client version');
+    eq(approved.auto_rule.allow_low_risk, true, 'auto rule stores low-risk filter');
+    eq(approved.auto_rule.allow_high_risk, true, 'auto rule stores high-risk filter');
     eq(approved.auto_rule.expires_at - approved.auto_rule.created_at, 600, 'auto rule window matches');
     check(!JSON.stringify(approved).includes(autoFp), 'approve response / rule never expose fingerprint');
     check(!('fingerprint' in approved.auto_rule) && !JSON.stringify(approved.auto_rule).includes('fingerprint'), 'auto rule JSON has no fingerprint field');
@@ -2412,7 +2414,70 @@ async function main() {
     eq(errCode(await api('POST', `/mcp/requests/${valReq.request_id}/approve`, { auto_approve: true, auto_approve_seconds: 86401 })), 'invalid_input', 'auto approve rejects window over 24h');
     eq(errCode(await api('POST', `/mcp/requests/${valReq.request_id}/approve`, { auto_approve: true, auto_approve_seconds: 2 * 86400 })), 'invalid_input', 'auto approve rejects 2-day window');
     eq(errCode(await api('POST', `/mcp/requests/${valReq.request_id}/approve`, { auto_approve: 'yes' })), 'invalid_input', 'auto approve rejects non-boolean');
+    eq(errCode(await api('POST', `/mcp/requests/${valReq.request_id}/approve`, { auto_approve: true, auto_approve_seconds: 600, auto_approve_allow_low_risk: 'yes' })), 'invalid_input', 'auto approve rejects non-boolean low-risk switch');
+    eq(errCode(await api('POST', `/mcp/requests/${valReq.request_id}/approve`, { auto_approve: true, auto_approve_seconds: 600, auto_approve_allow_high_risk: 1 })), 'invalid_input', 'auto approve rejects non-boolean high-risk switch');
     data(await api('POST', `/mcp/requests/${valReq.request_id}/deny`, {}));
+
+    // Auto-approval risk filter switches (low-risk on / high-risk off, then reverse), with AI skipped when disabled.
+    {
+      const filterFp = 'SECRET_AUTO_FILTER_FP_0003';
+      const fSeed = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 600 } }));
+      const fRule = data(await api('POST', `/mcp/requests/${fSeed.request_id}/approve`, { ttl_seconds: 600, auto_approve: true, auto_approve_seconds: 600, auto_approve_allow_low_risk: true, auto_approve_allow_high_risk: false })).auto_rule;
+      eq(fRule.allow_low_risk, true, 'filter rule low-risk switch on');
+      eq(fRule.allow_high_risk, false, 'filter rule high-risk switch off');
+      const fLow = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 300 } }));
+      eq(fLow.status, 'approved', 'low-risk request auto-approved by low-risk switch');
+      eq(fLow.auto_approved, true, 'low-risk auto-approved flag');
+      eq(fLow.auto_approval_risk_level, 'low', 'low-risk auto-approval risk level');
+      const fMed = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 2 * 86400 } }));
+      eq(fMed.status, 'pending', 'medium-risk request not auto-approved when high-risk switch off');
+      eq(fMed.auto_approval_blocked_by_filter, true, 'medium-risk filter block flagged');
+      eq(fMed.auto_approval_risk_level, 'medium', 'medium-risk effective level reported');
+      data(await api('POST', `/mcp/requests/${fMed.request_id}/deny`, {}));
+      const fHigh = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 7 * 86400 } }));
+      eq(fHigh.status, 'pending', 'high-risk request not auto-approved when high-risk switch off');
+      eq(fHigh.auto_approval_blocked_by_filter, true, 'high-risk filter block flagged');
+      eq(fHigh.auto_approval_risk_level, 'high', 'high-risk effective level reported');
+      data(await api('POST', `/mcp/requests/${fHigh.request_id}/deny`, {}));
+      data(await api('DELETE', `/mcp/auto-rules/${fRule.id}`));
+      const fSeed2 = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 600 } }));
+      const fRule2 = data(await api('POST', `/mcp/requests/${fSeed2.request_id}/approve`, { ttl_seconds: 600, auto_approve: true, auto_approve_seconds: 600, auto_approve_allow_low_risk: false, auto_approve_allow_high_risk: true })).auto_rule;
+      eq(fRule2.allow_low_risk, false, 'updated filter rule low-risk switch off');
+      eq(fRule2.allow_high_risk, true, 'updated filter rule high-risk switch on');
+      const fLow2 = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 300 } }));
+      eq(fLow2.status, 'pending', 'low-risk request held when low-risk switch off');
+      eq(fLow2.auto_approval_blocked_by_filter, true, 'low-risk filter block flagged');
+      data(await api('POST', `/mcp/requests/${fLow2.request_id}/deny`, {}));
+      const fHigh2 = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 7 * 86400 } }));
+      eq(fHigh2.status, 'approved', 'high-risk request auto-approved when high-risk switch on');
+      eq(fHigh2.auto_approved, true, 'high-risk auto-approved flag');
+      eq(fHigh2.duration_seconds, 86400, 'high-risk auto-approved TTL capped at 24h');
+      eq(fHigh2.auto_approval_risk_level, 'high', 'high-risk auto-approval risk level');
+      data(await api('DELETE', `/mcp/auto-rules/${fRule2.id}`));
+      for (const g of data(await api('GET', '/mcp/grants')).grants) {
+        if (g.client_name === 'filter-agent') data(await api('DELETE', `/mcp/grants/${g.id}`));
+      }
+    }
+
+    // Queue cleanup: approving with a new auto rule auto-approves queued requests with the same fingerprint.
+    {
+      const qFp = 'SECRET_AUTO_QUEUE_FP_0004';
+      const qA = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'queue-agent', fingerprint: qFp, commands: ['list_hosts'], duration_seconds: 600 } }));
+      const qB = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'queue-agent', fingerprint: qFp, commands: ['list_hosts'], duration_seconds: 300 } }));
+      eq(qA.status, 'pending', 'queue seed request A pending');
+      eq(qB.status, 'pending', 'queue request B pending before rule');
+      eq(data(await api('GET', '/mcp/requests')).requests.filter((r) => r.client_name === 'queue-agent').length, 2, 'two queued requests visible');
+      const qApprove = data(await api('POST', `/mcp/requests/${qA.request_id}/approve`, { ttl_seconds: 600, auto_approve: true, auto_approve_seconds: 600, auto_approve_allow_low_risk: true, auto_approve_allow_high_risk: false }));
+      eq(qApprove.auto_approved_queued, 1, 'approve reports queued auto-approved count');
+      eq(data(await api('GET', '/mcp/requests')).requests.filter((r) => r.client_name === 'queue-agent').length, 0, 'queued matching request cleaned after approval');
+      const qPoll = data(await mcpRaw('GET', `/mcp/auth/status?request_id=${qB.request_id}&poll_secret=${qB.poll_secret}`, { auth: false }));
+      eq(qPoll.status, 'approved', 'queued request auto-approved under new rule');
+      check(/^kmcp_/.test(qPoll.token || ''), 'queued auto-approved request returns token');
+      data(await api('DELETE', `/mcp/auto-rules/${qApprove.auto_rule.id}`));
+      for (const g of data(await api('GET', '/mcp/grants')).grants) {
+        if (g.client_name === 'queue-agent') data(await api('DELETE', `/mcp/grants/${g.id}`));
+      }
+    }
 
     // Revoke rule -> same fingerprint returns to pending popup flow.
     eq(data(await api('DELETE', `/mcp/auto-rules/${approved.auto_rule.id}`)).revoked, true, 'auto rule revoked');

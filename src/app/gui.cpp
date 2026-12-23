@@ -40,20 +40,10 @@ void request_attention_on_main_thread() {
     if (g_quitting.load()) return;
     @autoreleasepool {
         NSApplication* app = [NSApplication sharedApplication];
-        const bool inactive = ![app isActive];
-        if (inactive) {
-            // Bounce the Dock icon as a fallback even if focus stealing is denied by the system.
-            [app requestUserAttention:NSInformationalRequest];
-        }
-        if (g_main_window) {
-            [app setActivationPolicy:NSApplicationActivationPolicyRegular];
-            if ([app isHidden]) [app unhide:nil];
-            if ([g_main_window isMiniaturized]) {
-                [g_main_window deminiaturize:nil];
-            }
-            // Bring the authorization popup to the foreground when the UI is hidden or in background.
-            [g_main_window makeKeyAndOrderFront:nil];
-            [app activateIgnoringOtherApps:YES];
+        // Dock icon bounce only; never force the window or a global approval popup to the foreground.
+        if (![app isActive] || !g_main_window || ![g_main_window isVisible] || [g_main_window isMiniaturized]) {
+            // Critical request keeps the Dock icon bouncing until the user returns to the app.
+            [app requestUserAttention:NSCriticalRequest];
         }
     }
 }

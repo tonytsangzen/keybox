@@ -34,6 +34,7 @@ namespace {
 
 constexpr int64_t kRequestWaitSeconds = 180;
 constexpr int64_t kRequestRetentionSeconds = 600;
+constexpr size_t kMaxResolvedRequests = 128;
 constexpr int64_t kMinTtlSeconds = 60;
 constexpr int64_t kMaxTtlSeconds = 7 * 86400;
 constexpr int64_t kMinAutoApproveSeconds = 60;
@@ -781,6 +782,8 @@ struct McpManager::Impl {
         std::string client_name;
         std::string client_version;
         std::string fingerprint_hash; // in-memory only; never exposed
+        bool allow_low_risk = true;
+        bool allow_high_risk = false;
         int64_t created_at = 0;
         int64_t expires_at = 0;
     };
@@ -873,6 +876,8 @@ struct McpManager::Impl {
                     r->fingerprint_hash = row.value("fingerprint_hash", "");
                     r->client_name = row.value("client_name", "");
                     r->client_version = row.value("client_version", "");
+                    r->allow_low_risk = row.value("allow_low_risk", true);
+                    r->allow_high_risk = row.value("allow_high_risk", false);
                     r->created_at = row.value("created_at", 0LL);
                     r->expires_at = row.value("expires_at", 0LL);
                     if (r->expires_at <= now || r->fingerprint_hash.empty()) {
@@ -916,6 +921,18 @@ struct McpManager::Impl {
         }
     }
 
+    static void wipe_request(PendingRequest& r) {
+        crypto::secure_zero(r.poll_secret);
+        crypto::secure_zero(r.token);
+        crypto::secure_zero(r.fingerprint_hash);
+    }
+    static void wipe_grant(Grant& g) {
+        crypto::secure_zero(g.token);
+        crypto::secure_zero(g.token_hash);
+        crypto::secure_zero(g.token_enc);
+    }
+    static void wipe_rule(AutoRule& r) { crypto::secure_zero(r.fingerprint_hash); }
+
     void prune_locked() {
         const int64_t now = now_s();
         for (auto it = grants.begin(); it != grants.end();) {
@@ -924,6 +941,7 @@ struct McpManager::Impl {
                     service.mcp_delete_grant_row(it->first);
                 } catch (...) {
                 }
+                wipe_grant(*it->second);
                 it = grants.erase(it);
             } else {
                 ++it;
@@ -935,6 +953,7 @@ struct McpManager::Impl {
                     service.mcp_delete_auto_rule_row(it->first);
                 } catch (...) {
                 }
+                wipe_rule(*it->second);
                 it = auto_rules.erase(it);
             } else {
                 ++it;
@@ -947,8 +966,28 @@ struct McpManager::Impl {
                 r.decided_at = now;
             }
             const bool stale_resolved = r.status != "pending" && r.decided_at > 0 && now - r.decided_at > kRequestRetentionSeconds;
-            if (stale_resolved) it = requests.erase(it);
-            else ++it;
+            if (stale_resolved) {
+                wipe_request(r);
+                it = requests.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        // Bound resolved-request history even under a flood of short-lived authorization requests.
+        std::vector<std::pair<uint64_t, std::string>> resolved;
+        for (const auto& kv : requests) {
+            if (kv.second && kv.second->status != "pending") resolved.emplace_back(kv.second->seq, kv.first);
+        }
+        if (resolved.size() > kMaxResolvedRequests) {
+            std::sort(resolved.begin(), resolved.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            const size_t excess = resolved.size() - kMaxResolvedRequests;
+            for (size_t i = 0; i < excess; ++i) {
+                auto it = requests.find(resolved[i].second);
+                if (it != requests.end()) {
+                    wipe_request(*it->second);
+                    requests.erase(it);
+                }
+            }
         }
     }
 
@@ -1052,24 +1091,24 @@ struct McpManager::Impl {
     std::shared_ptr<AutoRule> find_auto_rule_locked(const std::string& fingerprint_hash) {
         prune_locked();
         const int64_t now = now_s();
+        std::shared_ptr<AutoRule> matched;
+        // Scan every rule with constant-time per-rule comparison so match position does not affect timing.
         for (auto& kv : auto_rules) {
-            if (!kv.second->fingerprint_hash.empty() &&
-                crypto::constant_time_equal(kv.second->fingerprint_hash, fingerprint_hash) &&
-                kv.second->expires_at > now) {
-                return kv.second;
-            }
+            const bool hit = !kv.second->fingerprint_hash.empty() &&
+                             crypto::constant_time_equal(kv.second->fingerprint_hash, fingerprint_hash) &&
+                             kv.second->expires_at > now;
+            if (hit && !matched) matched = kv.second;
         }
-        return nullptr;
+        return matched;
     }
 
-    std::shared_ptr<AutoRule> upsert_auto_rule_locked(const PendingRequest& req, int64_t window_seconds) {
+    std::shared_ptr<AutoRule> upsert_auto_rule_locked(const PendingRequest& req, int64_t window_seconds,
+                                                       bool allow_low_risk, bool allow_high_risk) {
         std::shared_ptr<AutoRule> rule;
         for (auto& kv : auto_rules) {
-            if (!kv.second->fingerprint_hash.empty() &&
-                crypto::constant_time_equal(kv.second->fingerprint_hash, req.fingerprint_hash)) {
-                rule = kv.second;
-                break;
-            }
+            const bool hit = !kv.second->fingerprint_hash.empty() &&
+                             crypto::constant_time_equal(kv.second->fingerprint_hash, req.fingerprint_hash);
+            if (hit && !rule) rule = kv.second;
         }
         const int64_t now = now_s();
         const int64_t bounded = std::min(window_seconds, kMaxAutoApproveSeconds);
@@ -1084,6 +1123,8 @@ struct McpManager::Impl {
         }
         rule->client_name = req.client_name;
         rule->client_version = req.client_version;
+        rule->allow_low_risk = allow_low_risk;
+        rule->allow_high_risk = allow_high_risk;
         rule->expires_at = now + bounded;
         try {
             json row;
@@ -1091,6 +1132,8 @@ struct McpManager::Impl {
             row["fingerprint_hash"] = rule->fingerprint_hash;
             row["client_name"] = rule->client_name;
             row["client_version"] = rule->client_version;
+            row["allow_low_risk"] = rule->allow_low_risk;
+            row["allow_high_risk"] = rule->allow_high_risk;
             row["created_at"] = rule->created_at;
             row["expires_at"] = rule->expires_at;
             service.mcp_persist_auto_rule(row);
@@ -1104,6 +1147,8 @@ struct McpManager::Impl {
         j["id"] = r.id;
         j["client_name"] = r.client_name;
         j["client_version"] = r.client_version;
+        j["allow_low_risk"] = r.allow_low_risk;
+        j["allow_high_risk"] = r.allow_high_risk;
         j["created_at"] = r.created_at;
         j["expires_at"] = r.expires_at;
         return j;
@@ -1156,14 +1201,18 @@ struct McpManager::Impl {
         return grant;
     }
 
-    void audit_auto_approve(const PendingRequest& req, const Grant& grant, const AutoRule& rule) {
+    void audit_auto_approve(const PendingRequest& req, const Grant& grant, const AutoRule& rule,
+                            const std::string& risk_level) {
         const int64_t remaining = std::max<int64_t>(0, rule.expires_at - now_s());
         const size_t cmd_count = req.commands.is_array() ? req.commands.size() : 0;
         try {
             service.record_audit("mcp.auto_approve", "mcp", std::nullopt, req.client_name,
                                  "按请求者指纹自动授权规则自动批准 MCP 客户端「" + req.client_name + "」（规则剩余 " +
                                      std::to_string(remaining) + " 秒，执行 " + std::to_string(cmd_count) +
-                                     " 条命令，令牌有效期 " + std::to_string(grant.duration_seconds) +
+                                     " 条命令，风险等级 " + risk_level + "，过滤器低风险=" +
+                                     (rule.allow_low_risk ? "允许" : "拒绝") + "、高风险=" +
+                                     (rule.allow_high_risk ? "允许" : "拒绝") + "，令牌有效期 " +
+                                     std::to_string(grant.duration_seconds) +
                                      " 秒；原始指纹不落盘、不公开）");
         } catch (...) {
         }
@@ -1173,20 +1222,24 @@ struct McpManager::Impl {
         if (token.empty()) return nullptr;
         if (!vault_unlocked()) return nullptr;
         prune_locked();
-        const std::string incoming_hash = mcp_token_hash(token);
+        std::string incoming_hash = mcp_token_hash(token);
+        std::shared_ptr<Grant> matched;
+        // Scan every grant, recording the match without early exit to avoid token-position timing leaks.
         for (auto& kv : grants) {
-            if (!kv.second->token_hash.empty() &&
-                crypto::constant_time_equal(incoming_hash, kv.second->token_hash)) {
-                const int64_t used_at = now_s();
-                kv.second->last_used_at = used_at;
-                try {
-                    service.mcp_touch_grant_row(kv.second->id, used_at);
-                } catch (...) {
-                }
-                return kv.second;
+            const bool hit = !kv.second->token_hash.empty() &&
+                             crypto::constant_time_equal(incoming_hash, kv.second->token_hash);
+            if (hit && !matched) matched = kv.second;
+        }
+        crypto::secure_zero(incoming_hash);
+        if (matched) {
+            const int64_t used_at = now_s();
+            matched->last_used_at = used_at;
+            try {
+                service.mcp_touch_grant_row(matched->id, used_at);
+            } catch (...) {
             }
         }
-        return nullptr;
+        return matched;
     }
 
     struct ParsedSshCall {
@@ -1423,12 +1476,76 @@ struct McpManager::Impl {
         return {out, scopes};
     }
 
-    bool ai_review_blocks(const json& review) const {
-        if (!review.is_object()) return false;
-        const std::string status = review.value("status", "");
-        if (status == "error") return true; // fail closed for fingerprint auto-approval
-        if (status != "ok") return false;
-        return review.value("verdict", "") == "block" || review.value("risk_level", "") == "high";
+    struct AutoFilterDecision {
+        bool allowed = false;
+        bool blocked_by_ai = false;
+        bool blocked_by_filter = false;
+        std::string risk_level = "low";
+    };
+
+    // Combines the static heuristic risk, the AI review (when configured/enabled; skipped results are ignored),
+    // and the per-rule low/high-risk filter switches. Medium risk is grouped with the high-risk switch.
+    AutoFilterDecision evaluate_auto_approval_locked(const AutoRule& rule, const json& commands, int64_t duration_seconds,
+                                                     const json& ai_review) const {
+        auto severity = [](const std::string& level) -> int {
+            return level == "high" ? 2 : (level == "medium" ? 1 : 0);
+        };
+        const json static_risk = analyze_mcp_risk(commands, duration_seconds);
+        int sev = severity(static_risk.value("level", "low"));
+        bool ai_error = false;
+        bool ai_block_signal = false;
+        if (ai_review.is_object()) {
+            const std::string status = ai_review.value("status", "");
+            if (status == "error") {
+                ai_error = true; // fail closed: review unavailable, never auto-approve
+            } else if (status == "ok") {
+                const std::string verdict = ai_review.value("verdict", "");
+                const int ai_sev = severity(ai_review.value("risk_level", "low"));
+                sev = std::max(sev, ai_sev);
+                if (verdict == "block") {
+                    sev = 2;
+                    ai_block_signal = true;
+                } else if (verdict == "warn") {
+                    sev = std::max(sev, 1);
+                }
+                if (ai_sev == 2) ai_block_signal = true;
+            }
+        }
+        if (ai_error) sev = 2;
+        AutoFilterDecision out;
+        out.risk_level = sev == 0 ? "low" : (sev == 1 ? "medium" : "high");
+        const bool filter_allows = sev == 0 ? rule.allow_low_risk : rule.allow_high_risk;
+        out.blocked_by_filter = !filter_allows;
+        // AI block/high escalates risk to high and therefore requires the high-risk switch; only an AI
+        // review error is a hard fail-closed block. When high-risk auto approval is explicitly enabled,
+        // the filter decides and AI's risk/verdict has already participated in the effective risk level.
+        out.blocked_by_ai = ai_error || (ai_block_signal && !filter_allows);
+        out.allowed = filter_allows && !ai_error;
+        return out;
+    }
+
+    struct QueuedAutoApproval {
+        std::shared_ptr<PendingRequest> req;
+        std::shared_ptr<Grant> grant;
+        std::string risk_level;
+    };
+
+    // After a rule is created/updated, re-evaluate queued pending requests with the same fingerprint hash
+    // using the latest rule flags and AI/static risk state; allowed ones are granted immediately.
+    std::vector<QueuedAutoApproval> approve_pending_requests_for_rule_locked(const AutoRule& rule) {
+        std::vector<QueuedAutoApproval> out;
+        if (rule.fingerprint_hash.empty()) return out;
+        for (auto& kv : requests) {
+            const auto& r = kv.second;
+            if (!r || r->status != "pending" || r->fingerprint_hash.empty()) continue;
+            if (!crypto::constant_time_equal(r->fingerprint_hash, rule.fingerprint_hash)) continue;
+            const AutoFilterDecision decision =
+                evaluate_auto_approval_locked(rule, r->commands, r->duration_seconds, r->ai_review);
+            if (!decision.allowed) continue;
+            auto grant = issue_grant_locked(r, std::min<int64_t>(r->duration_seconds, kMaxAutoApproveSeconds), true);
+            out.push_back({r, grant, decision.risk_level});
+        }
+        return out;
     }
 
     json ai_review_commands(const json& commands, int64_t duration_seconds, const std::string& client_name) {
@@ -1496,18 +1613,21 @@ struct McpManager::Impl {
         auto normalized = normalize_commands(commands_in);
         const int64_t duration = parse_duration_seconds(params, "授权请求");
         const json ai_review = ai_review_commands(normalized.first, duration, client_name);
-        const bool ai_blocked = ai_review_blocks(ai_review);
         std::shared_ptr<PendingRequest> req;
         std::shared_ptr<Grant> grant;
         std::shared_ptr<AutoRule> matched_rule;
+        AutoFilterDecision auto_decision;
         bool auto_approved = false;
         {
             std::lock_guard<std::mutex> lk(mu);
             prune_locked();
             matched_rule = find_auto_rule_locked(fingerprint_hash);
+            if (matched_rule) {
+                auto_decision = evaluate_auto_approval_locked(*matched_rule, normalized.first, duration, ai_review);
+            }
             if (!matched_rule && ui_locked_now) throw Error("denied", "MCP 授权请求被拒绝", 403);
-            if (matched_rule && ai_blocked && ui_locked_now) throw Error("denied", "MCP 授权请求被拒绝", 403);
-            if (matched_rule && !ai_blocked) {
+            if (matched_rule && !auto_decision.allowed && ui_locked_now) throw Error("denied", "MCP 授权请求被拒绝", 403);
+            if (matched_rule && auto_decision.allowed) {
                 req = make_request(client_name, client_version, fingerprint_hash, normalized.first, normalized.second,
                                    duration, message);
                 req->ai_review = ai_review;
@@ -1524,7 +1644,7 @@ struct McpManager::Impl {
                 req->ai_review = ai_review;
             }
         }
-        if (auto_approved) audit_auto_approve(*req, *grant, *matched_rule);
+        if (auto_approved) audit_auto_approve(*req, *grant, *matched_rule, auto_decision.risk_level);
         else app_attention::request();
         json out;
         out["request_id"] = req->id;
@@ -1543,10 +1663,29 @@ struct McpManager::Impl {
             out["token"] = grant->token;
             out["token_expires_at"] = grant->expires_at;
             out["auto_rule_id"] = matched_rule->id;
-            out["approval_hint"] = "已按请求者指纹自动授权规则自动批准（可在 MCP 接口页面查看或撤销该规则；指纹不显示、不落盘）";
-        } else if (matched_rule && ai_blocked) {
-            out["auto_approval_blocked_by_ai"] = true;
-            out["approval_hint"] = "AI 安全预审核未通过（建议阻止或审核失败），已暂停请求者指纹自动授权；请在 Keymaker 窗口弹出的授权对话框中人工核对并决定是否允许";
+            out["auto_approval_risk_level"] = auto_decision.risk_level;
+            out["approval_hint"] = "已按请求者指纹自动授权规则自动批准（风险等级 " + auto_decision.risk_level +
+                                   " 符合过滤器；可在 MCP 接口页面查看或撤销该规则；指纹不显示、不落盘）";
+        } else if (matched_rule) {
+            out["auto_approval_blocked_by_ai"] = auto_decision.blocked_by_ai;
+            out["auto_approval_blocked_by_filter"] = auto_decision.blocked_by_filter;
+            out["auto_approval_risk_level"] = auto_decision.risk_level;
+            std::string hint;
+            if (auto_decision.blocked_by_ai) {
+                hint = "AI 安全预审核未通过（建议阻止、高风险或审核失败），已暂停请求者指纹自动授权";
+            }
+            if (auto_decision.blocked_by_filter) {
+                const std::string risk_zh = auto_decision.risk_level == "low"
+                                                ? "低风险"
+                                                : (auto_decision.risk_level == "medium" ? "中风险" : "高风险");
+                const std::string filter_note = "当前请求风险等级为" + risk_zh + "，未通过自动授权过滤器（低风险=" +
+                                                (matched_rule->allow_low_risk ? "允许" : "拒绝") + "，高风险=" +
+                                                (matched_rule->allow_high_risk ? "允许" : "拒绝") + "）";
+                if (!hint.empty()) hint += "；";
+                hint += filter_note + "，已转为人工确认";
+            }
+            hint += "；请在 Keymaker 窗口弹出的授权对话框中人工核对并决定是否允许";
+            out["approval_hint"] = hint;
         } else {
             out["approval_hint"] = "请在 Keymaker 窗口弹出的授权对话框中核对命令列表与授权时长，并允许或拒绝该请求";
         }
@@ -1869,6 +2008,22 @@ json McpManager::approve_request(const std::string& id, const json& params) {
     Impl& impl = *impl_;
     impl.ensure_persisted_loaded();
     int64_t auto_window = 0;
+    bool auto_allow_low_risk = true;
+    bool auto_allow_high_risk = false;
+    if (params.is_object() && params.contains("auto_approve_allow_low_risk") &&
+        !params["auto_approve_allow_low_risk"].is_null()) {
+        if (!params["auto_approve_allow_low_risk"].is_boolean()) {
+            throw Error("invalid_input", "auto_approve_allow_low_risk 必须为布尔值", 400);
+        }
+        auto_allow_low_risk = params["auto_approve_allow_low_risk"].get<bool>();
+    }
+    if (params.is_object() && params.contains("auto_approve_allow_high_risk") &&
+        !params["auto_approve_allow_high_risk"].is_null()) {
+        if (!params["auto_approve_allow_high_risk"].is_boolean()) {
+            throw Error("invalid_input", "auto_approve_allow_high_risk 必须为布尔值", 400);
+        }
+        auto_allow_high_risk = params["auto_approve_allow_high_risk"].get<bool>();
+    }
     if (params.is_object() && params.contains("auto_approve") && !params["auto_approve"].is_null()) {
         if (!params["auto_approve"].is_boolean()) throw Error("invalid_input", "auto_approve 必须为布尔值", 400);
         if (params["auto_approve"].get<bool>()) {
@@ -1884,6 +2039,7 @@ json McpManager::approve_request(const std::string& id, const json& params) {
     std::shared_ptr<Impl::PendingRequest> req;
     std::shared_ptr<Impl::Grant> grant;
     std::shared_ptr<Impl::AutoRule> auto_rule;
+    std::vector<Impl::QueuedAutoApproval> queued_auto;
     int64_t ttl = 0;
     {
         std::lock_guard<std::mutex> lk(impl.mu);
@@ -1903,7 +2059,10 @@ json McpManager::approve_request(const std::string& id, const json& params) {
             throw Error("invalid_input", "授权有效期需在 60 秒到 7 天之间", 400);
         }
         grant = impl.issue_grant_locked(req, ttl, false);
-        if (auto_window > 0) auto_rule = impl.upsert_auto_rule_locked(*req, auto_window);
+        if (auto_window > 0) {
+            auto_rule = impl.upsert_auto_rule_locked(*req, auto_window, auto_allow_low_risk, auto_allow_high_risk);
+            queued_auto = impl.approve_pending_requests_for_rule_locked(*auto_rule);
+        }
     }
     impl.cv.notify_all();
     const size_t cmd_count = req->commands.is_array() ? req->commands.size() : 0;
@@ -1919,14 +2078,20 @@ json McpManager::approve_request(const std::string& id, const json& params) {
         try {
             impl.service.record_audit("mcp.auto_rule", "mcp", std::nullopt, auto_rule->client_name,
                                       "为 MCP 请求者指纹开启自动授权规则（客户端「" + source + "」，" +
-                                          std::to_string(auto_window) + " 秒内自动批准携带同一指纹的后续授权申请，最长 24 小时；仅保存不可逆指纹摘要用于跨重启复用，原始指纹不落盘、不公开）");
+                                          std::to_string(auto_window) + " 秒内按风险过滤器自动批准携带同一指纹的后续授权申请（低风险=" +
+                                          (auto_rule->allow_low_risk ? "允许" : "拒绝") + "，高风险=" +
+                                          (auto_rule->allow_high_risk ? "允许" : "拒绝") + "），最长 24 小时；仅保存不可逆指纹摘要用于跨重启复用，原始指纹不落盘、不公开）");
         } catch (...) {
+        }
+        for (const auto& qa : queued_auto) {
+            impl.audit_auto_approve(*qa.req, *qa.grant, *auto_rule, qa.risk_level);
         }
     }
     json out;
     out["grant"] = impl.grant_json(*grant);
     out["request"] = impl.pending_json(*req);
     out["auto_rule"] = auto_rule ? impl.auto_rule_json(*auto_rule) : json(nullptr);
+    out["auto_approved_queued"] = queued_auto.size();
     return out;
 }
 
@@ -1985,6 +2150,7 @@ json McpManager::revoke_grant(const std::string& id) {
                                   "撤销 MCP 客户端「" + grant->client_name + "」的访问授权");
     } catch (...) {
     }
+    Impl::wipe_grant(*grant);
     return {{"revoked", true}, {"grant_id", id}};
 }
 
@@ -2023,6 +2189,7 @@ json McpManager::revoke_auto_rule(const std::string& id) {
                                   "撤销 MCP 请求者指纹自动授权规则（客户端「" + source + "」，后续申请需重新弹窗确认；仅保存不可逆指纹摘要用于跨重启复用，原始指纹不落盘、不公开）");
     } catch (...) {
     }
+    Impl::wipe_rule(*rule);
     return {{"revoked", true}, {"rule_id", id}};
 }
 
@@ -2141,16 +2308,19 @@ McpManager::RpcResponse McpManager::handle_rpc(const std::string& bearer_token, 
             std::string cver = trim_copy(ci.value("version", ""));
             if (cver.size() > 40) cver.resize(40);
             const json ai_review = impl.ai_review_commands(req_commands, req_duration, cname);
-            const bool ai_blocked = impl.ai_review_blocks(ai_review);
             std::shared_ptr<Impl::PendingRequest> req;
             std::shared_ptr<Impl::AutoRule> matched_rule;
+            Impl::AutoFilterDecision auto_decision;
             bool auto_approved = false;
             bool denied_locked = false;
             {
                 std::lock_guard<std::mutex> lk(impl.mu);
                 impl.prune_locked();
                 matched_rule = impl.find_auto_rule_locked(req_fingerprint_hash);
-                if (matched_rule && !ai_blocked) {
+                if (matched_rule) {
+                    auto_decision = impl.evaluate_auto_approval_locked(*matched_rule, req_commands, req_duration, ai_review);
+                }
+                if (matched_rule && auto_decision.allowed) {
                     req = impl.make_request(cname, cver, req_fingerprint_hash, req_commands, req_scopes, req_duration, req_message);
                     req->ai_review = ai_review;
                     grant = impl.issue_grant_locked(req, std::min<int64_t>(req_duration, kMaxAutoApproveSeconds), true);
@@ -2177,7 +2347,7 @@ McpManager::RpcResponse McpManager::handle_rpc(const std::string& bearer_token, 
                 return res;
             }
             if (auto_approved) {
-                impl.audit_auto_approve(*req, *grant, *matched_rule);
+                impl.audit_auto_approve(*req, *grant, *matched_rule, auto_decision.risk_level);
             } else {
                 app_attention::request();
                 std::string fail_status;
@@ -2321,6 +2491,8 @@ void McpManager::revoke_all() {
         }
         if (!impl.grants.empty()) had_any = true;
         if (!impl.auto_rules.empty()) had_any = true;
+        for (auto& kv : impl.grants) Impl::wipe_grant(*kv.second);
+        for (auto& kv : impl.auto_rules) Impl::wipe_rule(*kv.second);
         impl.grants.clear();
         impl.auto_rules.clear();
     }
@@ -2350,6 +2522,8 @@ void McpManager::shutdown() {
                 kv.second->decided_at = now_s();
             }
         }
+        for (auto& kv : impl.grants) Impl::wipe_grant(*kv.second);
+        for (auto& kv : impl.auto_rules) Impl::wipe_rule(*kv.second);
         impl.grants.clear();
         impl.auto_rules.clear();
     }

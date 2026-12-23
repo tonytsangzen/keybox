@@ -303,6 +303,8 @@ CREATE TABLE IF NOT EXISTS mcp_auto_rules (
     fingerprint_hash TEXT NOT NULL UNIQUE,
     client_name TEXT NOT NULL,
     client_version TEXT NOT NULL DEFAULT '',
+    allow_low_risk INTEGER NOT NULL DEFAULT 1,
+    allow_high_risk INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
 );
@@ -394,6 +396,23 @@ CREATE INDEX IF NOT EXISTS idx_mcp_auto_rules_expires ON mcp_auto_rules(expires_
         exec("ALTER TABLE kube_configs ADD COLUMN jump_host_id INTEGER REFERENCES hosts(id) ON DELETE SET NULL;");
     }
     exec("CREATE INDEX IF NOT EXISTS idx_kube_configs_jump ON kube_configs(jump_host_id);");
+
+    bool has_auto_low_risk = false;
+    bool has_auto_high_risk = false;
+    {
+        Statement st(db_, "PRAGMA table_info(mcp_auto_rules)");
+        while (st.step()) {
+            const std::string col = st.text(1);
+            if (col == "allow_low_risk") has_auto_low_risk = true;
+            if (col == "allow_high_risk") has_auto_high_risk = true;
+        }
+    }
+    if (!has_auto_low_risk) {
+        exec("ALTER TABLE mcp_auto_rules ADD COLUMN allow_low_risk INTEGER NOT NULL DEFAULT 1;");
+    }
+    if (!has_auto_high_risk) {
+        exec("ALTER TABLE mcp_auto_rules ADD COLUMN allow_high_risk INTEGER NOT NULL DEFAULT 0;");
+    }
 }
 
 std::optional<std::string> Database::get_meta(const std::string& key) {

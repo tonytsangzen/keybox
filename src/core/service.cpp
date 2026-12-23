@@ -774,7 +774,7 @@ nlohmann::json Service::mcp_load_state() {
     json rules = json::array();
     {
         Statement st(db_->raw(),
-                     "SELECT id, fingerprint_hash, client_name, client_version, created_at, expires_at FROM mcp_auto_rules");
+                     "SELECT id, fingerprint_hash, client_name, client_version, allow_low_risk, allow_high_risk, created_at, expires_at FROM mcp_auto_rules");
         while (st.step()) {
             try {
                 json r;
@@ -782,8 +782,10 @@ nlohmann::json Service::mcp_load_state() {
                 r["fingerprint_hash"] = db_decrypt_text(st.text(1));
                 r["client_name"] = db_decrypt_text(st.text(2));
                 r["client_version"] = db_decrypt_text(st.text(3));
-                r["created_at"] = st.integer(4);
-                r["expires_at"] = st.integer(5);
+                r["allow_low_risk"] = st.integer(4) != 0;
+                r["allow_high_risk"] = st.integer(5) != 0;
+                r["created_at"] = st.integer(6);
+                r["expires_at"] = st.integer(7);
                 rules.push_back(std::move(r));
             } catch (const std::exception&) {
             }
@@ -837,14 +839,16 @@ void Service::mcp_persist_auto_rule(const nlohmann::json& rule) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     require_unlocked();
     Statement st(db_->raw(),
-                 "INSERT OR REPLACE INTO mcp_auto_rules(id, fingerprint_hash, client_name, client_version, created_at, expires_at) "
-                 "VALUES(?1,?2,?3,?4,?5,?6)");
+                 "INSERT OR REPLACE INTO mcp_auto_rules(id, fingerprint_hash, client_name, client_version, "
+                 "allow_low_risk, allow_high_risk, created_at, expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)");
     st.bind(1, rule.value("id", ""));
     st.bind(2, db_encrypt_text(rule.value("fingerprint_hash", ""), false));
     st.bind(3, db_encrypt_text(rule.value("client_name", ""), false));
     st.bind(4, db_encrypt_text(rule.value("client_version", ""), false));
-    st.bind(5, rule.value("created_at", 0LL));
-    st.bind(6, rule.value("expires_at", 0LL));
+    st.bind(5, rule.value("allow_low_risk", true) ? 1 : 0);
+    st.bind(6, rule.value("allow_high_risk", false) ? 1 : 0);
+    st.bind(7, rule.value("created_at", 0LL));
+    st.bind(8, rule.value("expires_at", 0LL));
     st.exec();
 }
 

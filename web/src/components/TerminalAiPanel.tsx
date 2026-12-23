@@ -122,7 +122,8 @@ export function TerminalAiPanel({ session, connected, getTerminalExcerpt, sendIn
     if (!text || sending) return;
     const userMsg: ChatMsg = { role: 'user', content: text };
     const history: ChatMsg[] = [...messages, userMsg].slice(-20);
-    setMessages(history);
+    const displayHistory = [...messages, userMsg].slice(-80);
+    setMessages(displayHistory);
     setInput('');
     setError('');
     setSending(true);
@@ -133,7 +134,8 @@ export function TerminalAiPanel({ session, connected, getTerminalExcerpt, sendIn
         context: buildContext(includeContext),
         ...(terminalTool ? { terminal_tool: terminalTool } : {}),
       });
-      setMessages([...history, { role: 'assistant', content: res.reply, tool_events: res.tool_events }]);
+      const assistantMsg: ChatMsg = { role: 'assistant', content: res.reply, tool_events: res.tool_events };
+      setMessages([...displayHistory, assistantMsg].slice(-80));
     } catch (e) {
       setError(errorText(e, 'AI 助手请求失败'));
     } finally {
@@ -241,7 +243,7 @@ export function TerminalAiPanel({ session, connected, getTerminalExcerpt, sendIn
       <div className="terminal-ai-messages" ref={listRef}>
         {messages.length === 0 && (
           <div className="terminal-ai-welcome">
-            <Sparkles size={14} /> 可以询问当前环境的排查思路、解释命令或生成操作步骤。连接状态下已注入当前设备的命令执行 MCP，助手可直接调用工具获取真实输出（执行前经过安全预审核，被阻止的命令会转为建议由你确认）；其他建议命令可一键插入或发送到当前终端。
+            <Sparkles size={14} /> 连接后已注入当前设备命令执行 MCP（执行前经过安全预审核）。可询问排查思路或生成命令，代码块可一键插入或执行。
             <br />
             例如：「查看磁盘占用最高的目录」「安全地重启 nginx」「列出当前监听的端口并解释」。
           </div>
