@@ -1,10 +1,13 @@
-import { ShieldAlert, TriangleAlert } from 'lucide-react';
+import { ShieldAlert, ShieldCheck, TriangleAlert } from 'lucide-react';
 import type { McpCommand, McpRiskAssessment, McpRiskReason, McpToolName } from '../types';
 import { cx } from './ui';
 import { formatTtl } from '../lib/format';
 
-export function commandScope(tool: McpToolName): 'ssh' | 'kubernetes' {
-  return tool === 'ssh_exec' || tool === 'list_hosts' ? 'ssh' : 'kubernetes';
+export function commandScope(tool: McpToolName): 'ssh' | 'kubernetes' | 'password' {
+  if (tool === 'get_password') return 'password';
+  return tool === 'ssh_exec' || tool === 'list_hosts' || tool === 'port_forward' || tool === 'port_forward_delete'
+    ? 'ssh'
+    : 'kubernetes';
 }
 
 export function commandSummary(cmd: McpCommand): string {
@@ -19,42 +22,55 @@ export function commandSummary(cmd: McpCommand): string {
       const cfg = cmd.config_name || (cmd.config_id != null ? `#${cmd.config_id}` : '');
       return `kubectl ${cfg ? `[${cfg}] ` : ''}${(cmd.args ?? []).join(' ')}`;
     }
+    case 'port_forward':
+      return `port_forward 持久映射：127.0.0.1:${cmd.local_port ?? '?'} → ${cmd.remote_host ?? '?'}:${cmd.remote_port ?? '?'}（经主机 #${cmd.via_host_id ?? '?'}${cmd.via_host_name ? ` ${cmd.via_host_name}` : ''}）`;
+    case 'port_forward_delete':
+      return `port_forward_delete 删除映射 #${cmd.id ?? '?'}${cmd.name ? `（${cmd.name}）` : ''}（仅创建者指纹可删除）`;
+    case 'get_password':
+      return `get_password 密码箱条目 #${cmd.id ?? '?'}${cmd.name ? `（${cmd.name}${cmd.account ? ` · ${cmd.account}` : ''}）` : ''} · 高敏感明文密码（按条目授权策略）`;
     default:
       return String(cmd.tool);
   }
 }
 
 export function McpRiskTag({ level, title }: { level?: string; title?: string }) {
-  if (level !== 'high' && level !== 'medium') return null;
+  if (level !== 'high' && level !== 'low' && level !== 'none') return null;
+  const meta =
+    level === 'high'
+      ? { label: '高风险', fallback: '高风险操作', icon: ShieldAlert }
+      : level === 'low'
+        ? { label: '低风险', fallback: '低风险写入操作', icon: TriangleAlert }
+        : { label: '无风险', fallback: '只读访问，无风险', icon: ShieldCheck };
+  const Icon = meta.icon;
   return (
-    <span className={cx('mcp-risk-tag', `mcp-risk-tag-${level}`)} title={title || (level === 'high' ? '高风险操作' : '需注意的操作')}>
-      {level === 'high' ? <ShieldAlert size={11} /> : <TriangleAlert size={11} />}
-      {level === 'high' ? '高风险' : '需注意'}
+    <span className={cx('mcp-risk-tag', `mcp-risk-tag-${level}`)} title={title || meta.fallback}>
+      <Icon size={11} />
+      {meta.label}
     </span>
   );
 }
 
 export function McpRiskPanel({ risk, compact }: { risk?: McpRiskAssessment; compact?: boolean }) {
-  if (!risk || risk.level === 'low' || !risk.reasons?.length) return null;
+  if (!risk || risk.level === 'none' || !risk.reasons?.length) return null;
   const high = risk.level === 'high';
   return (
     <div
-      className={cx('mcp-risk-panel', high ? 'mcp-risk-panel-high' : 'mcp-risk-panel-medium', compact && 'mcp-risk-panel-compact')}
+      className={cx('mcp-risk-panel', high ? 'mcp-risk-panel-high' : 'mcp-risk-panel-low', compact && 'mcp-risk-panel-compact')}
       data-risk-level={risk.level}
       role={high ? 'alert' : 'status'}
     >
       <div className="mcp-risk-head">
         {high ? <ShieldAlert size={17} /> : <TriangleAlert size={16} />}
         <div className="mcp-risk-head-text">
-          <strong>{high ? '高风险操作提示' : '风险提示'}</strong>
+          <strong>{high ? '高风险操作提示' : '低风险写入提示'}</strong>
           <span>{risk.summary}</span>
         </div>
       </div>
       <ul className="mcp-risk-reasons">
         {risk.reasons.map((r, i) => (
           <li key={`${r.code}-${r.command_index ?? 'global'}-${i}`} className={cx('mcp-risk-reason', `mcp-risk-reason-${r.severity}`)}>
-            <span className={cx('mcp-risk-sev', r.severity === 'high' ? 'mcp-risk-sev-high' : 'mcp-risk-sev-medium')}>
-              {r.severity === 'high' ? '高风险' : '需注意'}
+            <span className={cx('mcp-risk-sev', r.severity === 'high' ? 'mcp-risk-sev-high' : 'mcp-risk-sev-low')}>
+              {r.severity === 'high' ? '高风险' : '低风险'}
             </span>
             <div className="mcp-risk-reason-text">
               <strong>
@@ -87,8 +103,8 @@ export function McpCommandList({ commands, compact, riskReasons }: Props) {
         const itemReasons = (riskReasons ?? []).filter((r) => r.command_index === idx);
         const itemLevel = itemReasons.some((r) => r.severity === 'high')
           ? 'high'
-          : itemReasons.some((r) => r.severity === 'medium')
-            ? 'medium'
+          : itemReasons.some((r) => r.severity === 'low')
+            ? 'low'
             : null;
         const riskTag = <McpRiskTag level={itemLevel ?? undefined} title={itemReasons.map((r) => r.title).join('；')} />;
         return (
@@ -101,7 +117,7 @@ export function McpCommandList({ commands, compact, riskReasons }: Props) {
             )}
             data-risk={itemLevel ?? undefined}
           >
-            <span className={cx('mcp-cmd-badge', `mcp-cmd-badge-${scope}`)}>{scope === 'ssh' ? 'SSH' : 'K8s'}</span>
+            <span className={cx('mcp-cmd-badge', `mcp-cmd-badge-${scope}`)}>{scope === 'ssh' ? 'SSH' : scope === 'kubernetes' ? 'K8s' : '密码'}</span>
             <div className="mcp-cmd-body">
               {cmd.tool === 'ssh_exec' && (
                 <>
@@ -130,6 +146,37 @@ export function McpCommandList({ commands, compact, riskReasons }: Props) {
                   <code className="mcp-cmd-code">{(cmd.args ?? []).join(' ') || '（空参数）'}</code>
                 </>
               )}
+              {cmd.tool === 'port_forward' && (
+                <>
+                  <div className="mcp-cmd-head">
+                    <code>port_forward</code>
+                    <span className="mcp-cmd-target">
+                      主机 #{cmd.via_host_id}
+                      {cmd.via_host_name ? ` · ${cmd.via_host_name}` : ''}
+                      {cmd.name ? ` · ${cmd.name}` : ''}
+                    </span>
+                    {riskTag}
+                  </div>
+                  <code className="mcp-cmd-code">127.0.0.1:{cmd.local_port ?? '?'} → {cmd.remote_host ?? '?'}:{cmd.remote_port ?? '?'}（持久映射，自动恢复）</code>
+                </>
+              )}
+              {cmd.tool === 'port_forward_delete' && (
+                <>
+                  <div className="mcp-cmd-head">
+                    <code>port_forward_delete</code>
+                    <span className="mcp-cmd-target">
+                      映射 #{cmd.id}
+                      {cmd.via_host_id != null ? ` · 主机 #${cmd.via_host_id}${cmd.via_host_name ? ` ${cmd.via_host_name}` : ''}` : ''}
+                      {cmd.name ? ` · ${cmd.name}` : ''}
+                    </span>
+                    {riskTag}
+                  </div>
+                  <code className="mcp-cmd-code">
+                    删除映射{cmd.local_port != null && cmd.remote_host ? ` 127.0.0.1:${cmd.local_port} → ${cmd.remote_host}:${cmd.remote_port ?? '?'}` : ''}
+                    （仅创建者指纹可删除，同时停止本地隧道）
+                  </code>
+                </>
+              )}
               {cmd.tool === 'list_hosts' && (
                 <div className="mcp-cmd-head">
                   <code>list_hosts</code>
@@ -141,6 +188,20 @@ export function McpCommandList({ commands, compact, riskReasons }: Props) {
                   <code>list_kube_configs</code>
                   <span className="mcp-cmd-target">列出 kubeconfig 摘要（不含凭据）</span>
                 </div>
+              )}
+              {cmd.tool === 'get_password' && (
+                <>
+                  <div className="mcp-cmd-head">
+                    <code>get_password</code>
+                    <span className="mcp-cmd-target">
+                      密码箱条目 #{cmd.id ?? '?'}
+                      {cmd.name ? ` · ${cmd.name}` : ''}
+                      {cmd.account ? ` · ${cmd.account}` : ''}
+                    </span>
+                    {riskTag}
+                  </div>
+                  <code className="mcp-cmd-code">返回明文密码 · 必须人工审批 · 请求者身份不落盘 · 使用后授权命令立即失效</code>
+                </>
               )}
               {itemReasons.length > 0 && (
                 <div className="mcp-cmd-risk-hints">

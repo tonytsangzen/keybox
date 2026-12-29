@@ -20,7 +20,7 @@
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
-namespace km::kubeops {
+namespace keybox::kubeops {
 namespace {
 
 std::string trim_copy(const std::string& s) {
@@ -73,10 +73,29 @@ std::string display_server(const json& meta, const std::string& content) {
     return json_str(meta, "server");
 }
 
+void reject_local_auth_plugins(const std::string& content) {
+    const kubeconfig::Document doc = kubeconfig::parse_document(content);
+    if (!doc.valid) throw Error("invalid_kubeconfig", "kubeconfig 内容无法解析", 400);
+    if (!doc.data.contains("users") || !doc.data["users"].is_array()) return;
+    for (const auto& entry : doc.data["users"]) {
+        if (!entry.is_object() || !entry.contains("user") || !entry["user"].is_object()) continue;
+        const json& user = entry["user"];
+        const bool has_exec = user.contains("exec") && !user["exec"].is_null();
+        const bool has_provider = user.contains("auth-provider") && !user["auth-provider"].is_null();
+        if (!has_exec && !has_provider) continue;
+        const std::string name = entry.value("name", "");
+        throw Error("kube_local_auth_forbidden",
+                    "kubeconfig 用户「" + name + "」包含本机认证插件（exec / auth-provider）。"
+                    "为避免查询或 MCP 操作触发本机代码执行，Keybox 不会运行该配置；请改用静态令牌或客户端证书",
+                    409);
+    }
+}
+
 std::vector<std::string> build_kubectl_prefix(Service& service, sshclient::SshClientManager& ssh,
                                               int64_t config_id, const json& meta, const std::string& content,
                                               const std::string& kubeconfig_path, bool allow_tunnel,
                                               RunOutcome& outcome) {
+    reject_local_auth_plugins(content);
     std::vector<std::string> args;
     args.push_back("--kubeconfig");
     args.push_back(kubeconfig_path);
@@ -84,11 +103,20 @@ std::vector<std::string> build_kubectl_prefix(Service& service, sshclient::SshCl
     if (meta.is_object() && meta.contains("jump_host_id") && meta["jump_host_id"].is_number_integer()) {
         jump_host_id = meta["jump_host_id"].get<int64_t>();
     }
-    outcome.jump_configured = jump_host_id > 0;
-    if (!allow_tunnel || jump_host_id <= 0) return args;
-
     const std::string server = display_server(meta, content);
     const ServerEndpoint ep = parse_server_url(server);
+    if (allow_tunnel && jump_host_id <= 0) {
+        if (ep.valid) {
+            if (auto global_jump = service.global_jump_host_for_address(ep.host)) {
+                jump_host_id = *global_jump;
+            }
+        }
+    }
+    outcome.jump_configured = jump_host_id > 0;
+    if (!allow_tunnel || jump_host_id <= 0) {
+        if (ep.valid) outcome.proxy = service.proxy_endpoint_for_host(ep.host);
+        return args;
+    }
     if (!ep.valid) {
         throw Error("cluster_server_missing", "当前 kubeconfig 上下文缺少可解析的集群 server 地址，无法通过跳板机访问", 400);
     }
@@ -330,7 +358,7 @@ RunOutcome run_kubectl(Service& service, sshclient::SshClientManager& ssh, int64
 
     std::vector<std::string> argv = build_kubectl_prefix(service, ssh, kube_config_id, meta, content, temp_path, true, outcome);
     for (const auto& a : args) argv.push_back(a);
-    outcome.proc = proc::run(proc::kubectl_executable(), argv, timeout_ms, max_output);
+    outcome.proc = proc::run(proc::kubectl_executable(), argv, timeout_ms, max_output, proxy_child_env(outcome.proxy));
     return outcome;
 #endif
 }
@@ -467,6 +495,13 @@ json connect_pod(Service& service, sshclient::SshClientManager& ssh, int64_t kub
 
     std::string kubectl_cmd = terminal::shell_quote(proc::kubectl_executable());
     for (const auto& a : kargs) kubectl_cmd += " " + terminal::shell_quote(a);
+    if (outcome.proxy.valid()) {
+        std::string env_prefix;
+        for (const auto& kv : proxy_child_env(outcome.proxy)) {
+            env_prefix += kv.first + "=" + terminal::shell_quote(kv.second) + " ";
+        }
+        kubectl_cmd = env_prefix + kubectl_cmd;
+    }
     const std::string quoted_tmp = terminal::shell_quote(temp_path);
     // The generated launcher runs: cleanup on normal exit (EXIT trap also covers errors).
     const std::string command = "_km_kube_cfg=" + quoted_tmp +
@@ -497,4 +532,4 @@ void stop_config_tunnel(sshclient::SshClientManager& ssh, int64_t kube_config_id
     ssh.stop_ephemeral_tunnel(-kube_config_id);
 }
 
-} // namespace km::kubeops
+} // namespace keybox::kubeops

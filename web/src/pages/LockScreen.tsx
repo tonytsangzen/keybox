@@ -2,8 +2,9 @@ import { useState, type FormEvent } from 'react';
 import { KeyRound, RefreshCw, ShieldCheck, Timer, Terminal, Lock, ArrowRight, Fingerprint } from 'lucide-react';
 import { api, ApiError } from '../api';
 import type { Status } from '../types';
-import { Alert, PasswordInput, Spinner } from '../components/ui';
+import { Alert, PasswordInput, Spinner, cx } from '../components/ui';
 import { passwordStrength } from '../lib/password';
+import { useEmbeddedBiometric } from '../lib/useEmbeddedBiometric';
 
 interface Props {
   status: Status;
@@ -15,8 +16,23 @@ export function LockScreen({ status, onAuthed }: Props) {
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState<'password' | 'biometric' | null>(null);
+  const [busy, setBusy] = useState<'password' | null>(null);
   const strength = passwordStrength(password);
+  const canBiometric = !setup && status.biometric_available && status.biometric_vault_enabled;
+  const embedded = useEmbeddedBiometric({
+    enabled: canBiometric,
+    reason: '使用 Touch ID 解锁 Keybox 保险库',
+    onVerified: async (attestation) => {
+      try {
+        const next = await api.unlockVaultBiometric(attestation);
+        setPassword('');
+        setConfirm('');
+        onAuthed(next);
+      } catch (err) {
+        throw new Error(err instanceof ApiError ? err.message : '指纹验证失败，请重试');
+      }
+    },
+  });
 
   const submit = async (e?: FormEvent) => {
     e?.preventDefault();
@@ -56,24 +72,6 @@ export function LockScreen({ status, onAuthed }: Props) {
     }
   };
 
-  const unlockBiometric = async () => {
-    if (busy) return;
-    setBusy('biometric');
-    setError('');
-    try {
-      const next = await api.unlockVaultBiometric();
-      setPassword('');
-      onAuthed(next);
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'biometric_cancelled') setError('已取消指纹验证');
-      else setError(err instanceof ApiError ? err.message : '指纹验证失败，请重试');
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const canBiometric = !setup && status.biometric_available && status.biometric_vault_enabled;
-
   return (
     <div className="lock-screen">
       <section className="lock-art">
@@ -87,7 +85,7 @@ export function LockScreen({ status, onAuthed }: Props) {
             <KeyRound size={22} strokeWidth={2.2} />
           </span>
           <div>
-            <div className="brand-name">KEYMAKER</div>
+            <div className="brand-name">KEYBOX</div>
             <div className="brand-sub">SSH KEY WORKBENCH</div>
           </div>
         </div>
@@ -103,21 +101,21 @@ export function LockScreen({ status, onAuthed }: Props) {
             <em>只属于你。</em>
           </h1>
           <p className="lock-lead">
-            把 SSH 密钥、口令与远程主机清单收进一个由主密码加密的本地保险库，并安全地送到 <code>~/.ssh</code>。
+            把 SSH 密钥、口令与远程主机清单收进由主密码加密的本地保险库；大模型与外部 Agent 只能通过受控通道操作，无法直接读取保险库中的密码和密钥。
           </p>
           <ul className="lock-points">
             <li>
               <span className="lock-point-icon"><ShieldCheck size={17} /></span>
               <div>
                 <strong>主密码加密保险库</strong>
-                <span>AES-256-GCM 加密全部私钥与口令，PBKDF2 派生主密钥</span>
+                <span>scrypt 派生主密钥，AES-256-GCM 加密全部私钥与口令</span>
               </div>
             </li>
             <li>
               <span className="lock-point-icon"><Timer size={17} /></span>
               <div>
                 <strong>临时密钥自动失效</strong>
-                <span>到期自动撤销，并清理由 Keymaker 写入的部署文件</span>
+                <span>到期自动撤销，并清理由 Keybox 写入的部署文件</span>
               </div>
             </li>
             <li>
@@ -130,8 +128,8 @@ export function LockScreen({ status, onAuthed }: Props) {
             <li>
               <span className="lock-point-icon"><Terminal size={17} /></span>
               <div>
-                <strong>标准 OpenSSH 格式</strong>
-                <span>导出的私钥带口令加密，ssh 与 ssh-keygen 直接可用</span>
+                <strong>按需导出给系统 ssh</strong>
+                <span>导出到 <code>~/.ssh</code> 的是普通文件，同用户进程与 AI Agent 可读取，不属于保险库保护范围</span>
               </div>
             </li>
           </ul>
@@ -156,53 +154,65 @@ export function LockScreen({ status, onAuthed }: Props) {
               : '输入主密码以解密保存在本机的密钥、口令与主机凭据。'}
           </p>
 
-          {canBiometric && (
-            <>
-              <button
-                type="button"
-                className="btn btn-primary btn-lg btn-block ui-lock-biometric lock-biometric"
-                onClick={() => void unlockBiometric()}
+          <div className="lock-password-row">
+            <div className="lock-input-group">
+              <label className="field-label" htmlFor="master-password">
+                主密码
+              </label>
+              <PasswordInput
+                value={password}
+                onChange={(v) => {
+                  setPassword(v);
+                  if (error) setError('');
+                }}
+                placeholder={setup ? '至少 12 个字符' : '输入主密码或轻触 Touch ID'}
+                autoFocus={!canBiometric || !embedded.available}
+                autoComplete={setup ? 'new-password' : 'current-password'}
+                size="lg"
                 disabled={busy !== null}
-              >
-                {busy === 'biometric' ? <Spinner size={17} /> : <Fingerprint size={19} />}
-                <span>{busy === 'biometric' ? '正在等待指纹验证…' : '使用 Touch ID 解锁保险库'}</span>
-              </button>
-              <div className="ui-lock-or">
-                <span>或使用主密码解锁</span>
-              </div>
-            </>
-          )}
-
-          <div className="lock-input-group">
-            <label className="field-label" htmlFor="master-password">
-              主密码
-            </label>
-            <PasswordInput
-              value={password}
-              onChange={(v) => {
-                setPassword(v);
-                if (error) setError('');
-              }}
-              placeholder={setup ? '至少 12 个字符' : '输入主密码'}
-              autoFocus={!canBiometric}
-              autoComplete={setup ? 'new-password' : 'current-password'}
-              size="lg"
-              disabled={busy !== null}
-              onEnter={() => {
-                if (!setup) void submit();
-              }}
-            />
-            {setup && password && (
-              <div className={`strength strength-${strength.score}`}>
-                <div className="strength-bars">
-                  {[1, 2, 3, 4].map((i) => (
-                    <span key={i} className={i <= strength.score ? 'on' : ''} />
-                  ))}
+                onEnter={() => {
+                  if (!setup) void submit();
+                }}
+              />
+              {setup && password && (
+                <div className={`strength strength-${strength.score}`}>
+                  <div className="strength-bars">
+                    {[1, 2, 3, 4].map((i) => (
+                      <span key={i} className={i <= strength.score ? 'on' : ''} />
+                    ))}
+                  </div>
+                  <span className="strength-label">{strength.label}</span>
                 </div>
-                <span className="strength-label">{strength.label}</span>
+              )}
+            </div>
+            {canBiometric && embedded.available && (
+              <div className={cx('lock-biometric-inline', embedded.status === 'error' && 'is-error')}>
+                <div
+                  ref={embedded.slotRef}
+                  className={cx('lock-biometric-slot', embedded.status === 'verifying' && 'is-verifying')}
+                  aria-label="Touch ID 指纹识别"
+                  title="Touch ID"
+                />
               </div>
             )}
           </div>
+          {canBiometric && embedded.available && (
+            <div className={`lock-biometric-status lock-biometric-status-${embedded.status}`} aria-live="polite">
+              {embedded.status === 'error' ? (
+                <>
+                  <span>{embedded.error || '指纹验证失败'}</span>
+                  <button type="button" className="link-btn" onClick={embedded.retry}>重试</button>
+                </>
+              ) : embedded.status === 'verifying' ? (
+                <span><Spinner size={12} /> 已识别，正在解锁…</span>
+              ) : (
+                <>
+                  <span><Fingerprint size={13} /> 直接轻触 Touch ID 传感器，或输入主密码</span>
+                  <button type="button" className="link-btn" onClick={embedded.retry}>重新检测</button>
+                </>
+              )}
+            </div>
+          )}
 
           {setup && (
             <div className="lock-input-group">
@@ -254,7 +264,7 @@ export function LockScreen({ status, onAuthed }: Props) {
             </div>
           )}
         </form>
-        <div className="lock-panel-foot">Keymaker v{status.version} · {status.ssh_dir}</div>
+        <div className="lock-panel-foot">Keybox v{status.version} · {status.ssh_dir}</div>
       </section>
     </div>
   );

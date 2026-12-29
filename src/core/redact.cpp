@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace km::redact {
+namespace keybox::redact {
 namespace {
 
 constexpr size_t kMaxJsonKeys = 80;
@@ -87,7 +87,7 @@ bool sensitive_key(std::string_view key) {
     }
     static const char* const kTokens[] = {
         "password", "passwd", "passphrase", "secret", "token", "privatekey", "privateblob",
-        "apikey", "accesskey", "pollsecret", "fingerprint", "credential", "clientkey",
+        "apikey", "accesskey", "pollsecret", "fingerprint", "credential", "clientkey", "approvalkey", "attestation",
         "clientcertificatedata", "certificateauthoritydata",
     };
     for (const char* token : kTokens) {
@@ -124,7 +124,7 @@ std::string text(std::string_view input, size_t max_len) {
         R"RE((^|[\s;])(-{1,2}(?:password|passwd|passphrase|token|secret|api[-_]?key|access[-_]?key|private[-_]?key|sudo[-_]?password|poll[-_]?secret)(?:=|\s+))("[^"]*"|'[^']*'|[^\s,;&]+))RE",
         std::regex::icase);
     static const std::regex assignment_re(
-        R"RE((\b(?:password|passwd|passphrase|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|sudo[-_]?password|poll[-_]?secret|fingerprint|authorization|cookie)\b["']?\s*[:=]\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;&}]+))RE",
+        R"RE((\b(?:password|passwd|passphrase|secret|token|api[-_]?key|access[-_]?key|approval[-_]?key|auto[-_]?approval[-_]?key|private[-_]?key|sudo[-_]?password|poll[-_]?secret|fingerprint|authorization|cookie)\b["']?\s*[:=]\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;&}]+))RE",
         std::regex::icase);
     static const std::regex env_re(
         R"RE((\b[A-Za-z_][A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|KEY)[A-Za-z0-9_]*\s*=\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;&]+))RE",
@@ -178,4 +178,4 @@ nlohmann::json json_value(const nlohmann::json& value, size_t max_string, int de
     return value;
 }
 
-} // namespace km::redact
+} // namespace keybox::redact

@@ -21,6 +21,7 @@ import {
   Route,
   Search,
   Server,
+  ShieldCheck,
   StickyNote,
   Terminal,
   Trash2,
@@ -34,7 +35,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, ApiError, type HostPayload } from '../api';
-import type { HostGroup, HostInfo, HostKind, KeyInfo } from '../types';
+import type { HostGroup, HostInfo, HostKind, KeyInfo, ProxyInfo, SecurityPolicies, SecurityPolicyMode, SecurityPolicyOverrides } from '../types';
 import {
   AlgoTile,
   Alert,
@@ -42,6 +43,7 @@ import {
   CopyButton,
   EmptyState,
   Field,
+  HelpTip,
   IconButton,
   Modal,
   PasswordInput,
@@ -51,12 +53,22 @@ import {
   cx,
   useToast,
 } from '../components/ui';
+import { HostAddressModal, aliveHostAddresses } from '../components/HostAddressModal';
+import {
+  DEFAULT_SECURITY_POLICY,
+  EMPTY_SECURITY_OVERRIDES,
+  SecurityPolicyEffectiveText,
+  SecurityPolicyOverrideFields,
+  effectiveSecurityPolicy,
+} from '../components/SecurityPolicyEditor';
+import { usePersistedState } from '../lib/usePersistedState';
 import { generateStrongPassword } from '../lib/password';
 import { formatDate, relativeTime, shortFingerprint } from '../lib/format';
 
 interface Props {
   hosts: HostInfo[];
   groups: HostGroup[];
+  proxies: ProxyInfo[];
   keys: KeyInfo[];
   now: number;
   onRefresh: () => Promise<void>;
@@ -67,11 +79,16 @@ interface Props {
   kindScope?: 'kubernetes';
   onGoForwards?: () => void;
   onPortForward?: (host: HostInfo) => void;
-  onConnectInTerminal: (host: HostInfo) => void;
+  onConnectInTerminal: (host: HostInfo, address?: string) => void;
 }
 
 function hostConn(host: Pick<HostInfo, 'username' | 'hostname' | 'port'>): string {
   return `${host.username}@${host.hostname}${host.port !== 22 ? `:${host.port}` : ''}`;
+}
+
+function hostUsesJump(host: HostInfo, jumpHostId: number): boolean {
+  if (host.jump_host_id === jumpHostId) return true;
+  return Object.values(host.address_jumps ?? {}).some((value) => value === jumpHostId);
 }
 
 // ---------------------------------------------------------------------------
@@ -83,6 +100,7 @@ interface HostModalProps {
   host: HostInfo | null;
   keys: KeyInfo[];
   groups: HostGroup[];
+  proxies: ProxyInfo[];
   allHosts: HostInfo[];
   defaultGroupId: number | null;
   defaultKind?: HostKind;
@@ -91,11 +109,14 @@ interface HostModalProps {
   onGoKeys: () => void;
 }
 
-function HostModal({ open, host, keys, groups, allHosts, defaultGroupId, defaultKind = 'standard', onClose, onSaved, onGoKeys }: HostModalProps) {
+function HostModal({ open, host, keys, groups, proxies, allHosts, defaultGroupId, defaultKind = 'standard', onClose, onSaved, onGoKeys }: HostModalProps) {
   const toast = useToast();
   const activeKeys = keys.filter((k) => k.status === 'active');
   const [name, setName] = useState('');
   const [hostname, setHostname] = useState('');
+  const [extraIps, setExtraIps] = useState<string[]>([]);
+  const [extraPorts, setExtraPorts] = useState<string[]>([]);
+  const [extraMethods, setExtraMethods] = useState<string[]>([]);
   const [port, setPort] = useState('22');
   const [username, setUsername] = useState('');
   const [authType, setAuthType] = useState<'key' | 'password'>('key');
@@ -106,15 +127,44 @@ function HostModal({ open, host, keys, groups, allHosts, defaultGroupId, default
   const [notes, setNotes] = useState('');
   const [groupId, setGroupId] = useState('');
   const [isJump, setIsJump] = useState(false);
+  const [ignoreKnownHosts, setIgnoreKnownHosts] = useState(false);
   const [jumpHostId, setJumpHostId] = useState('');
+  const [proxyId, setProxyId] = useState('');
   const [kind, setKind] = useState<HostKind>('standard');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [policyOverrides, setPolicyOverrides] = useState<SecurityPolicyOverrides>(EMPTY_SECURITY_OVERRIDES);
+  const [initialPolicyOverrides, setInitialPolicyOverrides] = useState<SecurityPolicyOverrides>(EMPTY_SECURITY_OVERRIDES);
+  const [policySsh, setPolicySsh] = useState<SecurityPolicyMode | null>(null);
+  const [initialPolicySsh, setInitialPolicySsh] = useState<SecurityPolicyMode | null>(null);
+  const [policyState, setPolicyState] = useState<SecurityPolicies | null>(null);
+  const [policyLoading, setPolicyLoading] = useState(false);
+  const [policyError, setPolicyError] = useState('');
 
   useLayoutEffect(() => {
     if (!open) return;
     setName(host?.name ?? '');
     setHostname(host?.hostname ?? '');
+    const loadedExtraIps = host?.extra_ips ?? [];
+    setExtraIps(loadedExtraIps);
+    const loadedProxyJumps = host?.address_proxies ?? {};
+    const loadedAddrJumps = host?.address_jumps ?? {};
+    setExtraMethods(
+      loadedExtraIps.map((ip) => {
+        const key = ip.trim().toLowerCase();
+        if (key in loadedProxyJumps) return `proxy:${loadedProxyJumps[key]}`;
+        if (!(key in loadedAddrJumps)) return '';
+        const value = loadedAddrJumps[key];
+        return value == null ? 'direct' : `jump:${value}`;
+      }),
+    );
+    setExtraPorts(
+      loadedExtraIps.map((ip) => {
+        const key = ip.trim().toLowerCase();
+        const value = host?.address_ports?.[key];
+        return value != null ? String(value) : '';
+      }),
+    );
     setPort(String(host?.port ?? 22));
     setUsername(host?.username ?? '');
     setAuthType(host?.auth_type ?? 'key');
@@ -127,10 +177,43 @@ function HostModal({ open, host, keys, groups, allHosts, defaultGroupId, default
     const presetGroup = host ? host.group_id : defaultGroupId;
     setGroupId(presetGroup != null && groups.some((g) => g.id === presetGroup) ? String(presetGroup) : '');
     setIsJump(Boolean(host?.is_jump));
+    setIgnoreKnownHosts(Boolean(host?.ignore_known_hosts));
     setJumpHostId(host?.jump_host_id != null ? String(host.jump_host_id) : '');
+    setProxyId(host?.proxy_id != null ? String(host.proxy_id) : '');
     setKind(host ? host.kind ?? 'standard' : defaultKind);
     setError('');
     setBusy(false);
+    setPolicyOverrides(EMPTY_SECURITY_OVERRIDES);
+    setInitialPolicyOverrides(EMPTY_SECURITY_OVERRIDES);
+    setPolicySsh(null);
+    setInitialPolicySsh(null);
+    setPolicyState(null);
+    setPolicyError('');
+    setPolicyLoading(Boolean(host));
+    if (host) {
+      let cancelled = false;
+      void api
+        .getSecurityPolicies()
+        .then((res) => {
+          if (cancelled) return;
+          setPolicyState(res);
+          const device = res.devices.find((d) => d.id === host.id);
+          const overrides = device?.overrides ?? EMPTY_SECURITY_OVERRIDES;
+          setPolicyOverrides(overrides);
+          setInitialPolicyOverrides(overrides);
+          setPolicySsh(device?.ssh_override ?? null);
+          setInitialPolicySsh(device?.ssh_override ?? null);
+        })
+        .catch((e) => {
+          if (!cancelled) setPolicyError(e instanceof ApiError ? e.message : '无法读取授权策略');
+        })
+        .finally(() => {
+          if (!cancelled) setPolicyLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, host, defaultGroupId]);
 
@@ -178,6 +261,20 @@ function HostModal({ open, host, keys, groups, allHosts, defaultGroupId, default
     : jumpCandidates.length === 0
       ? '还没有设为跳板机角色的主机 — 在任意主机的编辑中开启「设为跳板机」后即可选择'
       : '选择一台已设为跳板机角色的主机；可多级串联，最多 8 级';
+  const selectedGroupPolicy = groupId && policyState ? policyState.groups.find((g) => String(g.id) === groupId)?.overrides : null;
+  const effectivePolicy = effectiveSecurityPolicy(
+    policyState?.global ?? DEFAULT_SECURITY_POLICY,
+    selectedGroupPolicy,
+    policyOverrides,
+  );
+  const selectedGroup = groupId && policyState ? policyState.groups.find((g) => String(g.id) === groupId) ?? null : null;
+  const effectiveSshPolicy: SecurityPolicyMode =
+    policySsh ?? selectedGroup?.ssh_effective ?? policyState?.ssh_global ?? 'approve';
+  const policyDirty =
+    initialPolicyOverrides.none !== policyOverrides.none ||
+    initialPolicyOverrides.low !== policyOverrides.low ||
+    initialPolicyOverrides.high !== policyOverrides.high ||
+    initialPolicySsh !== policySsh;
 
   const submit = async () => {
     if (busy) return;
@@ -192,6 +289,25 @@ function HostModal({ open, host, keys, groups, allHosts, defaultGroupId, default
     if (!trimmedUser) return setError('请填写登录用户名');
     if (/\s/.test(trimmedUser) || /[@/:]/.test(trimmedUser)) return setError('用户名不能包含空格或 @ / : 等字符');
     if (/\s/.test(trimmedHost) || /[\\/]/.test(trimmedHost)) return setError('主机地址包含无效字符');
+    const cleanedExtraIps = extraIps.map((item) => item.trim()).filter(Boolean);
+    if (cleanedExtraIps.length > 16) return setError('其他 IP 最多添加 16 个');
+    const addressSeen = new Set([trimmedHost.toLowerCase()]);
+    for (const ip of cleanedExtraIps) {
+      if (ip.length > 253 || /\s/.test(ip) || /[\\/]/.test(ip) || ip.startsWith('-')) return setError('其他 IP 地址包含无效字符');
+      const key = ip.toLowerCase();
+      if (addressSeen.has(key)) return setError('其他 IP 不能与主机地址或其他 IP 重复');
+      addressSeen.add(key);
+    }
+    const addressPorts: Record<string, number> = {};
+    for (let i = 0; i < cleanedExtraIps.length; i += 1) {
+      const rawPort = (extraPorts[i] ?? '').trim();
+      if (!rawPort) continue;
+      const portNumForIp = Number(rawPort);
+      if (!/^\d+$/.test(rawPort) || !Number.isInteger(portNumForIp) || portNumForIp < 1 || portNumForIp > 65535) {
+        return setError(`其他 IP「${cleanedExtraIps[i]}」的端口需为 1 到 65535 之间的整数`);
+      }
+      addressPorts[cleanedExtraIps[i].toLowerCase()] = portNumForIp;
+    }
     if (authType === 'key') {
       if (!keyId) return setError(activeKeys.length === 0 ? '没有可用的活跃密钥，请先创建密钥' : '请选择一把用于认证的密钥');
     } else {
@@ -199,16 +315,33 @@ function HostModal({ open, host, keys, groups, allHosts, defaultGroupId, default
       if (!password && !keepExisting) return setError('请填写登录密码');
     }
 
+    const addressJumps: Record<string, number | null> = {};
+    const addressProxies: Record<string, number> = {};
+    cleanedExtraIps.forEach((ip, index) => {
+      const selection = extraMethods[index] ?? '';
+      if (!selection) return;
+      const key = ip.toLowerCase();
+      if (selection === 'direct') addressJumps[key] = null;
+      else if (selection.startsWith('jump:')) addressJumps[key] = Number(selection.slice(5));
+      else if (selection.startsWith('proxy:')) addressProxies[key] = Number(selection.slice(6));
+    });
+
     const payload: HostPayload = {
       name: trimmedName,
       hostname: trimmedHost,
+      extra_ips: cleanedExtraIps,
+      address_jumps: addressJumps,
+      address_proxies: addressProxies,
+      address_ports: addressPorts,
       port: portNum,
       username: trimmedUser,
       auth_type: authType,
       notes: notes.trim(),
       group_id: groupId ? Number(groupId) : null,
       is_jump: isJump,
-      jump_host_id: jumpHostId ? Number(jumpHostId) : null,
+      ignore_known_hosts: ignoreKnownHosts,
+      jump_host_id: !proxyId && jumpHostId ? Number(jumpHostId) : null,
+      proxy_id: proxyId ? Number(proxyId) : null,
       kind,
     };
     if (authType === 'key') payload.key_id = Number(keyId);
@@ -218,8 +351,12 @@ function HostModal({ open, host, keys, groups, allHosts, defaultGroupId, default
 
     setBusy(true);
     try {
-      if (editing && host) await api.updateHost(host.id, payload);
-      else await api.createHost(payload);
+      if (editing && host) {
+        await api.updateHost(host.id, payload);
+        if (policyDirty) await api.saveHostSecurityPolicy(host.id, { ...policyOverrides, ssh_mode: policySsh });
+      } else {
+        await api.createHost(payload);
+      }
       toast({ kind: 'success', title: editing ? '主机已更新' : '主机已添加', message: `${trimmedUser}@${trimmedHost}:${portNum}` });
       await onSaved();
       onClose();
@@ -243,7 +380,7 @@ function HostModal({ open, host, keys, groups, allHosts, defaultGroupId, default
       }
       icon={<Server size={20} />}
       onClose={onClose}
-      width={600}
+      width={680}
       dismissible={!busy}
       footer={
         <>
@@ -291,36 +428,178 @@ function HostModal({ open, host, keys, groups, allHosts, defaultGroupId, default
             ariaLabel="主机类型"
           />
         </Field>
-        <div className="grid-host">
-          <Field label="主机地址">
-            <input className="input mono" value={hostname} onChange={(e) => setHostname(e.target.value)} placeholder="192.168.1.10 或 server.example.com" maxLength={253} spellCheck={false} autoComplete="off" />
-          </Field>
-          <Field label="端口">
-            <input
-              className="input mono"
-              value={port}
-              onChange={(e) => setPort(e.target.value.replace(/[^\d]/g, ''))}
-              placeholder="22"
-              inputMode="numeric"
-              maxLength={5}
-            />
-          </Field>
-        </div>
-        <div className="grid-2">
-          <Field label="登录用户名">
-            <input className="input mono" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="例如：deploy" maxLength={64} spellCheck={false} autoComplete="off" />
-          </Field>
-          <Field label="经跳板机连接" optional hint={jumpHint}>
-            <select className="select" value={jumpHostId} onChange={(e) => setJumpHostId(e.target.value)}>
-              <option value="">直连（不使用跳板机）</option>
-              {jumpCandidates.map((h) => (
-                <option key={h.id} value={h.id}>
-                  {h.name} · {hostConn(h)}
-                </option>
-              ))}
-            </select>
-          </Field>
-        </div>
+        <Field
+          label="地址与连接方式"
+          hint="同一设备可添加多个 IP 或域名，并为每个地址单独设置端口、跳板机或代理；留空端口时沿用主地址端口，连接方式选择「跟随默认」时沿用主地址的默认连接方式。探测时会检测全部地址，仅一个存活时自动使用它连接，多个存活时连接前由你选择。"
+        >
+          <div className="host-address-editor">
+            <div className="host-address-head" aria-hidden>
+              <span>地址</span>
+              <span>端口</span>
+              <span>连接方式</span>
+              <span />
+            </div>
+            <div className="host-address-row">
+              <div className="host-address-primary-field">
+                <span className="host-address-primary-tag">主地址</span>
+                <input
+                  className="input mono"
+                  value={hostname}
+                  onChange={(e) => setHostname(e.target.value)}
+                  placeholder="192.168.1.10 或 server.example.com"
+                  maxLength={253}
+                  spellCheck={false}
+                  autoComplete="off"
+                  aria-label="主机地址"
+                />
+              </div>
+              <input
+                className="input mono host-port-input"
+                value={port}
+                onChange={(e) => setPort(e.target.value.replace(/[^\d]/g, ''))}
+                placeholder="22"
+                inputMode="numeric"
+                maxLength={5}
+                aria-label="主地址端口"
+                title="主地址端口；其他地址留空端口时沿用此端口"
+              />
+              <select
+                className="select host-method-select"
+                value={proxyId ? `proxy:${proxyId}` : jumpHostId ? `jump:${jumpHostId}` : ''}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (value.startsWith('proxy:')) {
+                    setProxyId(value.slice(6));
+                    setJumpHostId('');
+                  } else if (value.startsWith('jump:')) {
+                    setJumpHostId(value.slice(5));
+                    setProxyId('');
+                  } else {
+                    setJumpHostId('');
+                    setProxyId('');
+                  }
+                }}
+                aria-label="主地址默认连接方式"
+                title={proxyId ? '默认连接经所选代理；单个 IP 可在下方单独改为跳板机、代理或直连' : jumpHint}
+              >
+                <option value="">直连（不使用跳板机 / 代理）</option>
+                {jumpCandidates.length > 0 && (
+                  <optgroup label="跳板机">
+                    {jumpCandidates.map((h) => (
+                      <option key={h.id} value={`jump:${h.id}`}>
+                        跳板 · {h.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {proxies.length > 0 && (
+                  <optgroup label="代理">
+                    {proxies.map((px) => (
+                      <option key={px.id} value={`proxy:${px.id}`}>
+                        代理 · {px.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+              <span className="host-address-row-spacer" />
+            </div>
+            {extraIps.map((ip, index) => (
+              <div className="host-address-row" key={index}>
+                <input
+                  className="input mono"
+                  value={ip}
+                  onChange={(e) => setExtraIps((prev) => prev.map((item, i) => (i === index ? e.target.value : item)))}
+                  placeholder="其他 IP 或 backup.example.com"
+                  maxLength={253}
+                  spellCheck={false}
+                  autoComplete="off"
+                  aria-label={`其他 IP ${index + 1}`}
+                />
+                <input
+                  className="input mono host-port-input"
+                  value={extraPorts[index] ?? ''}
+                  onChange={(e) =>
+                    setExtraPorts((prev) => {
+                      const next = [...prev];
+                      while (next.length <= index) next.push('');
+                      next[index] = e.target.value.replace(/[^\d]/g, '');
+                      return next;
+                    })
+                  }
+                  placeholder={port || '22'}
+                  inputMode="numeric"
+                  maxLength={5}
+                  aria-label={`其他 IP ${index + 1} 端口`}
+                  title="该 IP 单独使用的端口；留空沿用主地址端口"
+                />
+                <select
+                  className="select host-method-select"
+                  value={extraMethods[index] ?? ''}
+                  onChange={(e) =>
+                    setExtraMethods((prev) => {
+                      const next = [...prev];
+                      while (next.length <= index) next.push('');
+                      next[index] = e.target.value;
+                      return next;
+                    })
+                  }
+                  aria-label={`其他 IP ${index + 1} 的连接方式`}
+                  title="该 IP 单独使用的连接方式；选择「跟随默认」时沿用主地址默认连接方式"
+                >
+                  <option value="">跟随默认连接</option>
+                  <option value="direct">直连（不使用跳板机/代理）</option>
+                  {jumpCandidates.length > 0 && (
+                    <optgroup label="跳板机">
+                      {jumpCandidates.map((h) => (
+                        <option key={h.id} value={`jump:${h.id}`}>
+                          跳板 · {h.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {proxies.length > 0 && (
+                    <optgroup label="代理">
+                      {proxies.map((px) => (
+                        <option key={px.id} value={`proxy:${px.id}`}>
+                          代理 · {px.name}（{px.type} {px.host}:{px.port}）
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="移除 IP"
+                  aria-label="移除 IP"
+                  onClick={() => {
+                    setExtraIps((prev) => prev.filter((_, i) => i !== index));
+                    setExtraPorts((prev) => prev.filter((_, i) => i !== index));
+                    setExtraMethods((prev) => prev.filter((_, i) => i !== index));
+                  }}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            ))}
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm extra-ip-add"
+              onClick={() => {
+                setExtraIps((prev) => (prev.length >= 16 ? prev : [...prev, '']));
+                setExtraPorts((prev) => (prev.length >= 16 ? prev : [...prev, '']));
+                setExtraMethods((prev) => (prev.length >= 16 ? prev : [...prev, '']));
+              }}
+              disabled={extraIps.length >= 16}
+            >
+              <Plus size={14} /> 添加 IP
+            </button>
+          </div>
+        </Field>
+        <Field label="登录用户名">
+          <input className="input mono" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="例如：deploy" maxLength={64} spellCheck={false} autoComplete="off" />
+        </Field>
         <div className={cx('jump-role-box', isJump && 'jump-role-box-on')}>
           <Toggle
             checked={isJump}
@@ -332,9 +611,17 @@ function HostModal({ open, host, keys, groups, allHosts, defaultGroupId, default
             label="将这台主机设为跳板机"
             description={
               roleLocked
-                ? `已有 ${host?.jump_dependent_count} 台主机经这台主机跳转；请先调整这些主机的「经跳板机连接」，才能取消它的跳板机角色。`
-                : '设为跳板机后，其他主机即可在「经跳板机连接」中选择它；跳板机自身也可以再经另一台跳板机连接，形成多级跳板。'
+                ? `已有 ${host?.jump_dependent_count} 台主机经这台主机跳转；请先调整这些主机的默认跳板或单独 IP 跳板设置，才能取消它的跳板机角色。`
+                : '设为跳板机后，其他主机可在默认跳板或单个 IP 的跳板设置中选择它；跳板机自身也可以再经另一台跳板机连接，形成多级跳板。'
             }
+          />
+        </div>
+        <div className={cx('jump-role-box', ignoreKnownHosts && 'jump-role-box-on')}>
+          <Toggle
+            checked={ignoreKnownHosts}
+            onChange={(v) => setIgnoreKnownHosts(v)}
+            label="忽略主机密钥校验"
+            description="开启后连接该主机不校验主机密钥（内置 SSH 直接跳过校验；系统 ssh 接管配置写入 StrictHostKeyChecking no）。关闭时使用 Keybox 内置 known_hosts 数据库校验，不读写 ~/.ssh/known_hosts。"
           />
         </div>
         {jumpPreview?.broken && (
@@ -434,6 +721,38 @@ function HostModal({ open, host, keys, groups, allHosts, defaultGroupId, default
             </label>
           )}
         </div>
+
+        {editing && host && (
+          <div className="form-section">
+            <div className="form-section-title">
+              <ShieldCheck size={14} /> 授权策略（设备覆盖）
+              <HelpTip label="设备授权策略">
+                设备策略覆盖所属分组策略，分组策略覆盖全局策略；选择「继承」的等级沿用上级策略。
+                <br />
+                允许：直接自动放行；禁止：直接拒绝；审批：进入现有审批流程。密码箱获取使用条目独立授权策略（默认禁止）。无风险、低风险、高风险全部设为「禁止」的主机不会出现在 MCP list_hosts 查询结果中，但仍在主机管理界面显示。
+                <br />
+                SSH 接管策略控制系统 ssh 命令接管：允许 = 直接使用保险库凭据不弹窗；禁止 = 拒绝签名与密码获取；审批 = 每个终端会话首次使用时弹窗确认，之后本终端会话自动放行。
+              </HelpTip>
+            </div>
+            {policyError && <Alert kind="error">{policyError}</Alert>}
+            {policyLoading ? (
+              <div className="inline-hint"><Spinner size={13} /> 正在读取授权策略…</div>
+            ) : (
+              <>
+                <SecurityPolicyOverrideFields
+                  overrides={policyOverrides}
+                  effective={effectivePolicy}
+                  disabled={busy}
+                  onChange={setPolicyOverrides}
+                  sshOverride={policySsh}
+                  sshEffective={effectiveSshPolicy}
+                  onSshChange={setPolicySsh}
+                />
+                <SecurityPolicyEffectiveText effective={effectivePolicy} sshEffective={effectiveSshPolicy} />
+              </>
+            )}
+          </div>
+        )}
 
         <Field label="备注" optional>
           <textarea className="textarea" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="例如：用途、所属环境、跳板机等" rows={2} maxLength={2000} />
@@ -931,6 +1250,134 @@ function GroupJumpModal({ group, hosts, onClose, onRefresh }: GroupJumpModalProp
   );
 }
 
+interface GroupPolicyModalProps {
+  group: HostGroup | null;
+  onClose: () => void;
+  onRefresh: () => Promise<void>;
+}
+
+function GroupPolicyModal({ group, onClose, onRefresh }: GroupPolicyModalProps) {
+  const toast = useToast();
+  const [policyState, setPolicyState] = useState<SecurityPolicies | null>(null);
+  const [overrides, setOverrides] = useState<SecurityPolicyOverrides>(EMPTY_SECURITY_OVERRIDES);
+  const [initial, setInitial] = useState<SecurityPolicyOverrides>(EMPTY_SECURITY_OVERRIDES);
+  const [sshMode, setSshMode] = useState<SecurityPolicyMode | null>(null);
+  const [initialSsh, setInitialSsh] = useState<SecurityPolicyMode | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!group) return;
+    let cancelled = false;
+    setPolicyState(null);
+    setOverrides(EMPTY_SECURITY_OVERRIDES);
+    setInitial(EMPTY_SECURITY_OVERRIDES);
+    setSshMode(null);
+    setInitialSsh(null);
+    setError('');
+    setBusy(false);
+    setLoading(true);
+    void api
+      .getSecurityPolicies()
+      .then((res) => {
+        if (cancelled) return;
+        setPolicyState(res);
+        const found = res.groups.find((g) => g.id === group.id);
+        const next = found?.overrides ?? EMPTY_SECURITY_OVERRIDES;
+        setOverrides(next);
+        setInitial(next);
+        const nextSsh = found?.ssh_override ?? null;
+        setSshMode(nextSsh);
+        setInitialSsh(nextSsh);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(e instanceof ApiError ? e.message : '无法读取分组授权策略');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [group]);
+
+  const dirty =
+    initial.none !== overrides.none || initial.low !== overrides.low || initial.high !== overrides.high ||
+    initialSsh !== sshMode;
+  const effective = effectiveSecurityPolicy(policyState?.global ?? DEFAULT_SECURITY_POLICY, overrides);
+  const effectiveSsh: SecurityPolicyMode = sshMode ?? policyState?.ssh_global ?? 'approve';
+
+  const submit = async () => {
+    if (!group || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await api.saveGroupSecurityPolicy(group.id, { ...overrides, ssh_mode: sshMode });
+      toast({ kind: 'success', title: '分组授权策略已保存', message: `已更新「${group.name}」` });
+      await onRefresh();
+      onClose();
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : '保存分组授权策略失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={Boolean(group)}
+      title={group ? `设置「${group.name}」的授权策略` : ''}
+      subtitle="分组策略覆盖全局策略；设备上单独设置的策略会再覆盖分组策略。"
+      icon={<ShieldCheck size={20} />}
+      onClose={onClose}
+      width={560}
+      dismissible={!busy}
+      footer={
+        <>
+          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy}>
+            取消
+          </button>
+          <button type="button" className="btn btn-primary" onClick={() => void submit()} disabled={busy || loading || !dirty}>
+            {busy ? <Spinner size={15} /> : <ShieldCheck size={15} />}
+            {busy ? '正在保存…' : '保存授权策略'}
+          </button>
+        </>
+      }
+    >
+      {group && (
+        <div className="form-sections">
+          <div className="inline-hint">
+            <FolderOpen size={14} />
+            分组「{group.name}」共 {group.host_count} 台主机；选择「继承」的等级沿用全局策略。
+          </div>
+          {error && <Alert kind="error">{error}</Alert>}
+          {loading ? (
+            <div className="inline-hint"><Spinner size={13} /> 正在读取分组授权策略…</div>
+          ) : (
+            <>
+              <SecurityPolicyOverrideFields
+                overrides={overrides}
+                effective={effective}
+                disabled={busy}
+                onChange={setOverrides}
+                sshOverride={sshMode}
+                sshEffective={effectiveSsh}
+                onSshChange={setSshMode}
+              />
+              <SecurityPolicyEffectiveText effective={effective} sshEffective={effectiveSsh} />
+              <div className="inline-hint">
+                <ShieldCheck size={14} />
+                允许：直接自动放行；禁止：直接拒绝；审批：进入现有审批流程（密码箱获取始终需要人工审批）。
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </Modal>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Hosts page
 // ---------------------------------------------------------------------------
@@ -953,14 +1400,15 @@ function compareHostNames(a: string, b: string): number {
 }
 
 const ACTIVITY_META: Record<HostInfo['activity'], { label: string; title: string }> = {
-  active: { label: '活跃', title: '最近 30 天内成功连通过（检测连接成功即更新）' },
-  history: { label: '历史', title: '曾经成功连通，但最近一次连通已超过 30 天' },
-  never: { label: '未连接', title: '尚未成功检测过连通性' },
+  active: { label: '活跃', title: '最近 30 天内手工连接过（打开内建 SSH 会话或系统终端）' },
+  history: { label: '历史', title: '曾经手工连接过，但最近一次手工连接已超过 30 天' },
+  never: { label: '未连接', title: '尚未手工连接过（Ping 探测不计入历史连接）' },
 };
 
 export function HostsPage({
   hosts,
   groups,
+  proxies,
   keys,
   now,
   onRefresh,
@@ -974,10 +1422,21 @@ export function HostsPage({
   onPortForward,
 }: Props) {
   const toast = useToast();
-  const [selectedGroup, setSelectedGroup] = useState<GroupFilter>('all');
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
-  const [filterQuery, setFilterQuery] = useState('');
-  const [sortBy, setSortBy] = useState<HostSort>('group');
+  const [selectedGroup, setSelectedGroup] = usePersistedState<GroupFilter>('hosts.group', 'all', (raw) => {
+    if (raw === 'all' || raw === 'ungrouped') return raw;
+    return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : 'all';
+  });
+  const [statusFilter, setStatusFilter] = usePersistedState<StatusFilter>('hosts.status', 'all', (raw) =>
+    raw === 'all' || raw === 'active' || raw === 'history' || raw === 'never' ? raw : 'all',
+  );
+  const [filterQuery, setFilterQuery] = usePersistedState<string>('hosts.query', '', (raw) =>
+    typeof raw === 'string' ? raw.slice(0, 500) : '',
+  );
+  const [sortBy, setSortBy] = usePersistedState<HostSort>('hosts.sort', 'group', (raw) =>
+    raw === 'group' || raw === 'recent' || raw === 'stale' || raw === 'name' || raw === 'created' || raw === 'updated'
+      ? raw
+      : 'group',
+  );
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<HostInfo | null>(null);
   const [createDefaultGroupId, setCreateDefaultGroupId] = useState<number | null>(null);
@@ -993,6 +1452,8 @@ export function HostsPage({
   const [addingToGroup, setAddingToGroup] = useState<HostGroup | null>(null);
   const [movingHost, setMovingHost] = useState<HostInfo | null>(null);
   const [jumpGroup, setJumpGroup] = useState<HostGroup | null>(null);
+  const [policyGroup, setPolicyGroup] = useState<HostGroup | null>(null);
+  const [addressChoice, setAddressChoice] = useState<HostInfo | null>(null);
 
   // If the active group disappears (deleted elsewhere / poll refresh), fall back to "all".
   useEffect(() => {
@@ -1077,6 +1538,7 @@ export function HostsPage({
       const haystack = [
         h.name,
         h.hostname,
+        ...(h.addresses ?? []).map((a) => a.address),
         h.username,
         h.group?.name ?? '',
         h.key?.name ?? '',
@@ -1114,16 +1576,17 @@ export function HostsPage({
     try {
       const res = await api.testHost(host.id);
       if (res.ok) {
+        const aliveCount = (res.addresses ?? []).filter((item) => item.ok).length;
         toast({
           kind: 'success',
-          title: host.activity !== 'active' ? '连接成功，主机已标记为活跃' : '连接成功',
-          message: `${host.name} · ${res.latency_ms} ms${res.banner ? ` · ${res.banner}` : ''}`,
+          title: res.via_proxy ? '经系统代理探测成功' : 'Ping 探测成功',
+          message: `${host.name} · ${res.address || host.hostname} · ${res.latency_ms} ms${res.via_proxy ? ' · 经系统代理 TCP' : ''}${aliveCount > 1 ? `（${aliveCount} 个 IP 存活）` : ''}`,
         });
       } else {
         toast({
           kind: 'warning',
-          title: '探测失败，已禁用连接',
-          message: `${host.name}：${res.error || '无法连接到主机'}；重新检测成功后会恢复连接按钮`,
+          title: '探测失败',
+          message: `${host.name}：${res.error || '无法连通'}；请检查网络或系统代理后重试`,
         });
       }
       await onRefresh();
@@ -1139,7 +1602,12 @@ export function HostsPage({
       toast({ kind: 'warning', title: '无法连接：探测失败', message: '最近一次探测未能连接到该主机，请先重新「检测连接」' });
       return;
     }
-    onConnectInTerminal(host);
+    const alive = aliveHostAddresses(host);
+    if (alive.length > 1) {
+      setAddressChoice(host);
+      return;
+    }
+    onConnectInTerminal(host, alive.length === 1 ? alive[0].address : undefined);
   };
 
   const revealPassword = async (host: HostInfo) => {
@@ -1231,8 +1699,11 @@ export function HostsPage({
             <Boxes size={18} />
           </span>
           <div className="kube-host-banner-text">
-            <strong>Kubernetes（K8s）主机管理</strong>
-            <span>这里只列出主机类型为 Kubernetes 的主机。可像普通主机一样分组、绑定跳板机、使用内建 SSH 终端（支持经跳板链登录）、通过密码部署公钥，并为节点或集群服务创建 SSH 端口映射。</span>
+            <strong>
+              Kubernetes（K8s）主机管理
+              <HelpTip>这里只列出类型为 Kubernetes 的主机；可像普通主机一样分组、绑定跳板机、使用内建 SSH（支持跳板链）、部署公钥与创建端口映射。</HelpTip>
+            </strong>
+            <span>仅显示 Kubernetes 类型主机</span>
           </div>
           <button type="button" className="btn btn-secondary btn-sm" onClick={onGoForwards}>
             <Network size={14} /> 管理端口映射
@@ -1290,6 +1761,9 @@ export function HostsPage({
             </button>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setJumpGroup(activeGroup)}>
               <Waypoints size={14} /> 设置跳板机
+            </button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setPolicyGroup(activeGroup)}>
+              <ShieldCheck size={14} /> 授权策略
             </button>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setGroupModal({ mode: 'rename', group: activeGroup })}>
               <Pencil size={14} /> 重命名
@@ -1384,7 +1858,7 @@ export function HostsPage({
             <EmptyState
               icon={<Boxes size={26} />}
               title="还没有 Kubernetes 主机"
-              description="把 Kubernetes 节点登记为 Kubernetes 主机，便于集中管理密钥、跳板关系与 SSH 端口映射。添加主机时类型会自动设为 Kubernetes（K8s）；也可以在本页从已有远程主机编辑其类型。"
+              description="登记 Kubernetes 节点，统一管理密钥、跳板关系与端口映射。"
               action={
                 <button type="button" className="btn btn-primary" onClick={() => openCreate(activeGroup?.id ?? null)}>
                   <Plus size={16} /> 添加第一台 Kubernetes 主机
@@ -1397,8 +1871,8 @@ export function HostsPage({
             title="还没有登记远程主机"
             description={
               groups.length > 0
-                ? '选择上方的分组后可在组内新建主机，也可以直接添加主机或从 ~/.ssh 导入。'
-                : '把常用服务器登记进来，绑定 SSH 密钥或加密保存登录密码，随时检测端口连通性，并在轮换密钥时一键迁移。也可以直接从 ~/.ssh/config 与 known_hosts 导入已有主机。'
+                ? '选择分组后可在组内新建主机，或直接添加主机。'
+                : '登记服务器并绑定密钥或密码，可检测连通性并从 ~/.ssh 导入。'
             }
             action={
               <div className="empty-actions">
@@ -1457,10 +1931,10 @@ export function HostsPage({
               filterQuery.trim()
                 ? `没有找到名称、IP、用户、分组或备注匹配「${filterQuery.trim()}」的主机。`
                 : statusFilter === 'never'
-                  ? '当前范围内所有主机都成功连通过了，没有「未连接」状态的主机。'
+                  ? '当前范围内所有主机都手工连接过了，没有「未连接」状态的主机。'
                   : statusFilter === 'history'
-                    ? '当前范围内没有超过 30 天未连通的「历史」主机。对主机点击「检测连接」成功后，它会保持或变为「活跃」。'
-                    : '当前范围内没有最近 30 天内成功连通过的「活跃」主机。可以点击主机卡片上的「检测连接」来刷新活跃状态。'
+                    ? '当前范围内没有超过 30 天未手工连接的「历史」主机。Ping 探测不会更新历史连接。'
+                    : '当前范围内没有最近 30 天内手工连接过的「活跃」主机。打开内建 SSH 会话或系统终端后会更新活跃状态。'
             }
             action={
               <div className="empty-actions">
@@ -1492,8 +1966,22 @@ export function HostsPage({
                 {(() => {
                   const probe = host.probe ?? { status: 'unknown' as const, at: null, latency_ms: null, error: '', banner: '' };
                   const probeFailed = probe.status === 'failed';
+                  const addresses = host.addresses ?? [];
+                  const aliveAddresses = aliveHostAddresses(host);
+                  const probeAddressesText =
+                    addresses.length > 1
+                      ? `；地址状态：${addresses
+                          .map((item) => `${item.address} ${item.probe.status === 'ok' ? `存活(${item.probe.latency_ms ?? 0}ms)` : item.probe.status === 'failed' ? '失败' : '未探测'}`)
+                          .join(' / ')}`
+                      : '';
                   const keyAuth = host.auth_type === 'key';
-                  const jumpRelation = host.jump_host_id != null
+                  const jumpRelation = host.proxy_id != null
+                    ? {
+                        tone: 'steel',
+                        icon: <Network size={14} />,
+                        title: `默认经代理「${host.proxy?.name ?? '#' + host.proxy_id}」连接${host.proxy ? `（${host.proxy.type} ${host.proxy.host}:${host.proxy.port}）` : ''}`,
+                      }
+                    : host.jump_host_id != null
                     ? host.uses_jump
                       ? {
                           tone: 'steel',
@@ -1507,20 +1995,32 @@ export function HostsPage({
                           icon: <TriangleAlert size={14} />,
                           title: `跳板机关系异常：${host.jump_error ?? '配置无效'}`,
                         }
-                    : { tone: 'muted', icon: <Cable size={14} />, title: '直连：不经过跳板机' };
+                    : host.global_jump_skipped
+                      ? { tone: 'muted', icon: <Cable size={14} />, title: '内网设备：已跳过全局跳板机代理（与当前本机位于同一内网网段，直接连接）' }
+                      : host.uses_jump
+                        ? {
+                            tone: 'steel',
+                            icon: <Route size={14} />,
+                            title: `经全局跳板机（${host.jump_chain.length} 级）：${host.jump_chain
+                              .map((c) => `${c.name}（${c.target}）`)
+                              .join(' → ')} → 目标主机`,
+                          }
+                        : host.jump_error
+                          ? { tone: 'warn', icon: <TriangleAlert size={14} />, title: `全局跳板机关系异常：${host.jump_error}` }
+                          : { tone: 'muted', icon: <Cable size={14} />, title: '直连：不经过跳板机' };
                   const activityMeta = ACTIVITY_META[host.activity] ?? ACTIVITY_META.never;
                   const activityTitle = `${activityMeta.label}：${activityMeta.title}${
-                    host.last_connected_at ? `；上次成功连通：${relativeTime(host.last_connected_at, now)}` : ''
+                    host.last_connected_at ? `；上次手工连接：${relativeTime(host.last_connected_at, now)}` : ''
                   }`;
                   const activityTone = host.activity === 'active' ? 'moss' : host.activity === 'history' ? 'warn' : 'muted';
                   const activityIcon =
                     host.activity === 'active' ? <Activity size={14} /> : host.activity === 'history' ? <History size={14} /> : <CircleDashed size={14} />;
                   const probeTone = probeFailed ? 'danger' : probe.status === 'ok' ? 'moss' : 'muted';
                   const probeTitle = probeFailed
-                    ? `探测失败：${probe.error || '无法连接到主机'}${probe.at ? `（${relativeTime(probe.at, now)}）` : ''}。已禁用「连接」；重新探测成功后会恢复`
+                    ? `${probe.via_proxy ? '经系统代理探测' : 'Ping 探测'}失败：${probe.error || '无法连通'}${probe.at ? `（${relativeTime(probe.at, now)}）` : ''}。已禁用「连接」；重新探测成功后会恢复${probeAddressesText}`
                     : probe.status === 'ok'
-                      ? `探测正常：${probe.latency_ms ?? 0} ms${probe.banner ? ` · ${probe.banner}` : ''}${probe.at ? `（${relativeTime(probe.at, now)}）` : ''}`
-                      : '尚未探测：点击探测图标测试连通性；未探测前仍可尝试连接';
+                      ? `${probe.via_proxy ? '经系统代理 TCP 探测' : 'Ping 探测'}正常：${probe.latency_ms ?? 0} ms${probe.at ? `（${relativeTime(probe.at, now)}）` : ''}${probeAddressesText}`
+                      : `尚未探测：点击探测图标测试连通性；未探测前仍可尝试连接${probeAddressesText}`;
                   const authTitle = keyAuth
                     ? host.key
                       ? `密钥认证：${host.key.name}（${host.key.type_label}）${host.key.active ? '' : ' · 密钥已失效，内建终端无法连接'} · 点击查看密钥`
@@ -1532,8 +2032,12 @@ export function HostsPage({
                       : '尚未绑定认证密钥：内建 SSH 终端无法连接，请点击顶部密钥图标编辑主机'
                     : '登录密码已使用主密码加密保存在保险库中；点击眼睛或顶部锁图标查看';
                   const connectTitle = probeFailed
-                    ? `无法连接：最近一次探测失败（${probe.error || '无法连接到主机'}）。请先重新探测，成功后才能连接`
-                    : '连接：在内建 SSH 终端中打开会话（使用保险库中的密钥或登录密码，支持多级跳板链）';
+                    ? `无法连接：最近一次 Ping 探测失败（${probe.error || '无法 Ping 通'}）。请先重新探测，成功后才能连接`
+                    : aliveAddresses.length > 1
+                      ? `多个 IP 探测存活（${aliveAddresses.map((item) => item.address).join('、')}），点击选择本次连接地址`
+                      : aliveAddresses.length === 1 && aliveAddresses[0].address !== host.hostname
+                        ? `连接：将根据探测结果自动使用存活地址 ${aliveAddresses[0].address}`
+                        : '连接：在内建 SSH 终端中打开会话（使用保险库中的密钥或登录密码，支持多级跳板链）';
                   const connectDisabled = probeFailed;
                   return (
                     <>
@@ -1549,9 +2053,14 @@ export function HostsPage({
                             )}
                           </h3>
                           <div className="host-conn-line">
-                            <span className="mono host-conn-addr" title={hostConn(host)}>
+                            <span className="mono host-conn-addr" title={`${hostConn(host)}${probeAddressesText}`}>
                               {hostConn(host)}
                             </span>
+                            {(host.extra_ips?.length ?? 0) > 0 && (
+                              <span className="host-ip-more" title={`共 ${addresses.length} 个地址${probeAddressesText}`}>
+                                +{host.extra_ips?.length ?? 0} IP
+                              </span>
+                            )}
                             <span className="host-conn-sep">·</span>
                             <span className="host-conn-group" title={`分组：${host.group?.name ?? '未分组'}`}>
                               <FolderOpen size={11} /> {host.group?.name ?? '未分组'}
@@ -1688,7 +2197,7 @@ export function HostsPage({
                             title={
                               isTesting
                                 ? '正在探测…'
-                                : '检测连接：从本机发起 TCP 连接并读取 SSH 标识（3 秒超时）；探测失败会禁用「连接」'
+                                : '检测连接：直连目标使用 ICMP Ping，经系统代理的目标使用代理 TCP 连通性探测（3 秒超时，不登录、不发送凭据）；探测失败会禁用「连接」'
                             }
                             aria-label="检测连接"
                           >
@@ -1734,16 +2243,34 @@ export function HostsPage({
         </div>
       )}
 
-      <div className="page-footnote">
+      <div className="page-footnote page-footnote-compact">
         <KeyRound size={14} />
-        「连接」会跳转到内建 SSH 终端页面并打开新的会话标签页，直接使用保险库中的绑定密钥（含口令）或登录密码完成认证，支持经跳板机多级链路（每一跳独立校验 known_hosts）；凭据只在进程内存中使用，不会写入命令或日志；最近一次探测失败的主机仍禁用连接。「检测连接」只发起 TCP 连接并读取 SSH 标识，不发送凭据；主机卡片右下角的部署按钮可通过服务器登录密码把活跃密钥的公钥追加到远端 ~/.ssh/authorized_keys。分组、跳板机角色与跳板关系只用于整理与路由主机，不会修改目标服务器。
+        <span>内建 SSH 连接与安全说明</span>
+        <HelpTip label="主机连接与安全说明">
+          「连接」会在内建 SSH 终端使用保险库凭据认证，支持多级跳板链并逐跳使用 Keybox known_hosts 数据库校验（可按主机忽略）；凭据只在进程内存中使用，不写入命令或日志。
+          <br />
+          系统代理开启时，外部或公司内网目标经 SOCKS5 / HTTP CONNECT 访问，本机与同内网直连；也可在「代理设置」页保存多个自定义代理（HTTP CONNECT / SOCKS5 / SOCKS4 / SOCKS4a），按主机或单个 IP 选择；探测失败的主机禁止连接。
+          <br />
+          只有手工打开会话才计入历史连接；部署按钮通过服务器密码把公钥追加到远端 <code>authorized_keys</code>。分组、跳板角色与关系不会修改目标服务器。
+        </HelpTip>
       </div>
+
+      <HostAddressModal
+        host={addressChoice}
+        onClose={() => setAddressChoice(null)}
+        onSelect={(address) => {
+          const target = addressChoice;
+          setAddressChoice(null);
+          if (target) onConnectInTerminal(target, address);
+        }}
+      />
 
       <HostModal
         open={modalOpen}
         host={editing}
         keys={keys}
         groups={groups}
+        proxies={proxies}
         allHosts={hosts}
         defaultGroupId={createDefaultGroupId}
         defaultKind={kindScope ?? 'standard'}
@@ -1765,6 +2292,8 @@ export function HostsPage({
 
       <GroupJumpModal group={jumpGroup} hosts={hosts} onClose={() => setJumpGroup(null)} onRefresh={onRefresh} />
 
+      <GroupPolicyModal group={policyGroup} onClose={() => setPolicyGroup(null)} onRefresh={onRefresh} />
+
       <ConfirmDialog
         open={Boolean(deleting)}
         danger
@@ -1778,17 +2307,19 @@ export function HostsPage({
               <p>
                 <strong>{deleting.name}</strong>（<span className="mono">{hostConn(deleting)}</span>）将从主机列表中移除。
               </p>
-              {hosts.some((h) => h.jump_host_id === deleting.id) && (
+              {deleting.jump_dependent_count > 0 && (
                 <p className="danger-text">
-                  有 {hosts.filter((h) => h.jump_host_id === deleting.id).length} 台主机（
-                  {hosts
-                    .filter((h) => h.jump_host_id === deleting.id)
-                    .map((h) => h.name)
-                    .join('、')}
-                  ）正在经它跳转，删除后这些主机将改为直连。
+                  有 {deleting.jump_dependent_count} 台主机
+                  {hosts.filter((h) => hostUsesJump(h, deleting.id)).length > 0
+                    ? `（${hosts
+                        .filter((h) => hostUsesJump(h, deleting.id))
+                        .map((h) => h.name)
+                        .join('、')}）`
+                    : ''}
+                  正在经它跳转，删除后这些主机将改为直连。
                 </p>
               )}
-              <p className="muted">只删除 Keymaker 中保存的主机记录与凭据，不会对目标服务器做任何改动。</p>
+              <p className="muted">只删除 Keybox 中保存的主机记录与凭据，不会对目标服务器做任何改动。</p>
             </div>
           ) : null
         }

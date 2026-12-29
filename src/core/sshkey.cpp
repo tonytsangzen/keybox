@@ -8,7 +8,10 @@
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/ec.h>
+#include <openssl/ecdsa.h>
 #include <openssl/evp.h>
+#include <openssl/param_build.h>
+#include <openssl/params.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 
@@ -21,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-namespace km::sshkey {
+namespace keybox::sshkey {
 namespace {
 
 constexpr const char* kOpenSshBegin = "-----BEGIN OPENSSH PRIVATE KEY-----";
@@ -587,8 +590,8 @@ PubInfo analyze_public_blob(std::string_view blob) {
 std::string current_username_host() {
     const char* user = std::getenv("USER");
     if (!user) user = std::getenv("USERNAME");
-    std::string u = user ? user : "keymaker";
-    return u + "@keymaker";
+    std::string u = user ? user : "keybox";
+    return u + "@keybox";
 }
 
 } // namespace
@@ -788,6 +791,196 @@ std::string change_passphrase(const std::string& pem, const std::string& old_pas
     return build_pem(c.pub_blobs[0], d.payload, new_passphrase);
 }
 
+namespace {
+
+struct PkeyDeleter {
+    void operator()(EVP_PKEY* p) const { EVP_PKEY_free(p); }
+};
+using PkeyPtr = std::unique_ptr<EVP_PKEY, PkeyDeleter>;
+
+BnPtr bn_from_mpint(std::string_view raw) {
+    size_t off = 0;
+    while (off + 1 < raw.size() && raw[off] == '\0') ++off;
+    BIGNUM* bn = BN_bin2bn(reinterpret_cast<const unsigned char*>(raw.data() + off),
+                           static_cast<int>(raw.size() - off), nullptr);
+    if (!bn) throw Error("internal", "无法读取密钥大整数", 500);
+    return BnPtr(bn);
+}
+
+PkeyPtr evp_from_data(const char* name, OSSL_PARAM_BLD* bld, int selection) {
+    OSSL_PARAM* params = OSSL_PARAM_BLD_to_param(bld);
+    if (!params) {
+        OSSL_PARAM_BLD_free(bld);
+        throw Error("internal", "无法构造密钥参数", 500);
+    }
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_name(nullptr, name, nullptr);
+    EVP_PKEY* raw = nullptr;
+    bool ok = ctx && EVP_PKEY_fromdata_init(ctx) == 1 &&
+              EVP_PKEY_fromdata(ctx, &raw, selection, params) == 1 && raw != nullptr;
+    EVP_PKEY_CTX_free(ctx);
+    OSSL_PARAM_free(params);
+    OSSL_PARAM_BLD_free(bld);
+    if (!ok) {
+        if (raw) EVP_PKEY_free(raw);
+        throw Error("unsupported_key", "无法从 OpenSSH 私钥构建签名密钥", 400);
+    }
+    return PkeyPtr(raw);
+}
+
+PkeyPtr pkey_from_payload(const DecryptedPrivate& d, const std::string& expected_ssh_type) {
+    Reader r(d.payload);
+    std::string key_type(r.str());
+    if (key_type != expected_ssh_type) bad_key("私钥类型与公钥不一致");
+    if (key_type == "ssh-ed25519") {
+        r.str(); // public key
+        std::string sk(r.str());
+        if (sk.size() != 64) {
+            crypto::secure_zero(sk);
+            bad_key("Ed25519 私钥数据无效");
+        }
+        EVP_PKEY* raw = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr,
+                                                     reinterpret_cast<const unsigned char*>(sk.data()), 32);
+        crypto::secure_zero(sk);
+        if (!raw) throw Error("internal", "无法加载 Ed25519 私钥", 500);
+        return PkeyPtr(raw);
+    }
+    if (key_type == "ssh-rsa") {
+        BnPtr n = bn_from_mpint(r.str());
+        BnPtr e = bn_from_mpint(r.str());
+        BnPtr dd = bn_from_mpint(r.str());
+        bn_from_mpint(r.str()); // iqmp, recomputed by OpenSSL
+        BnPtr p = bn_from_mpint(r.str());
+        BnPtr q = bn_from_mpint(r.str());
+        OSSL_PARAM_BLD* bld = OSSL_PARAM_BLD_new();
+        if (!bld) throw Error("internal", "无法创建密钥参数", 500);
+        bool ok = OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_N, n.get()) == 1 &&
+                  OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_E, e.get()) == 1 &&
+                  OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_D, dd.get()) == 1 &&
+                  OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_FACTOR1, p.get()) == 1 &&
+                  OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_FACTOR2, q.get()) == 1;
+        if (!ok) {
+            OSSL_PARAM_BLD_free(bld);
+            throw Error("internal", "无法设置 RSA 密钥参数", 500);
+        }
+        return evp_from_data("RSA", bld, EVP_PKEY_KEYPAIR);
+    }
+    if (key_type.rfind("ecdsa-sha2-", 0) == 0) {
+        std::string curve(r.str());
+        std::string point(r.str());
+        BnPtr priv = bn_from_mpint(r.str());
+        std::string group;
+        if (curve == "nistp256") group = "prime256v1";
+        else if (curve == "nistp384") group = "secp384r1";
+        else if (curve == "nistp521") group = "secp521r1";
+        else throw Error("unsupported_key", "不支持的椭圆曲线: " + curve, 400);
+        OSSL_PARAM_BLD* bld = OSSL_PARAM_BLD_new();
+        if (!bld) throw Error("internal", "无法创建密钥参数", 500);
+        bool ok = OSSL_PARAM_BLD_push_utf8_string(bld, OSSL_PKEY_PARAM_GROUP_NAME, group.c_str(), 0) == 1 &&
+                  OSSL_PARAM_BLD_push_octet_string(bld, OSSL_PKEY_PARAM_PUB_KEY, point.data(), point.size()) == 1 &&
+                  OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PRIV_KEY, priv.get()) == 1;
+        if (!ok) {
+            OSSL_PARAM_BLD_free(bld);
+            throw Error("internal", "无法设置椭圆曲线密钥参数", 500);
+        }
+        return evp_from_data("EC", bld, EVP_PKEY_KEYPAIR);
+    }
+    throw Error("unsupported_key", "不支持的密钥类型: " + key_type, 400);
+}
+
+std::string evp_sign_der(EVP_PKEY* pkey, const EVP_MD* md, std::string_view data) {
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (!ctx) throw Error("internal", "无法创建签名上下文", 500);
+    EVP_PKEY_CTX* pctx = nullptr;
+    bool ok = EVP_DigestSignInit(ctx, &pctx, md, nullptr, pkey) == 1;
+    if (ok && md && EVP_PKEY_get_base_id(pkey) == EVP_PKEY_RSA) {
+        ok = EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PADDING) == 1;
+    }
+    if (ok) ok = EVP_DigestSignUpdate(ctx, data.data(), data.size()) == 1;
+    size_t len = 0;
+    if (ok) ok = EVP_DigestSignFinal(ctx, nullptr, &len) == 1;
+    std::string sig;
+    if (ok) {
+        sig.resize(len);
+        ok = EVP_DigestSignFinal(ctx, reinterpret_cast<unsigned char*>(sig.data()), &len) == 1;
+        sig.resize(len);
+    }
+    EVP_MD_CTX_free(ctx);
+    if (!ok) throw Error("internal", "SSH 签名失败", 500);
+    return sig;
+}
+
+} // namespace
+
+std::string sign_ssh(const std::string& pem, const std::string& passphrase, std::string_view data, uint32_t flags) {
+    bool legacy = false;
+    std::string normalized = normalize_to_openssh(pem, legacy);
+    std::string raw = extract_pem_body(normalized, "OPENSSH PRIVATE KEY");
+    Container c = parse_container(raw);
+    const bool encrypted = c.cipher != "none";
+    if (encrypted && passphrase.empty()) throw Error("passphrase_required", "该密钥已加密，请输入口令", 400);
+    bool unused = false;
+    DecryptedPrivate d = decrypt_payload(c, encrypted ? passphrase : "", unused);
+    PkeyPtr pkey;
+    try {
+        pkey = pkey_from_payload(d, d.key_type);
+    } catch (...) {
+        crypto::secure_zero(d.payload);
+        throw;
+    }
+    crypto::secure_zero(d.payload);
+
+    std::string alg;
+    std::string sig_blob_body;
+    if (d.key_type == "ssh-ed25519") {
+        alg = "ssh-ed25519";
+        EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+        if (!ctx) throw Error("internal", "无法创建签名上下文", 500);
+        std::string sig(64, '\0');
+        size_t len = sig.size();
+        bool ok = EVP_DigestSignInit(ctx, nullptr, nullptr, nullptr, pkey.get()) == 1 &&
+                  EVP_DigestSign(ctx, reinterpret_cast<unsigned char*>(sig.data()), &len,
+                                 reinterpret_cast<const unsigned char*>(data.data()), data.size()) == 1;
+        EVP_MD_CTX_free(ctx);
+        if (!ok || len != 64) throw Error("internal", "Ed25519 签名失败", 500);
+        sig_blob_body = std::move(sig);
+    } else if (d.key_type == "ssh-rsa") {
+        const EVP_MD* md = EVP_sha1();
+        alg = "ssh-rsa";
+        if (flags & 4) {
+            md = EVP_sha512();
+            alg = "rsa-sha2-512";
+        } else if (flags & 2) {
+            md = EVP_sha256();
+            alg = "rsa-sha2-256";
+        }
+        sig_blob_body = evp_sign_der(pkey.get(), md, data);
+    } else if (d.key_type.rfind("ecdsa-sha2-", 0) == 0) {
+        alg = d.key_type;
+        const EVP_MD* md = EVP_sha256();
+        if (d.key_type == "ecdsa-sha2-nistp384") md = EVP_sha384();
+        else if (d.key_type == "ecdsa-sha2-nistp521") md = EVP_sha512();
+        std::string der = evp_sign_der(pkey.get(), md, data);
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(der.data());
+        ECDSA_SIG* esig = d2i_ECDSA_SIG(nullptr, &p, static_cast<long>(der.size()));
+        if (!esig) throw Error("internal", "ECDSA 签名编码失败", 500);
+        const BIGNUM* r_bn = nullptr;
+        const BIGNUM* s_bn = nullptr;
+        ECDSA_SIG_get0(esig, &r_bn, &s_bn);
+        Writer sigw;
+        write_mpint(sigw, r_bn);
+        write_mpint(sigw, s_bn);
+        ECDSA_SIG_free(esig);
+        sig_blob_body = std::move(sigw.buf);
+    } else {
+        throw Error("unsupported_key", "不支持的密钥类型: " + d.key_type, 400);
+    }
+
+    Writer out;
+    out.str(alg);
+    out.str(sig_blob_body);
+    return out.buf;
+}
+
 std::string make_public_line(const std::string& ssh_type, const std::string& public_blob) {
     return ssh_type + " " + crypto::b64_encode(public_blob);
 }
@@ -820,4 +1013,4 @@ std::string comment_from_pub_file(const std::string& pub_content) {
     return line.substr(p4);
 }
 
-} // namespace km::sshkey
+} // namespace keybox::sshkey

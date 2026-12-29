@@ -32,6 +32,7 @@ import {
   ConfirmDialog,
   EmptyState,
   Field,
+  HelpTip,
   Modal,
   Spinner,
   cx,
@@ -1059,7 +1060,7 @@ export function KubernetesPage({ hosts, kubeDir, onRefresh, onConnectPod, openIm
           deleting ? (
             <div className="stack-12">
               <p>
-                <strong>{deleting.name}</strong>（<span className="mono">{deleting.filename}</span> · {deleting.clusters} 个集群）将从 Keymaker 保险库中移除。
+                <strong>{deleting.name}</strong>（<span className="mono">{deleting.filename}</span> · {deleting.clusters} 个集群）将从 Keybox 保险库中移除。
               </p>
               <p className="muted">只删除保险库中的加密记录，不会删除 .kube 目录中已存在或已导出的文件，也不会影响任何集群。</p>
             </div>
@@ -1094,11 +1095,17 @@ export function KubernetesPage({ hosts, kubeDir, onRefresh, onConnectPod, openIm
           <Boxes size={18} />
         </span>
         <div>
-          <strong>Kubernetes 集群入口</strong>
-          <p>
-            从 <code>.kube</code> 目录导入 kubeconfig 后生成集群卡片，一个卡片代表一个集群入口；可为每个集群配置 SSH 跳板机。
-            点击卡片进入 Pods 管理页面，自动探测并取回 Pods 列表生成卡片，可直接连接进入 Pod 终端。
-          </p>
+          <strong>
+            Kubernetes 集群入口
+            <HelpTip label="Kubernetes 集群说明" className="help-tip-inline">
+              从 <code>.kube</code> 导入 kubeconfig 后生成集群卡片，可为每个集群配置 SSH 跳板机。点击卡片进入 Pods 管理并直接连接 Pod 终端。
+              <br />
+              默认目录 <code>~/.kube</code>（可用 <code>--kube-dir</code> 指定）。kubeconfig 常含访问令牌或客户端私钥，Keybox 仅在保险库保存 AES-256-GCM 密文，卡片只显示摘要。
+              <br />
+              Pod 探测与连接使用的临时 kubeconfig 仅在内部生成（0600）并自动清理；删除保险库记录不会删除本机文件。
+            </HelpTip>
+          </strong>
+          <p>导入 kubeconfig，经跳板访问集群与 Pods</p>
         </div>
       </div>
 
@@ -1244,14 +1251,6 @@ export function KubernetesPage({ hosts, kubeDir, onRefresh, onConnectPod, openIm
           })}
         </div>
       )}
-
-      <div className="page-footnote">
-        <LockKeyhole size={14} />
-        <span>
-          .kube 目录默认是 <code>~/.kube</code>（可用启动参数 <code>--kube-dir</code> 指定）。kubeconfig 常包含集群访问令牌或客户端私钥，Keymaker
-          只在保险库中保存其 AES-256-GCM 密文，卡片仅展示摘要信息；Pod 探测与连接使用的临时 kubeconfig 仅在 Keymaker 内部生成（0600）并自动清理。删除保险库记录不会删除本机 .kube 中的文件。
-        </span>
-      </div>
 
       {modals}
     </div>

@@ -38,7 +38,7 @@
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
-namespace km::podterm {
+namespace keybox::podterm {
 namespace {
 
 constexpr size_t kOutputQueueSoftLimit = 2u * 1024 * 1024;
@@ -474,6 +474,9 @@ json PodTerminalManager::create_session(int64_t kube_config_id, const json& para
         long maxfd = ::sysconf(_SC_OPEN_MAX);
         if (maxfd < 0 || maxfd > 4096) maxfd = 1024;
         for (int fd = 3; fd < maxfd; ++fd) ::close(fd);
+        for (const auto& kv : proxy_child_env(outcome.proxy)) {
+            ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+        }
         const std::string exe = proc::kubectl_executable();
         std::vector<char*> cargv;
         cargv.push_back(const_cast<char*>(exe.c_str()));
@@ -481,7 +484,7 @@ json PodTerminalManager::create_session(int64_t kube_config_id, const json& para
         cargv.push_back(nullptr);
         if (exe.find('/') != std::string::npos) ::execv(exe.c_str(), cargv.data());
         else ::execvp(exe.c_str(), cargv.data());
-        const char msg[] = "无法启动 kubectl：未找到可执行文件或没有执行权限（可通过环境变量 KEYMAKER_KUBECTL 指定路径）\r\n";
+        const char msg[] = "无法启动 kubectl：未找到可执行文件或没有执行权限（可通过环境变量 KEYBOX_KUBECTL 指定路径）\r\n";
         ssize_t ig = ::write(STDERR_FILENO, msg, sizeof(msg) - 1);
         (void)ig;
         ::_exit(127);
@@ -736,4 +739,4 @@ void PodTerminalManager::shutdown() {
     impl.subs.clear();
 }
 
-} // namespace km::podterm
+} // namespace keybox::podterm

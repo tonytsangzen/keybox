@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../api';
 import type { HostInfo, PortForwardInfo } from '../types';
-import { Alert, ConfirmDialog, EmptyState, Field, Modal, Spinner, Toggle, cx, useToast } from '../components/ui';
+import { Alert, ConfirmDialog, EmptyState, Field, HelpTip, Modal, Spinner, Toggle, cx, useToast } from '../components/ui';
 import { formatDateTime } from '../lib/format';
 
 interface PortForwardsPageProps {
@@ -31,6 +31,7 @@ interface ForwardForm {
   local_port: string;
   remote_host: string;
   remote_port: string;
+  auto_start: boolean;
 }
 
 function errorText(e: unknown, fallback: string): string {
@@ -60,6 +61,7 @@ export function PortForwardsPage({
     local_port: '',
     remote_host: '',
     remote_port: '',
+    auto_start: false,
   });
   const [startAfterSave, setStartAfterSave] = useState(true);
   const [formError, setFormError] = useState('');
@@ -96,6 +98,7 @@ export function PortForwardsPage({
         local_port: host ? String(host.kind === 'kubernetes' ? 16443 : 2222) : '',
         remote_host: host ? '127.0.0.1' : '',
         remote_port: host ? String(host.kind === 'kubernetes' ? 6443 : host.port) : '',
+        auto_start: false,
       });
       setStartAfterSave(true);
       setFormError('');
@@ -119,6 +122,7 @@ export function PortForwardsPage({
       local_port: String(rule.local_port),
       remote_host: rule.remote_host,
       remote_port: String(rule.remote_port),
+      auto_start: Boolean(rule.auto_start),
     });
     setStartAfterSave(rule.runtime.running);
     setFormError('');
@@ -192,6 +196,7 @@ export function PortForwardsPage({
       local_port: localPort,
       remote_host: remoteHost,
       remote_port: remotePort,
+      auto_start: form.auto_start,
     };
     setFormBusy(true);
     try {
@@ -273,10 +278,17 @@ export function PortForwardsPage({
           <Network size={18} />
         </span>
         <div>
-          <strong>SSH 本地端口映射（支持多级跳板链）</strong>
-          <p>
-            把本机 <code>127.0.0.1:&lt;本地端口&gt;</code> 经 SSH 主机（或它的跳板链）转发到远端主机与端口，适合访问只能从跳板机 / K8s 节点内网到达的服务（例如 Kubelet、K8s API、数据库或内网 Web）。隧道由内建 libssh2 客户端维护，关闭 Web 面板不会中断；锁定保险库时会停止全部隧道。
-          </p>
+          <strong>
+            SSH 本地端口映射
+            <HelpTip label="端口映射说明" className="help-tip-inline">
+              把本机 <code>127.0.0.1:&lt;本地端口&gt;</code> 经 SSH 主机（或跳板链）转发到远端地址，适合访问仅内网可达的 Kubelet、K8s API、数据库或 Web 服务。
+              <br />
+              隧道由内建 libssh2 客户端维护，关闭页面不会中断；锁定保险库会停止全部隧道。只监听本机回环地址，不暴露到局域网或公网。
+              <br />
+              每个入站连接使用所选主 SSH 凭据建立加密隧道；运行日志只记录规则变更，不记录转发数据。
+            </HelpTip>
+          </strong>
+          <p>本机回环转发到内网服务</p>
         </div>
       </div>
 
@@ -287,7 +299,7 @@ export function PortForwardsPage({
           <EmptyState
             icon={<Server size={26} />}
             title="还没有可用的 SSH 主机"
-            description="端口映射需要一台可 SSH 登录的远程主机（或跳板机）作为转发节点。请先添加主机并绑定密钥或登录密码。"
+            description="端口映射需要一台可 SSH 登录的主机作为转发节点。"
             action={
               <button type="button" className="btn btn-primary" onClick={onGoHosts}>
                 <Plus size={16} /> 前往远程主机
@@ -338,10 +350,17 @@ export function PortForwardsPage({
                       <>
                         <span className="pf-status-dot is-running" /> 运行中
                       </>
+                    ) : rule.auto_start ? (
+                      '等待恢复'
                     ) : (
                       '已停止'
                     )}
                   </span>
+                  {rule.auto_start && (
+                    <span className="pf-status-pill is-running" title="持久映射：断线或重启后自动恢复">
+                      持久
+                    </span>
+                  )}
                 </div>
 
                 <div className="pf-mapping">
@@ -363,9 +382,14 @@ export function PortForwardsPage({
                     活动连接 <strong>{rt.active_connections}</strong> · 累计 <strong>{rt.total_connections}</strong>
                   </span>
                   {rt.started_at != null && running && <span>启动于 {formatDateTime(rt.started_at)}</span>}
+                  {(rt.reconnect_count ?? 0) > 0 && (
+                    <span title={rt.last_recovered_at ? `最近恢复于 ${formatDateTime(rt.last_recovered_at)}` : undefined}>
+                      自动恢复 <strong>{rt.reconnect_count}</strong> 次
+                    </span>
+                  )}
                 </div>
 
-                {rt.last_error && running && (
+                {rt.last_error && (
                   <div className="pf-error" title={rt.last_error}>
                     <CircleAlert size={13} /> {rt.last_error}
                   </div>
@@ -400,14 +424,6 @@ export function PortForwardsPage({
           })}
         </div>
       )}
-
-      <div className="page-footnote">
-        <Network size={14} />
-        <span>
-          端口映射只绑定本机回环地址 <code>127.0.0.1</code>，不会暴露到局域网或公网；每个入站连接都会使用所选 SSH 主机的保存凭据（含其跳板链）建立加密隧道。运行日志只记录规则变更，不记录转发数据。安装客户端后可直接使用{' '}
-          <code>ssh -N -L 127.0.0.1:&lt;本地端口&gt;:&lt;目标地址&gt;:&lt;目标端口&gt;</code> 作为对照。
-        </span>
-      </div>
 
       <Modal
         open={formOpen}
@@ -522,6 +538,14 @@ export function PortForwardsPage({
             />
           </Field>
 
+          <Toggle
+            checked={form.auto_start}
+            onChange={(v) => setForm((prev) => ({ ...prev, auto_start: v }))}
+            disabled={formBusy}
+            label="持久映射（断线 / 重启后自动恢复）"
+            description="开启后映射规则会持续保持运行：网络断开、连接失败或应用重启后自动重试并恢复转发；停止映射会关闭此开关。"
+          />
+
           <div className="pf-preview">
             <div className="pf-preview-map">
               <code>127.0.0.1:{form.local_port || '…'}</code>
@@ -589,7 +613,7 @@ export function PortForwardsPage({
                 （经 {deleting.via_host_name}）
               </p>
               {deleting.runtime.running && <p className="danger-text">该隧道正在运行，删除前会先停止监听并断开活动连接。</p>}
-              <p className="muted">只删除 Keymaker 中的端口映射规则，不会修改远端服务器或本机其他配置。</p>
+              <p className="muted">只删除 Keybox 中的端口映射规则，不会修改远端服务器或本机其他配置。</p>
             </div>
           ) : null
         }

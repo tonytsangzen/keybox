@@ -17,7 +17,7 @@
 
 namespace fs = std::filesystem;
 
-namespace km::fsutil {
+namespace keybox::fsutil {
 
 std::string home_dir() {
     const char* home = std::getenv("HOME");
@@ -151,4 +151,4 @@ RemoveStatus remove_regular_file(const std::string& path) {
 #endif
 }
 
-} // namespace km::fsutil
+} // namespace keybox::fsutil

@@ -13,7 +13,7 @@
 #include <unistd.h>
 #endif
 
-namespace km::proc {
+namespace keybox::proc {
 namespace {
 
 #ifndef _WIN32
@@ -32,7 +32,8 @@ void set_nonblocking_fd(int fd) {
 
 } // namespace
 
-Result run(const std::string& executable, const std::vector<std::string>& args, int timeout_ms, size_t max_output) {
+Result run(const std::string& executable, const std::vector<std::string>& args, int timeout_ms, size_t max_output,
+           const std::vector<std::pair<std::string, std::string>>& env) {
     Result res;
 #ifndef _WIN32
     auto started = std::chrono::steady_clock::now();
@@ -68,12 +69,15 @@ Result run(const std::string& executable, const std::vector<std::string>& args, 
         argv.push_back(const_cast<char*>(executable.c_str()));
         for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
         argv.push_back(nullptr);
+        for (const auto& kv : env) {
+            ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+        }
         if (executable.find('/') != std::string::npos) {
             ::execv(executable.c_str(), argv.data());
         } else {
             ::execvp(executable.c_str(), argv.data());
         }
-        const char msg[] = "无法启动 kubectl：未找到可执行文件或没有执行权限（可通过环境变量 KEYMAKER_KUBECTL 指定路径）\n";
+        const char msg[] = "无法启动 kubectl：未找到可执行文件或没有执行权限（可通过环境变量 KEYBOX_KUBECTL 指定路径）\n";
         ssize_t ignored = ::write(STDERR_FILENO, msg, sizeof(msg) - 1);
         (void)ignored;
         ::_exit(127);
@@ -166,8 +170,8 @@ Result run(const std::string& executable, const std::vector<std::string>& args, 
 }
 
 std::string kubectl_executable() {
-    const char* env_exe = std::getenv("KEYMAKER_KUBECTL");
+    const char* env_exe = std::getenv("KEYBOX_KUBECTL");
     return (env_exe && *env_exe) ? std::string(env_exe) : std::string("kubectl");
 }
 
-} // namespace km::proc
+} // namespace keybox::proc

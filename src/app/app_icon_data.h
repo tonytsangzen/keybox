@@ -1,6 +1,6 @@
 #pragma once
 
-namespace km::app_icon {
+namespace keybox::app_icon {
 
 inline constexpr const char* kPngBase64 =
     "iVBORw0KGgoAAAANSUhEUgAABAAAAAQACAYAAAB/HSuDAAAQAElEQVR4nOydB5wkVbn2n5qcw+acZhOwu7BIkCuSMaMkM5gIgoqBq4KK13DN6RowAuonIAYM"
@@ -661,4 +661,4 @@ inline constexpr const char* kPngBase64 =
     "AAAAAAzABgAAAAAAAAZgAwAAAAAAAAOwAQAAAAAAgAHYAAAAAAAAwABsAAAAAAAAYAA2AAAAAAAAMAAbAAAAAAAAGIANAAAAAAAADMAGAAAAAAAABvg/AAAA"
     "//9sXunvAAAABklEQVQDAPHqR4PnRESCAAAAAElFTkSuQmCC";
 
-} // namespace km::app_icon
+} // namespace keybox::app_icon

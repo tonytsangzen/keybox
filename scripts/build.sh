@@ -23,12 +23,12 @@ fi
 cmake -S . -B build "${GENERATOR_ARGS[@]}" -DCMAKE_BUILD_TYPE=Release "$@"
 cmake --build build
 
-if [ -x build/keymaker_tests ]; then
+if [ -x build/keybox_tests ]; then
   echo "==> Running C++ tests"
   ctest --test-dir build --output-on-failure
 fi
 
 echo
-echo "Built: $(pwd)/build/keymaker"
-echo "Run:   ./build/keymaker            (desktop window)"
-echo "       ./build/keymaker --no-gui   (local server only, open the printed URL in a browser)"
+echo "Built: $(pwd)/build/keybox"
+echo "Run:   ./build/keybox            (desktop window)"
+echo "       ./build/keybox --no-gui   (local server only, open the printed URL in a browser)"

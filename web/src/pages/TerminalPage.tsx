@@ -7,6 +7,7 @@ import {
   Minimize2,
   CornerDownRight,
   FolderTree,
+  History,
   KeyRound,
   LoaderCircle,
   Plus,
@@ -26,8 +27,10 @@ import { api, ApiError, openPodStream, openSshStream, stageSshUpload, type SshUp
 import type { HostInfo } from '../types';
 import { SshTransferPanel } from '../components/SshTransferPanel';
 import { TerminalAiPanel } from '../components/TerminalAiPanel';
+import { HostAddressModal, aliveHostAddresses } from '../components/HostAddressModal';
 import { Alert, Modal, Spinner, cx, useToast } from '../components/ui';
 import { base64ToBytes, collectDroppedFiles, LOCAL_MIME } from '../lib/sshFiles';
+import { relativeTime } from '../lib/format';
 
 export interface TermTab {
   key: string;
@@ -99,8 +102,10 @@ function TerminalPane({
   const lastSizeRef = useRef({ cols: 0, rows: 0 });
   const sendChainRef = useRef<Promise<void>>(Promise.resolve());
   const remoteDirRef = useRef('');
-  const [panelOpen, setPanelOpen] = useState<boolean>(() => tab.kind !== 'pod' && typeof window !== 'undefined' && window.innerWidth >= 1180);
+  const [panelOpen, setPanelOpen] = useState<boolean>(() => tab.kind !== 'pod');
+  const [panelCollapsed, setPanelCollapsed] = useState<boolean>(() => tab.kind !== 'pod');
   const [assistantOpen, setAssistantOpen] = useState(false);
+  const [assistantCollapsed, setAssistantCollapsed] = useState(false);
   const [stageDrag, setStageDrag] = useState(false);
   const [dropBusy, setDropBusy] = useState('');
 
@@ -278,7 +283,7 @@ function TerminalPane({
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [active, panelOpen, tab.sessionId, tab.kind]);
+  }, [active, panelOpen, panelCollapsed, assistantOpen, assistantCollapsed, tab.sessionId, tab.kind]);
 
   const uploadLocalPaths = async (paths: string[]) => {
     if (paths.length === 0) return;
@@ -359,20 +364,6 @@ function TerminalPane({
     }
   };
 
-  const getTerminalExcerpt = useCallback((): string => {
-    const term = termRef.current;
-    if (!term) return '';
-    const buf = term.buffer.active;
-    const total = buf.length;
-    const start = Math.max(0, total - 80);
-    const lines: string[] = [];
-    for (let i = start; i < total; i++) {
-      const line = buf.getLine(i);
-      if (line) lines.push(line.translateToString(true));
-    }
-    return lines.join('\n').slice(-4000);
-  }, []);
-
   const sendTerminalInput = useCallback(
     async (text: string, execute: boolean): Promise<boolean> => {
       if (tab.status !== 'connected') {
@@ -437,14 +428,21 @@ function TerminalPane({
             <button
               type="button"
               className={cx('btn btn-sm term-files-btn', panelOpen ? 'btn-secondary' : 'btn-ghost')}
-              onClick={() =>
+              onClick={() => {
+                if (panelOpen && panelCollapsed) {
+                  setPanelCollapsed(false);
+                  return;
+                }
                 setPanelOpen((v) => {
                   const next = !v;
-                  if (next) setAssistantOpen(false);
+                  if (next) {
+                    setAssistantOpen(false);
+                    setPanelCollapsed(false);
+                  }
                   return next;
-                })
-              }
-              title="切换 SFTP / SCP 文件传输面板"
+                });
+              }}
+              title={panelOpen && panelCollapsed ? '展开 SFTP / SCP 文件传输面板' : '切换 SFTP / SCP 文件传输面板'}
               aria-pressed={panelOpen}
             >
               <FolderTree size={14} /> 文件传输
@@ -453,14 +451,21 @@ function TerminalPane({
           <button
             type="button"
             className={cx('btn btn-sm term-ai-btn', assistantOpen ? 'btn-secondary' : 'btn-ghost')}
-            onClick={() =>
+            onClick={() => {
+              if (assistantOpen && assistantCollapsed) {
+                setAssistantCollapsed(false);
+                return;
+              }
               setAssistantOpen((v) => {
                 const next = !v;
-                if (next) setPanelOpen(false);
+                if (next) {
+                  setPanelOpen(false);
+                  setAssistantCollapsed(false);
+                }
                 return next;
-              })
-            }
-            title="打开 AI 助手对话框辅助操作（建议命令执行前会进行安全预审核）"
+              });
+            }}
+            title={assistantOpen && assistantCollapsed ? '展开 AI 助手对话框' : '打开 AI 助手对话框辅助操作（建议命令执行前会进行安全预审核）'}
             aria-pressed={assistantOpen}
           >
             <Bot size={14} /> AI 助手
@@ -492,7 +497,9 @@ function TerminalPane({
           <SshTransferPanel
             sessionId={tab.sessionId}
             connected={tab.status === 'connected'}
+            collapsed={panelCollapsed}
             onClose={() => setPanelOpen(false)}
+            onToggleCollapsed={() => setPanelCollapsed((v) => !v)}
             onRemoteDirChange={onRemoteDirChange}
           />
         )}
@@ -511,9 +518,10 @@ function TerminalPane({
               podContainer: tab.podContainer,
             }}
             connected={tab.status === 'connected'}
-            getTerminalExcerpt={getTerminalExcerpt}
+            collapsed={assistantCollapsed}
             sendInput={sendTerminalInput}
             onClose={() => setAssistantOpen(false)}
+            onToggleCollapsed={() => setAssistantCollapsed((v) => !v)}
             onOpenAiSettings={onOpenAiSettings}
           />
         )}
@@ -525,14 +533,14 @@ function TerminalPane({
 export function TerminalPage({
   hosts,
   onGoHosts,
-  onGoAi,
+  onOpenSettings,
   openRequest,
   openPodRequest,
 }: {
   hosts: HostInfo[];
   onGoHosts: () => void;
-  onGoAi?: () => void;
-  openRequest?: { hostId: number; nonce: number } | null;
+  onOpenSettings?: () => void;
+  openRequest?: { hostId: number; address?: string; nonce: number } | null;
   openPodRequest?: { clusterId: number; namespace: string; pod: string; container: string; nonce: number } | null;
 }) {
   const toast = useToast();
@@ -544,6 +552,7 @@ export function TerminalPage({
   const [query, setQuery] = useState('');
   const [connecting, setConnecting] = useState<{ hostId: number; name: string; address: string } | null>(null);
   const [pickerError, setPickerError] = useState('');
+  const [addressChoice, setAddressChoice] = useState<{ host: HostInfo; fromHostsPage: boolean } | null>(null);
   const connectingHostId = connecting?.hostId ?? null;
   const tabsRef = useRef<TermTab[]>([]);
   const activeKeyRef = useRef<string | null>(null);
@@ -639,7 +648,7 @@ export function TerminalPage({
   }, [toast]);
 
   const connectHost = useCallback(
-    async (host: HostInfo, fromHostsPage = false) => {
+    async (host: HostInfo, fromHostsPage = false, selectedAddress?: string) => {
       if (connectingRef.current !== null) return false;
       const connectId = `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
       const attempt = {
@@ -649,12 +658,19 @@ export function TerminalPage({
         fromHostsPage,
         cancelled: false,
       };
+      const connectAddress = selectedAddress || host.hostname;
       activeConnectRef.current = attempt;
       connectingRef.current = host.id;
-      setConnecting({ hostId: host.id, name: host.name, address: `${host.username}@${host.hostname}:${host.port}` });
+      setConnecting({ hostId: host.id, name: host.name, address: `${host.username}@${connectAddress}:${host.port}` });
       if (!fromHostsPage) setPickerError('');
       try {
-        const info = await api.sshCreateSession({ host_id: host.id, cols: 100, rows: 30, connect_id: connectId });
+        const info = await api.sshCreateSession({
+          host_id: host.id,
+          ...(selectedAddress ? { address: selectedAddress } : {}),
+          cols: 100,
+          rows: 30,
+          connect_id: connectId,
+        });
         if (attempt.cancelled) {
           void api.sshCloseSession(info.id).catch(() => {});
           return false;
@@ -682,7 +698,7 @@ export function TerminalPage({
           toast({
             kind: 'success',
             title: '已在内建 SSH 终端中连接',
-            message: `${host.name} · ${host.username}@${host.hostname}:${host.port}`,
+            message: `${host.name} · ${info.username}@${info.hostname}:${info.port}`,
           });
         }
         return true;
@@ -761,6 +777,30 @@ export function TerminalPage({
     [activate, toast],
   );
 
+  const pickHost = useCallback(
+    (host: HostInfo, fromHostsPage = false, selectedAddress?: string) => {
+      if (host.probe.status === 'failed') {
+        toast({
+          kind: 'warning',
+          title: '无法连接：探测失败',
+          message: `${host.name} 最近一次 Ping 探测未能连通，请先在远程主机页重新「检测连接」`,
+        });
+        return;
+      }
+      if (selectedAddress) {
+        void connectHost(host, fromHostsPage, selectedAddress);
+        return;
+      }
+      const alive = aliveHostAddresses(host);
+      if (alive.length > 1) {
+        setAddressChoice({ host, fromHostsPage });
+        return;
+      }
+      void connectHost(host, fromHostsPage, alive.length === 1 ? alive[0].address : undefined);
+    },
+    [connectHost, toast],
+  );
+
   // Host cards call this via App: open a new built-in terminal tab for the requested host.
   useEffect(() => {
     if (!openRequest || openRequest.nonce === lastOpenRequestRef.current) return;
@@ -770,16 +810,8 @@ export function TerminalPage({
       toast({ kind: 'error', title: '无法打开 SSH 会话', message: '主机不存在或已被删除' });
       return;
     }
-    if (host.probe.status === 'failed') {
-      toast({
-        kind: 'warning',
-        title: '无法连接：探测失败',
-        message: `${host.name} 最近一次探测未能连通，请先在远程主机页重新「检测连接」`,
-      });
-      return;
-    }
-    void connectHost(host, true);
-  }, [openRequest, hosts, connectHost, toast]);
+    pickHost(host, true, openRequest.address);
+  }, [openRequest, hosts, pickHost, toast]);
 
   // Pod cards call this via App: open a new built-in terminal tab running kubectl exec in a PTY.
   useEffect(() => {
@@ -819,10 +851,23 @@ export function TerminalPage({
       (h) =>
         h.name.toLowerCase().includes(q) ||
         h.hostname.toLowerCase().includes(q) ||
+        (h.addresses ?? []).some((a) => a.address.toLowerCase().includes(q)) ||
         h.username.toLowerCase().includes(q) ||
         (h.group?.name ?? '').toLowerCase().includes(q),
     );
   }, [hosts, query]);
+
+  const recentHosts = useMemo(
+    () =>
+      hosts
+        .filter((h) => h.last_connected_at != null)
+        .sort((a, b) => {
+          const byTime = (b.last_connected_at ?? 0) - (a.last_connected_at ?? 0);
+          if (byTime !== 0) return byTime;
+          return a.name.localeCompare(b.name, 'zh-Hans-CN', { numeric: true });
+        }),
+    [hosts],
+  );
 
   const activeTab = tabs.find((t) => t.key === activeKey) ?? null;
 
@@ -875,9 +920,55 @@ export function TerminalPage({
                     <KeyRound size={14} /> 自动使用主机绑定的密钥（含口令）或登录密码
                   </span>
                   <span>
-                    <ShieldCheck size={14} /> 首次连接采用 TOFU 校验并写入 ~/.ssh/known_hosts
+                    <ShieldCheck size={14} /> 首次连接需核对主机指纹，确认后写入 Keybox known_hosts 数据库
                   </span>
                 </div>
+                {recentHosts.length > 0 && (
+                  <div className="term-recent">
+                    <div className="term-recent-head">
+                      <span>
+                        <History size={14} /> 历史连接
+                      </span>
+                      <em>{recentHosts.length} 台</em>
+                    </div>
+                    <div className="term-recent-list" role="list">
+                      {recentHosts.map((h) => {
+                        const failed = h.probe.status === 'failed';
+                        const busy = connectingHostId === h.id;
+                        const disabled = failed || connectingHostId !== null;
+                        return (
+                          <button
+                            key={h.id}
+                            type="button"
+                            role="listitem"
+                            className={cx('term-recent-row', failed && 'is-disabled')}
+                            disabled={disabled}
+                            onClick={() => pickHost(h)}
+                            title={failed ? `探测失败：${h.probe.error || '无法连接到主机'}` : `${h.name}（主机名 ${h.hostname}）· ${h.username}:${h.port}`}
+                          >
+                            <span className="term-recent-icon">
+                              {failed ? <WifiOff size={14} /> : h.is_jump ? <Waypoints size={14} /> : <Server size={14} />}
+                            </span>
+                            <span className="term-recent-main">
+                              <span className="term-recent-title-row">
+                                <span className="term-recent-name">{h.name}</span>
+                                {h.hostname && h.hostname !== h.name && (
+                                  <span className="term-recent-host mono">{h.hostname}</span>
+                                )}
+                              </span>
+                              <span className="term-recent-addr mono">
+                                {h.username}@{h.hostname}:{h.port}
+                              </span>
+                            </span>
+                            <span className="term-recent-time">
+                              {busy ? <Spinner size={12} /> : relativeTime(h.last_connected_at ?? 0, Math.floor(Date.now() / 1000))}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -994,7 +1085,7 @@ export function TerminalPage({
           </div>
           <div className="term-panes">
             {tabs.map((t) => (
-              <TerminalPane key={t.key} tab={t} active={t.key === activeKey} onStatus={updateStatus} onOpenAiSettings={() => { exitFullscreen(); onGoAi?.(); }} fullscreen={fullscreen} onToggleFullscreen={toggleFullscreen} />
+              <TerminalPane key={t.key} tab={t} active={t.key === activeKey} onStatus={updateStatus} onOpenAiSettings={() => { exitFullscreen(); onOpenSettings?.(); }} fullscreen={fullscreen} onToggleFullscreen={toggleFullscreen} />
             ))}
           </div>
         </div>
@@ -1070,8 +1161,8 @@ export function TerminalPage({
                     role="listitem"
                     className={cx('term-host-row', disabled && 'term-host-row-disabled')}
                     disabled={disabled}
-                    onClick={() => void connectHost(h)}
-                    title={reason || `连接到 ${h.username}@${h.hostname}:${h.port}`}
+                    onClick={() => pickHost(h)}
+                    title={reason || `连接到 ${h.username}@${h.hostname}:${h.port}${(h.extra_ips?.length ?? 0) > 0 ? `（共 ${(h.addresses?.length ?? 1)} 个地址）` : ''}`}
                     data-host-id={h.id}
                   >
                     <span className={cx('term-host-icon', failed && 'tone-danger', h.is_jump && !failed && 'tone-brass')}>
@@ -1093,6 +1184,9 @@ export function TerminalPage({
                     <span className="term-host-tags">
                       {h.kind === 'kubernetes' && <span className="term-tag term-tag-kube">Kubernetes</span>}
                       {h.group && <span className="term-tag">{h.group.name}</span>}
+                      {(h.addresses?.length ?? 0) > 1 && (
+                        <span className="term-tag">{aliveHostAddresses(h).length} / {h.addresses.length} IP 存活</span>
+                      )}
                       {h.is_jump && <span className="term-tag term-tag-warn">跳板机</span>}
                       {usesJump && !h.is_jump && <span className="term-tag term-tag-jump">经跳板</span>}
                       <span className="term-tag">{h.auth_type === 'key' ? '密钥' : '密码'}</span>
@@ -1107,6 +1201,15 @@ export function TerminalPage({
           </div>
         )}
       </Modal>
+      <HostAddressModal
+        host={addressChoice?.host ?? null}
+        onClose={() => setAddressChoice(null)}
+        onSelect={(address) => {
+          const target = addressChoice;
+          setAddressChoice(null);
+          if (target) void connectHost(target.host, target.fromHostsPage, address);
+        }}
+      />
     </div>
   );
 }

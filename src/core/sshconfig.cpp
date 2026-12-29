@@ -19,7 +19,7 @@
 
 namespace fs = std::filesystem;
 
-namespace km::sshconfig {
+namespace keybox::sshconfig {
 namespace {
 
 constexpr int kMaxIncludeDepth = 4;
@@ -571,13 +571,13 @@ std::string choose_new_alias(const BindHostIdentity& h, const std::set<std::stri
     for (const auto& c : candidates) {
         if (!used.count(lower(c))) return c;
     }
-    std::string base = !sane_name.empty() ? sane_name : (!sane_host.empty() ? sane_host : std::string("keymaker-host"));
+    std::string base = !sane_name.empty() ? sane_name : (!sane_host.empty() ? sane_host : std::string("keybox-host"));
     if (base.size() > 70) base.resize(70);
     for (int i = 2; i < 10000; ++i) {
         std::string cand = base + "-" + std::to_string(i);
         if (!used.count(lower(cand))) return cand;
     }
-    return base + "-keymaker";
+    return base + "-keybox";
 }
 
 } // namespace
@@ -819,6 +819,300 @@ ConfigBindResult bind_identity_in_config(const std::string& config_path, const s
     return result;
 }
 
+ConfigTakeoverResult apply_takeover_config(const std::string& config_path, const std::string& ssh_dir,
+                                           const std::vector<TakeoverHostIdentity>& hosts,
+                                           const std::vector<std::string>& removed_identity_paths, bool enabled,
+                                           const std::string& home_dir, const std::string& local_user_in) {
+    ConfigTakeoverResult result;
+    result.path = config_path;
+    const std::string home = home_dir.empty() ? fsutil::home_dir() : home_dir;
+    const std::string local_user = local_user_in.empty() ? current_username() : local_user_in;
+    const std::string marker = "# keybox-managed";
+
+    std::error_code ec;
+    auto st = fs::symlink_status(config_path, ec);
+    const bool exists = !ec && st.type() != fs::file_type::not_found;
+    if (exists) {
+        if (st.type() == fs::file_type::symlink) {
+            result.warnings.push_back("SSH 配置文件是符号链接，已跳过修改: " + config_path);
+            return result;
+        }
+        if (st.type() != fs::file_type::regular) {
+            result.warnings.push_back("SSH 配置路径不是普通文件，已跳过修改: " + config_path);
+            return result;
+        }
+    }
+    std::string original;
+    unsigned mode = 0600;
+    if (exists) {
+        auto content = fsutil::read_text_file(config_path, kMaxConfigBytes);
+        if (!content) {
+            result.warnings.push_back("无法读取 SSH 配置文件（可能过大），已跳过修改: " + config_path);
+            return result;
+        }
+        original = *content;
+#ifndef _WIN32
+        struct stat sttb {};
+        if (::stat(config_path.c_str(), &sttb) == 0) mode = static_cast<unsigned>(sttb.st_mode & 0777);
+#endif
+        if (mode == 0) mode = 0600;
+    }
+    const std::string eol = original.find("\r\n") != std::string::npos ? "\r\n" : "\n";
+    std::vector<std::string> lines;
+    {
+        std::istringstream in(original);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            lines.push_back(line);
+        }
+    }
+    const std::vector<std::string> initial_lines = lines;
+
+    auto has_identity = [&](const std::string& raw, const std::string& hostname, const std::string& user, int port) {
+        std::string norm = normalize_identity_value(raw, hostname, user, port, local_user, home);
+        if (norm.empty()) return false;
+        for (const auto& removed : removed_identity_paths) {
+            if (removed.empty()) continue;
+            if (same_fs_path(norm, fs::path(removed).lexically_normal().string())) return true;
+        }
+        return false;
+    };
+
+    auto remove_lines = [&](std::set<size_t> to_remove) {
+        if (to_remove.empty()) return false;
+        for (auto it = to_remove.rbegin(); it != to_remove.rend(); ++it) {
+            if (*it < lines.size()) lines.erase(lines.begin() + static_cast<long>(*it));
+        }
+        return true;
+    };
+
+    // 1) Purge IdentityFile lines that point to Keybox-exported key files.
+    if (!removed_identity_paths.empty()) {
+        std::vector<EditedBlock> blocks = scan_edit_blocks(lines, home, local_user);
+        std::set<size_t> in_block;
+        std::set<size_t> to_remove;
+        for (const auto& b : blocks) {
+            for (size_t i = b.body_begin; i < b.body_end && i < lines.size(); ++i) {
+                in_block.insert(i);
+                ConfigDirective d = parse_config_directive(lines[i]);
+                if (!d.present || d.keyword != "identityfile" || d.args.empty()) continue;
+                std::string raw = d.args.size() == 1 ? d.args[0] : join_args(d.args);
+                if (has_identity(raw, b.hostname, b.user, b.port)) to_remove.insert(i);
+            }
+        }
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (in_block.count(i)) continue;
+            ConfigDirective d = parse_config_directive(lines[i]);
+            if (!d.present || d.keyword != "identityfile" || d.args.empty()) continue;
+            std::string raw = d.args.size() == 1 ? d.args[0] : join_args(d.args);
+            if (has_identity(raw, "", local_user, 22)) to_remove.insert(i);
+        }
+        remove_lines(to_remove);
+    }
+
+    std::set<std::string> matched_aliases;
+    if (enabled) {
+        for (const auto& raw_host : hosts) {
+            if (raw_host.hostname.empty() || raw_host.username.empty()) continue;
+            std::vector<std::string> desired;
+            if (raw_host.auth_type == "password") {
+                desired.push_back("IdentityAgent none " + marker);
+                desired.push_back("PubkeyAuthentication no " + marker);
+                desired.push_back("PreferredAuthentications password,keyboard-interactive " + marker);
+            } else {
+                if (raw_host.agent_socket.empty()) continue;
+                desired.push_back("IdentityAgent " + config_quote(raw_host.agent_socket) + " " + marker);
+                desired.push_back("IdentityFile none " + marker);
+                desired.push_back("PubkeyAuthentication yes " + marker);
+                desired.push_back("PreferredAuthentications publickey " + marker);
+            }
+            if (raw_host.ignore_known_hosts) {
+                desired.push_back("StrictHostKeyChecking no " + marker);
+                desired.push_back("UserKnownHostsFile /dev/null " + marker);
+            }
+
+            std::vector<EditedBlock> blocks = scan_edit_blocks(lines, home, local_user);
+            int match_idx = -1;
+            std::string preferred;
+            if (concrete_alias(raw_host.name) && raw_host.name.front() != '-') preferred = raw_host.name;
+            else preferred = sanitize_alias(raw_host.name);
+            if (!preferred.empty()) {
+                for (size_t bi = 0; bi < blocks.size(); ++bi) {
+                    const auto& b = blocks[bi];
+                    if (!b.concrete) continue;
+                    bool alias_match = false;
+                    for (const auto& p : b.patterns) {
+                        if (concrete_alias(p) && iequals_ascii(p, preferred)) {
+                            alias_match = true;
+                            break;
+                        }
+                    }
+                    if (!alias_match) continue;
+                    if (iequals_ascii(b.hostname, raw_host.hostname) && b.port == raw_host.port &&
+                        b.user == raw_host.username) {
+                        match_idx = static_cast<int>(bi);
+                        break;
+                    }
+                }
+            }
+            if (match_idx < 0) {
+                for (size_t bi = 0; bi < blocks.size(); ++bi) {
+                    const auto& b = blocks[bi];
+                    if (!b.concrete) continue;
+                    if (iequals_ascii(b.hostname, raw_host.hostname) && b.port == raw_host.port &&
+                        b.user == raw_host.username) {
+                        match_idx = static_cast<int>(bi);
+                        break;
+                    }
+                }
+            }
+
+            if (match_idx >= 0) {
+                const EditedBlock b = blocks[static_cast<size_t>(match_idx)];
+                std::string alias;
+                for (const auto& p : b.patterns) {
+                    if (concrete_alias(p)) {
+                        alias = p;
+                        break;
+                    }
+                }
+                matched_aliases.insert(lower(alias));
+
+                bool clean_block = true;
+                bool desired_present = true;
+                std::set<std::string> desired_set(desired.begin(), desired.end());
+                for (size_t i = b.body_begin; i < b.body_end && i < lines.size(); ++i) {
+                    ConfigDirective d = parse_config_directive(lines[i]);
+                    const std::string trimmed = trim(lines[i]);
+                    if (d.present && d.keyword == "identityfile" && !desired_set.count(trimmed)) clean_block = false;
+                    if (lines[i].find(marker) != std::string::npos && !desired_set.count(trimmed)) clean_block = false;
+                }
+                if (!clean_block) {
+                    desired_present = false;
+                } else {
+                    for (const auto& want : desired) {
+                        bool found = false;
+                        for (size_t i = b.body_begin; i < b.body_end && i < lines.size(); ++i) {
+                            if (trim(lines[i]) == want) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            desired_present = false;
+                            break;
+                        }
+                    }
+                }
+                if (clean_block && desired_present) {
+                    result.entries.push_back({raw_host.name, alias, "unchanged", raw_host.host_id});
+                    continue;
+                }
+
+                std::string indent = block_indent(lines, b);
+                if (indent.empty() || trim(indent).size() != 0) indent = "    ";
+                std::set<size_t> to_remove;
+                for (size_t i = b.body_begin; i < b.body_end && i < lines.size(); ++i) {
+                    ConfigDirective d = parse_config_directive(lines[i]);
+                    if (lines[i].find(marker) != std::string::npos || (d.present && d.keyword == "identityfile")) {
+                        to_remove.insert(i);
+                    }
+                }
+                remove_lines(to_remove);
+                std::vector<EditedBlock> refreshed = scan_edit_blocks(lines, home, local_user);
+                size_t header = b.header;
+                for (const auto& rb : refreshed) {
+                    if (rb.header == b.header) {
+                        header = rb.header;
+                        break;
+                    }
+                }
+                size_t insert_at = header + 1;
+                for (const auto& dline : desired) {
+                    lines.insert(lines.begin() + static_cast<long>(insert_at), indent + dline);
+                    ++insert_at;
+                }
+                result.entries.push_back({raw_host.name, alias, "updated", raw_host.host_id});
+                continue;
+            }
+
+            std::set<std::string> used;
+            for (const auto& b : blocks) {
+                if (!b.concrete) continue;
+                for (const auto& p : b.patterns) {
+                    if (concrete_alias(p)) used.insert(lower(p));
+                }
+            }
+            BindHostIdentity bind_host;
+            bind_host.name = raw_host.name;
+            bind_host.hostname = raw_host.hostname;
+            bind_host.port = raw_host.port;
+            bind_host.username = raw_host.username;
+            std::string alias = choose_new_alias(bind_host, used);
+            if (!lines.empty() && !trim(lines.back()).empty()) lines.push_back("");
+            lines.push_back("Host " + alias);
+            lines.push_back("    HostName " + config_quote(raw_host.hostname));
+            lines.push_back("    User " + raw_host.username);
+            if (raw_host.port != 22) lines.push_back("    Port " + std::to_string(raw_host.port));
+            for (const auto& dline : desired) lines.push_back("    " + dline);
+            matched_aliases.insert(lower(alias));
+            result.entries.push_back({raw_host.name, alias, "added", raw_host.host_id});
+        }
+    }
+
+    // 2) Remove stale Keybox-managed lines (disabled mode removes all; enabled mode keeps only
+    // blocks belonging to currently managed hosts).
+    {
+        std::vector<EditedBlock> blocks = scan_edit_blocks(lines, home, local_user);
+        std::vector<bool> in_kept_block(lines.size(), false);
+        for (const auto& b : blocks) {
+            if (!enabled) break;
+            bool keep = false;
+            for (const auto& p : b.patterns) {
+                if (concrete_alias(p) && matched_aliases.count(lower(p))) {
+                    keep = true;
+                    break;
+                }
+            }
+            if (!keep) continue;
+            for (size_t i = b.header; i < b.body_end && i < lines.size(); ++i) in_kept_block[i] = true;
+        }
+        std::set<size_t> to_remove;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (in_kept_block[i]) continue;
+            if (lines[i].find(marker) != std::string::npos) to_remove.insert(i);
+        }
+        remove_lines(to_remove);
+    }
+
+    if (lines == initial_lines) return result;
+
+    std::string dir = fs::path(config_path).parent_path().string();
+    if (!dir.empty()) {
+        std::string err;
+        if (!fsutil::ensure_private_dir(dir, err)) {
+            result.warnings.push_back("无法准备 SSH 配置目录: " + err);
+            result.entries.clear();
+            return result;
+        }
+    }
+    std::string text;
+    text.reserve(original.size() + 1024);
+    for (const auto& line : lines) {
+        text += line;
+        text += eol;
+    }
+    auto ws = fsutil::write_secure_file(config_path, text, mode, true);
+    if (ws != fsutil::WriteStatus::Ok) {
+        result.warnings.push_back("无法写入 SSH 配置文件: " + config_path);
+        result.entries.clear();
+        return result;
+    }
+    result.updated = true;
+    return result;
+}
+
 std::vector<KnownHost> parse_known_hosts(const std::string& known_hosts_path) {
     std::vector<KnownHost> out;
     auto content = read_text(known_hosts_path, kMaxKnownHostsBytes);
@@ -877,4 +1171,4 @@ std::vector<KnownHost> parse_known_hosts(const std::string& known_hosts_path) {
     return out;
 }
 
-} // namespace km::sshconfig
+} // namespace keybox::sshconfig

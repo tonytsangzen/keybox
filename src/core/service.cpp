@@ -8,6 +8,7 @@
 #include "netprobe.h"
 #include "sshconfig.h"
 #include "sshkey.h"
+#include "ssh_takeover.h"
 #include "terminal.h"
 
 #include <algorithm>
@@ -25,7 +26,7 @@
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
-namespace km {
+namespace keybox {
 namespace {
 
 const char* kKeyCols =
@@ -36,7 +37,8 @@ const char* kDeploymentCols = "id, key_id, path, public_path, exported_at, priva
 const char* kHostCols =
     "id, name, hostname, port, username, auth_type, key_id, password_enc, notes, created_at, updated_at, "
     "last_connected_at, group_id, is_jump, jump_host_id, probe_status, last_probe_at, last_probe_error, "
-    "last_probe_latency_ms, last_probe_banner, kind, sudo_password_enc, mac_address";
+    "last_probe_latency_ms, last_probe_banner, kind, sudo_password_enc, mac_address, extra_ips, address_probes, "
+    "address_jumps, proxy_id, address_proxies, address_ports, ignore_known_hosts";
 constexpr int64_t kHostActiveWindowSeconds = 30 * 86400;
 constexpr size_t kMaxRequestLogRows = 5000;
 constexpr size_t kMaxPendingRequestLogs = 1000;
@@ -92,7 +94,7 @@ void validate_master_password(const std::string& password, const std::string& la
     static const std::set<std::string> weak = {
         "123456789012", "qwertyuiop", "qwertyuiopas", "password1234", "password12345",
         "administrator", "letmein12345", "iloveyou1234", "welcome12345", "changeme12345",
-        "masterpassword", "keymaker1234", "111111111111", "000000000000", "abcdefghijkl",
+        "masterpassword", "keybox1234", "111111111111", "000000000000", "abcdefghijkl",
     };
     if (weak.count(lowered) > 0 || lowered.find("password") != std::string::npos ||
         lowered.find("qwerty") != std::string::npos || lowered.find("123456") != std::string::npos) {
@@ -111,6 +113,31 @@ void validate_master_password(const std::string& password, const std::string& la
 int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
         .count();
+}
+
+// Legacy pre-Keybox vaults sealed a different check string. Recognise it by digest so the
+// compatibility marker does not keep the old brand string in the source tree.
+bool is_legacy_vault_check_text(const std::string& text) {
+    static const std::string kLegacyCheckDigest = "34ed66a8cf08351e92941539c1ceb30c3fc125bc84605eaf160055bda1b75837";
+    return crypto::constant_time_equal(crypto::hex_encode(crypto::sha256(text)), kLegacyCheckDigest);
+}
+
+bool verify_vault_verifier(const std::string& sealed, const crypto::Key256& key, bool* legacy_check = nullptr) {
+    bool ok = false;
+    bool legacy = false;
+    try {
+        std::string dec = crypto::unseal(sealed, key);
+        ok = crypto::constant_time_equal(dec, "keybox-vault-v1");
+        if (!ok) {
+            legacy = is_legacy_vault_check_text(dec);
+            ok = legacy;
+        }
+        crypto::secure_zero(dec);
+    } catch (const Error&) {
+        ok = false;
+    }
+    if (legacy_check) *legacy_check = ok && legacy;
+    return ok;
 }
 
 constexpr const char* kUnlockFailuresMeta = "vault_unlock_failures";
@@ -319,6 +346,128 @@ DeploymentRow read_deployment_row(Service& svc, Statement& st) {
     return d;
 }
 
+std::vector<std::string> parse_extra_ips_stored(const std::string& raw) {
+    std::vector<std::string> out;
+    if (raw.empty()) return out;
+    try {
+        const json parsed = json::parse(raw);
+        if (!parsed.is_array()) return out;
+        for (const auto& item : parsed) {
+            if (!item.is_string()) continue;
+            std::string value = trim(item.get<std::string>());
+            if (value.empty() || value.size() > 253) continue;
+            out.push_back(std::move(value));
+        }
+    } catch (const std::exception&) {
+    }
+    return out;
+}
+
+json parse_address_probes_stored(const std::string& raw) {
+    if (raw.empty()) return json::object();
+    try {
+        const json parsed = json::parse(raw);
+        if (parsed.is_object()) return parsed;
+    } catch (const std::exception&) {
+    }
+    return json::object();
+}
+
+json parse_address_jumps_stored(const std::string& raw) {
+    json out = json::object();
+    if (raw.empty()) return out;
+    try {
+        const json parsed = json::parse(raw);
+        if (!parsed.is_object()) return out;
+        for (auto it = parsed.begin(); it != parsed.end(); ++it) {
+            const std::string key = lower(trim(it.key()));
+            if (key.empty() || key.size() > 253) continue;
+            if (it->is_null()) {
+                out[key] = nullptr;
+            } else if (it->is_number_integer() || it->is_number_unsigned()) {
+                const int64_t jid = it->get<int64_t>();
+                out[key] = jid > 0 ? json(jid) : json(nullptr);
+            }
+        }
+    } catch (const std::exception&) {
+    }
+    return out;
+}
+
+std::optional<int64_t> address_jump_override(const HostRow& host, const std::string& address) {
+    if (!host.address_jumps.is_object()) return std::nullopt;
+    const auto it = host.address_jumps.find(lower(trim(address)));
+    if (it == host.address_jumps.end()) return std::nullopt;
+    if (it->is_null()) return int64_t{0};
+    if (it->is_number_integer() || it->is_number_unsigned()) {
+        const int64_t value = it->get<int64_t>();
+        return value > 0 ? value : int64_t{0};
+    }
+    return std::nullopt;
+}
+
+json parse_address_proxies_stored(const std::string& raw) {
+    json out = json::object();
+    if (raw.empty()) return out;
+    try {
+        const json parsed = json::parse(raw);
+        if (!parsed.is_object()) return out;
+        for (auto it = parsed.begin(); it != parsed.end(); ++it) {
+            const std::string key = lower(trim(it.key()));
+            if (key.empty() || key.size() > 253) continue;
+            if (it->is_number_integer() || it->is_number_unsigned()) {
+                const int64_t pid = it->get<int64_t>();
+                if (pid > 0) out[key] = pid;
+            }
+        }
+    } catch (const std::exception&) {
+    }
+    return out;
+}
+
+json parse_address_ports_stored(const std::string& raw) {
+    json out = json::object();
+    if (raw.empty()) return out;
+    try {
+        const json parsed = json::parse(raw);
+        if (!parsed.is_object()) return out;
+        for (auto it = parsed.begin(); it != parsed.end(); ++it) {
+            const std::string key = lower(trim(it.key()));
+            if (key.empty() || key.size() > 253) continue;
+            if (it->is_number_integer() || it->is_number_unsigned()) {
+                const int64_t port = it->get<int64_t>();
+                if (port >= 1 && port <= 65535) out[key] = port;
+            }
+        }
+    } catch (const std::exception&) {
+    }
+    return out;
+}
+
+int effective_port_for_address(const HostRow& host, const std::string& address) {
+    if (host.address_ports.is_object()) {
+        const auto it = host.address_ports.find(lower(trim(address)));
+        if (it != host.address_ports.end() && (it->is_number_integer() || it->is_number_unsigned())) {
+            const int64_t port = it->get<int64_t>();
+            if (port >= 1 && port <= 65535) return static_cast<int>(port);
+        }
+    }
+    return host.port;
+}
+
+std::optional<int64_t> explicit_proxy_id_for_address(const HostRow& host, const std::string& address) {
+    const std::string key = lower(trim(address));
+    if (host.address_proxies.is_object()) {
+        const auto it = host.address_proxies.find(key);
+        if (it != host.address_proxies.end() && (it->is_number_integer() || it->is_number_unsigned())) {
+            const int64_t value = it->get<int64_t>();
+            if (value > 0) return value;
+        }
+    }
+    if (address_jump_override(host, address).has_value()) return std::nullopt;
+    return host.proxy_id;
+}
+
 HostRow read_host_row(Service& svc, Statement& st) {
     HostRow h;
     h.id = st.integer(0);
@@ -345,7 +494,51 @@ HostRow read_host_row(Service& svc, Statement& st) {
     h.kind = (raw_kind == "kubernetes" || raw_kind == "kubenet") ? "kubernetes" : "standard";
     if (!st.is_null(21)) h.sudo_password_enc = st.text(21);
     h.mac_address = svc.db_decrypt_text(st.text(22));
+    h.extra_ips = parse_extra_ips_stored(svc.db_decrypt_text(st.text(23)));
+    h.address_probes = parse_address_probes_stored(svc.db_decrypt_text(st.text(24)));
+    h.address_jumps = parse_address_jumps_stored(svc.db_decrypt_text(st.text(25)));
+    if (!st.is_null(26)) h.proxy_id = st.integer(26);
+    h.address_proxies = parse_address_proxies_stored(svc.db_decrypt_text(st.text(27)));
+    h.address_ports = parse_address_ports_stored(svc.db_decrypt_text(st.text(28)));
+    h.ignore_known_hosts = !st.is_null(29) && st.integer(29) != 0;
     return h;
+}
+
+const char* kPasswordEntryCols =
+    "id, name, account, password_enc, url, category, group_id, notes, auth_policy, created_at, updated_at";
+
+PasswordEntryRow read_password_entry_row(Service& svc, Statement& st) {
+    PasswordEntryRow e;
+    e.id = st.integer(0);
+    e.name = svc.db_decrypt_text(st.text(1));
+    e.account = svc.db_decrypt_text(st.text(2));
+    e.password_enc = st.text(3);
+    e.url = svc.db_decrypt_text(st.text(4));
+    e.category = svc.db_decrypt_text(st.text(5));
+    if (!st.is_null(6)) e.group_id = st.integer(6);
+    e.notes = svc.db_decrypt_text(st.text(7));
+    e.auth_policy = st.text(8);
+    if (e.auth_policy != "allow" && e.auth_policy != "approve") e.auth_policy = "deny";
+    e.created_at = st.integer(9);
+    e.updated_at = st.integer(10);
+    return e;
+}
+
+json password_entry_json(const PasswordEntryRow& e) {
+    json j;
+    j["id"] = e.id;
+    j["name"] = e.name;
+    j["account"] = e.account;
+    j["url"] = e.url;
+    j["category"] = e.category;
+    j["group_id"] = e.group_id ? json(*e.group_id) : json(nullptr);
+    j["group"] = nullptr;
+    j["notes"] = e.notes;
+    j["auth_policy"] = e.auth_policy;
+    j["has_password"] = !e.password_enc.empty();
+    j["created_at"] = e.created_at;
+    j["updated_at"] = e.updated_at;
+    return j;
 }
 
 int64_t insert_key_row(Service& svc, Database& db, const KeyRow& k) {
@@ -425,6 +618,336 @@ void validate_host_fields(const std::string& name, const std::string& hostname, 
     if (notes.size() > 2000) invalid("备注过长（最多 2000 个字符）");
 }
 
+constexpr size_t kMaxHostExtraIps = 16;
+
+std::string validate_host_address_value(const std::string& raw, const char* label) {
+    std::string value = trim(raw);
+    std::string host = value;
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
+    if (host.empty() || host.size() > 253) invalid(std::string(label) + "无效");
+    if (host[0] == '-') invalid(std::string(label) + "不能以 - 开头");
+    for (unsigned char c : host) {
+        if (std::isspace(c) || c < 0x20 || c == 0x7f || c == '/' || c == '\\') {
+            invalid(std::string(label) + "包含无效字符");
+        }
+    }
+    return value;
+}
+
+std::vector<std::string> normalize_extra_ips_param(const json& value, const std::string& primary) {
+    std::vector<std::string> out;
+    if (value.is_null()) return out;
+    if (!value.is_array()) invalid("其他 IP 参数必须为数组");
+    if (value.size() > kMaxHostExtraIps) invalid("其他 IP 最多 16 个");
+    std::set<std::string> seen;
+    auto key_of = [](const std::string& v) { return lower(trim(v)); };
+    seen.insert(key_of(primary));
+    for (const auto& item : value) {
+        if (!item.is_string()) invalid("其他 IP 必须为字符串");
+        const std::string trimmed = trim(item.get<std::string>());
+        if (trimmed.empty()) invalid("其他 IP 不能为空");
+        const std::string validated = validate_host_address_value(trimmed, "其他 IP");
+        if (!seen.insert(key_of(validated)).second) invalid("其他 IP 不能与主机地址或其他 IP 重复");
+        out.push_back(validated);
+    }
+    return out;
+}
+
+std::vector<std::string> host_address_list(const HostRow& host) {
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+    auto add = [&](const std::string& raw) {
+        const std::string value = trim(raw);
+        if (value.empty()) return;
+        if (seen.insert(lower(value)).second) out.push_back(value);
+    };
+    add(host.hostname);
+    for (const auto& ip : host.extra_ips) add(ip);
+    return out;
+}
+
+json normalize_address_jumps_param(const json& value, const std::vector<std::string>& addresses) {
+    if (value.is_null()) return json::object();
+    if (!value.is_object()) invalid("各 IP 跳板机参数必须为对象");
+    std::set<std::string> allowed;
+    for (const auto& address : addresses) allowed.insert(lower(trim(address)));
+    json out = json::object();
+    for (auto it = value.begin(); it != value.end(); ++it) {
+        const std::string key = lower(trim(it.key()));
+        if (!allowed.count(key)) invalid("各 IP 跳板设置包含不属于该主机的地址：" + it.key());
+        if (it->is_null()) {
+            out[key] = nullptr;
+            continue;
+        }
+        if (!it->is_number_integer() && !it->is_number_unsigned()) {
+            invalid("各 IP 跳板机 ID 必须为正整数或 null");
+        }
+        const int64_t jid = it->get<int64_t>();
+        if (jid <= 0) invalid("各 IP 跳板机 ID 必须为正整数或 null");
+        out[key] = jid;
+    }
+    return out;
+}
+
+json filter_address_jumps_to_addresses(const json& map, const std::vector<std::string>& addresses) {
+    json out = json::object();
+    if (!map.is_object()) return out;
+    std::set<std::string> allowed;
+    for (const auto& address : addresses) allowed.insert(lower(trim(address)));
+    for (auto it = map.begin(); it != map.end(); ++it) {
+        const std::string key = lower(trim(it.key()));
+        if (allowed.count(key)) out[key] = *it;
+    }
+    return out;
+}
+
+json normalize_address_proxies_param(const json& value, const std::vector<std::string>& addresses) {
+    if (value.is_null()) return json::object();
+    if (!value.is_object()) invalid("各 IP 代理参数必须为对象");
+    std::set<std::string> allowed;
+    for (const auto& address : addresses) allowed.insert(lower(trim(address)));
+    json out = json::object();
+    for (auto it = value.begin(); it != value.end(); ++it) {
+        const std::string key = lower(trim(it.key()));
+        if (!allowed.count(key)) invalid("各 IP 代理设置包含不属于该主机的地址：" + it.key());
+        if (it->is_null()) continue;
+        if (!it->is_number_integer() && !it->is_number_unsigned()) invalid("各 IP 代理 ID 必须为正整数");
+        const int64_t pid = it->get<int64_t>();
+        if (pid <= 0) invalid("各 IP 代理 ID 必须为正整数");
+        out[key] = pid;
+    }
+    return out;
+}
+
+json filter_address_proxies_to_addresses(const json& map, const std::vector<std::string>& addresses) {
+    json out = json::object();
+    if (!map.is_object()) return out;
+    std::set<std::string> allowed;
+    for (const auto& address : addresses) allowed.insert(lower(trim(address)));
+    for (auto it = map.begin(); it != map.end(); ++it) {
+        const std::string key = lower(trim(it.key()));
+        if (allowed.count(key)) out[key] = *it;
+    }
+    return out;
+}
+
+json normalize_address_ports_param(const json& value, const std::vector<std::string>& addresses) {
+    if (value.is_null()) return json::object();
+    if (!value.is_object()) invalid("各 IP 端口参数必须为对象");
+    std::set<std::string> allowed;
+    for (const auto& address : addresses) allowed.insert(lower(trim(address)));
+    json out = json::object();
+    for (auto it = value.begin(); it != value.end(); ++it) {
+        const std::string key = lower(trim(it.key()));
+        if (!allowed.count(key)) invalid("各 IP 端口设置包含不属于该主机的地址：" + it.key());
+        if (it->is_null()) continue;
+        if (!it->is_number_integer() && !it->is_number_unsigned()) invalid("各 IP 端口必须为 1 到 65535 之间的整数");
+        const int64_t port = it->get<int64_t>();
+        if (port < 1 || port > 65535) invalid("各 IP 端口必须为 1 到 65535 之间的整数");
+        out[key] = port;
+    }
+    return out;
+}
+
+json filter_address_ports_to_addresses(const json& map, const std::vector<std::string>& addresses) {
+    json out = json::object();
+    if (!map.is_object()) return out;
+    std::set<std::string> allowed;
+    for (const auto& address : addresses) allowed.insert(lower(trim(address)));
+    for (auto it = map.begin(); it != map.end(); ++it) {
+        const std::string key = lower(trim(it.key()));
+        if (allowed.count(key)) out[key] = *it;
+    }
+    return out;
+}
+
+void ensure_address_routes_disjoint(const json& address_jumps, const json& address_proxies) {
+    if (!address_jumps.is_object() || !address_proxies.is_object()) return;
+    for (auto it = address_proxies.begin(); it != address_proxies.end(); ++it) {
+        if (address_jumps.contains(it.key())) {
+            invalid("同一 IP 不能同时设置跳板机和代理：" + it.key());
+        }
+    }
+}
+
+void validate_host_addresses_list(const std::vector<std::string>& extras, const std::string& primary) {
+    if (extras.size() > kMaxHostExtraIps) invalid("其他 IP 最多 16 个");
+    std::set<std::string> seen;
+    seen.insert(lower(trim(primary)));
+    for (const auto& raw : extras) {
+        const std::string value = validate_host_address_value(raw, "其他 IP");
+        if (!seen.insert(lower(value)).second) invalid("其他 IP 不能与主机地址或其他 IP 重复");
+    }
+}
+
+json host_probe_state_json(const HostRow& host, const std::string& address) {
+    json p = {{"status", "unknown"}, {"at", nullptr}, {"latency_ms", nullptr}, {"error", ""}, {"banner", ""}, {"via_proxy", false}};
+    if (host.address_probes.is_object() && host.address_probes.contains(address) &&
+        host.address_probes[address].is_object()) {
+        const auto& stored = host.address_probes[address];
+        const std::string status = stored.value("status", "unknown");
+        p["status"] = (status == "ok" || status == "failed") ? status : "unknown";
+        if (stored.contains("at") && stored["at"].is_number_integer()) p["at"] = stored["at"].get<int64_t>();
+        if (stored.contains("latency_ms") && stored["latency_ms"].is_number_integer()) {
+            p["latency_ms"] = stored["latency_ms"].get<int64_t>();
+        }
+        if (stored.contains("error") && stored["error"].is_string()) p["error"] = stored["error"].get<std::string>();
+        if (stored.contains("banner") && stored["banner"].is_string()) p["banner"] = stored["banner"].get<std::string>();
+        if (stored.contains("via_proxy") && stored["via_proxy"].is_boolean()) {
+            p["via_proxy"] = stored["via_proxy"].get<bool>();
+        }
+        return p;
+    }
+    if (address == host.hostname) {
+        const std::string status = (host.probe_status == "ok" || host.probe_status == "failed") ? host.probe_status : "unknown";
+        p["status"] = status;
+        p["at"] = host.last_probe_at ? json(*host.last_probe_at) : json(nullptr);
+        p["latency_ms"] = host.last_probe_latency_ms ? json(*host.last_probe_latency_ms) : json(nullptr);
+        p["error"] = host.last_probe_error;
+        p["banner"] = host.last_probe_banner;
+    }
+    return p;
+}
+
+json host_addresses_json(const HostRow& host) {
+    json out = json::array();
+    std::set<std::string> seen;
+    auto add = [&](const std::string& raw) {
+        const std::string value = trim(raw);
+        if (value.empty() || !seen.insert(lower(value)).second) return;
+        out.push_back({{"address", value},
+                       {"port", effective_port_for_address(host, value)},
+                       {"primary", value == host.hostname},
+                       {"probe", host_probe_state_json(host, value)}});
+    };
+    add(host.hostname);
+    for (const auto& ip : host.extra_ips) add(ip);
+    return out;
+}
+
+json host_aggregate_probe_json(const HostRow& host) {
+    bool any_ok = false;
+    bool any_failed = false;
+    json best_ok;
+    int64_t best_latency = -1;
+    json latest_failed;
+    int64_t latest_failed_at = -1;
+    for (const auto& address : host_address_list(host)) {
+        const json p = host_probe_state_json(host, address);
+        const std::string status = p.value("status", "unknown");
+        if (status == "ok") {
+            const int64_t latency = p.contains("latency_ms") && p["latency_ms"].is_number_integer()
+                                        ? p["latency_ms"].get<int64_t>()
+                                        : 0;
+            if (!any_ok || latency < best_latency) {
+                any_ok = true;
+                best_latency = latency;
+                best_ok = p;
+            }
+        } else if (status == "failed") {
+            any_failed = true;
+            const int64_t at = p.contains("at") && p["at"].is_number_integer() ? p["at"].get<int64_t>() : 0;
+            if (latest_failed.is_null() || at >= latest_failed_at) {
+                latest_failed_at = at;
+                latest_failed = p;
+            }
+        }
+    }
+    if (any_ok) {
+        best_ok["status"] = "ok";
+        best_ok["error"] = "";
+        return best_ok;
+    }
+    if (any_failed) {
+        latest_failed["status"] = "failed";
+        latest_failed["latency_ms"] = nullptr;
+        latest_failed["banner"] = "";
+        return latest_failed;
+    }
+    return {{"status", "unknown"}, {"at", nullptr}, {"latency_ms", nullptr}, {"error", ""}, {"banner", ""}, {"via_proxy", false}};
+}
+
+std::string choose_connection_address(const HostRow& host, const std::optional<std::string>& preferred,
+                                      bool require_choice) {
+    const auto all = host_address_list(host);
+    if (preferred && !preferred->empty()) {
+        const std::string wanted = lower(trim(*preferred));
+        for (const auto& address : all) {
+            if (lower(address) == wanted) return address;
+        }
+        throw Error("host_address_not_found", "所选地址不属于该主机", 400);
+    }
+    struct AliveAddress {
+        std::string address;
+        int64_t latency = 0;
+        size_t order = 0;
+    };
+    std::vector<AliveAddress> alive;
+    for (size_t i = 0; i < all.size(); ++i) {
+        const json p = host_probe_state_json(host, all[i]);
+        if (p.value("status", "unknown") != "ok") continue;
+        const int64_t latency = p.contains("latency_ms") && p["latency_ms"].is_number_integer()
+                                    ? p["latency_ms"].get<int64_t>()
+                                    : 0;
+        alive.push_back({all[i], latency, i});
+    }
+    if (alive.empty()) return host.hostname;
+    if (alive.size() == 1) return alive[0].address;
+    if (require_choice) {
+        std::string list;
+        for (size_t i = 0; i < alive.size(); ++i) {
+            if (i) list += "、";
+            list += alive[i].address;
+        }
+        throw Error("multiple_addresses_alive", "多个 IP 均探测存活，请选择要连接的地址：" + list, 409);
+    }
+    std::sort(alive.begin(), alive.end(), [](const AliveAddress& a, const AliveAddress& b) {
+        if (a.latency != b.latency) return a.latency < b.latency;
+        return a.order < b.order;
+    });
+    return alive[0].address;
+}
+
+void apply_connection_address(HostRow& host, const std::string& address) {
+    const int port = effective_port_for_address(host, address);
+    host.hostname = address;
+    host.port = port;
+}
+
+int64_t read_global_jump_host_id(Database& db) {
+    auto raw = db.get_meta("global_jump_host_id");
+    if (!raw || raw->empty()) return 0;
+    try {
+        long long v = std::stoll(*raw);
+        return v > 0 ? static_cast<int64_t>(v) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+bool read_skip_proxy_for_local_network(Database& db) {
+    auto raw = db.get_meta("skip_proxy_for_local_network");
+    if (!raw) return false;
+    std::string v = *raw;
+    for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return v == "1" || v == "true" || v == "yes";
+}
+
+bool read_use_system_proxy(Database& db) {
+    auto raw = db.get_meta("use_system_proxy");
+    return !raw || *raw != "0";
+}
+
+bool host_bypasses_global_proxy(Database& db, const HostRow& host) {
+    if (!read_skip_proxy_for_local_network(db)) return false;
+    const auto networks = local_ipv4_networks();
+    if (networks.empty()) return false;
+    for (const auto& address : host_address_list(host)) {
+        if (host_in_local_networks(address, networks)) return true;
+    }
+    return false;
+}
+
 std::string normalize_mac_address(const std::string& raw) {
     const std::string s = trim(raw);
     if (s.empty()) return "";
@@ -472,15 +995,15 @@ std::string Service::default_kube_dir() {
 
 std::string Service::default_data_dir() {
 #ifdef __APPLE__
-    return (fs::path(fsutil::home_dir()) / "Library" / "Application Support" / "Keymaker").string();
+    return (fs::path(fsutil::home_dir()) / "Library" / "Application Support" / "Keybox").string();
 #elif defined(_WIN32)
     const char* appdata = std::getenv("APPDATA");
-    if (appdata && *appdata) return (fs::path(appdata) / "Keymaker").string();
-    return (fs::path(fsutil::home_dir()) / "AppData" / "Roaming" / "Keymaker").string();
+    if (appdata && *appdata) return (fs::path(appdata) / "Keybox").string();
+    return (fs::path(fsutil::home_dir()) / "AppData" / "Roaming" / "Keybox").string();
 #else
     const char* xdg = std::getenv("XDG_DATA_HOME");
-    if (xdg && *xdg) return (fs::path(xdg) / "keymaker").string();
-    return (fs::path(fsutil::home_dir()) / ".local" / "share" / "keymaker").string();
+    if (xdg && *xdg) return (fs::path(xdg) / "keybox").string();
+    return (fs::path(fsutil::home_dir()) / ".local" / "share" / "keybox").string();
 #endif
 }
 
@@ -500,7 +1023,7 @@ Service::Service(ServiceOptions options) {
         throw Error("io_error", "无法初始化数据目录: " + err, 500);
     }
     options_ = std::move(options);
-    fs::path db_path = fs::path(options_.data_dir) / "keymaker.db";
+    fs::path db_path = fs::path(options_.data_dir) / "keybox.db";
     db_ = std::make_unique<Database>(db_path.string());
     db_->exec("PRAGMA secure_delete = ON;");
     // Normalize stored ssh_dir (no trailing slash) once.
@@ -536,8 +1059,14 @@ void Service::start_sweeper() {
             } catch (...) {
             }
             try {
-                if (options_.host_probe_interval_ms > 0 && std::chrono::steady_clock::now() >= next_host_probe_at_) {
-                    probe_hosts_cycle();
+                if (options_.host_probe_interval_ms > 0) {
+                    bool due = false;
+                    {
+                        std::lock_guard<std::recursive_mutex> lk(mu_);
+                        due = unlocked_ && host_probe_enabled_locked() &&
+                              std::chrono::steady_clock::now() >= next_host_probe_at_;
+                    }
+                    if (due) probe_hosts_cycle();
                 }
             } catch (...) {
             }
@@ -566,7 +1095,54 @@ void Service::require_unlocked() const {
 }
 
 std::string Service::biometric_keychain_account() const {
-    return "vault-" + crypto::hex_encode(crypto::sha256(options_.data_dir));
+    std::string account = "vault-" + crypto::hex_encode(crypto::sha256(options_.data_dir));
+    const std::string identity = platform_auth::vault_keychain_code_identity();
+    if (!identity.empty()) account += "-" + identity.substr(0, 24);
+    return account;
+}
+
+std::string Service::biometric_keychain_path() const {
+    return (fs::path(options_.data_dir) / "vault.keychain-db").string();
+}
+
+bool Service::refresh_biometric_keychain_locked() {
+    if (db_->get_meta("biometric_vault_enabled").value_or("0") != "1") return false;
+    const std::string existing_blob = db_->get_meta("biometric_vault_blob").value_or("");
+    if (existing_blob.empty()) return false;
+    if (!platform_auth::biometric_available()) return false;
+    const std::string identity = platform_auth::vault_keychain_code_identity();
+    if (identity.empty()) return false;
+    const std::string path = biometric_keychain_path();
+    const std::string account = biometric_keychain_account();
+    if (db_->get_meta("biometric_keychain_identity").value_or("") == identity) {
+        bool exists = false;
+        std::string check_err;
+        if (platform_auth::vault_keychain_has_item(path, account, exists, check_err) && exists) return false;
+        // Older builds stored the wrapping key in the login keychain; migrate it into the
+        // app-local keychain on the next master-password unlock so later Touch ID unlocks
+        // never hit the login-keychain partition_id cdhash prompt.
+    }
+
+    std::string wrapper = crypto::random_bytes(32);
+    std::string raw_vault_key(reinterpret_cast<const char*>(vault_key_.data()), vault_key_.size());
+    crypto::Key256 wrap_key{};
+    std::memcpy(wrap_key.data(), wrapper.data(), wrap_key.size());
+    const std::string blob = crypto::seal(raw_vault_key, wrap_key);
+    crypto::secure_zero(raw_vault_key);
+    crypto::secure_zero(wrap_key.data(), wrap_key.size());
+    std::string err;
+    const bool ok = platform_auth::vault_keychain_store(path, account, wrapper, err);
+    crypto::secure_zero(wrapper);
+    if (!ok) {
+        db_->set_meta("biometric_vault_enabled", "0");
+        db_->set_meta("biometric_vault_blob", "");
+        db_->set_meta("biometric_keychain_identity", "");
+        return false;
+    }
+    db_->set_meta("biometric_vault_blob", blob);
+    db_->set_meta("biometric_keychain_identity", identity);
+    db_->set_meta("biometric_vault_enabled", "1");
+    return true;
 }
 
 void Service::audit(const std::string& action, const std::string& entity_type, std::optional<int64_t> entity_id,
@@ -616,6 +1192,347 @@ std::string Service::db_decrypt_text(const std::string& stored) {
     return stored; // legacy plaintext compatibility
 }
 
+json Service::known_host_verify(const std::string& hostname, int port, const std::string& key_type,
+                                const std::string& key_blob_b64) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    const std::string host_key = lower(trim(hostname));
+    if (host_key.empty() || port < 1 || port > 65535 || key_type.empty() || key_blob_b64.empty()) {
+        throw Error("invalid_input", "known_hosts 校验参数无效", 400);
+    }
+    Statement st(db_->raw(),
+                 "SELECT id, hostname, port, key_type, key_blob, fingerprint, added_at, updated_at FROM known_hosts "
+                 "WHERE hostname = ?1 AND port = ?2 ORDER BY id ASC");
+    st.bind(1, db_encrypt_text(host_key, true)).bind(2, port);
+    bool any = false;
+    std::string stored_fp;
+    std::string stored_type;
+    while (st.step()) {
+        any = true;
+        const std::string row_type = st.text(3);
+        const std::string row_blob = st.text(4);
+        const std::string row_fp = st.text(5);
+        if (stored_fp.empty()) {
+            stored_fp = row_fp;
+            stored_type = row_type;
+        }
+        if (row_type == key_type) {
+            if (crypto::constant_time_equal(row_blob, key_blob_b64)) {
+                return {{"status", "match"},
+                        {"id", st.integer(0)},
+                        {"hostname", host_key},
+                        {"port", port},
+                        {"key_type", row_type},
+                        {"fingerprint", row_fp}};
+            }
+            return {{"status", "mismatch"},
+                    {"hostname", host_key},
+                    {"port", port},
+                    {"key_type", row_type},
+                    {"stored_fingerprint", row_fp}};
+        }
+    }
+    if (any) {
+        return {{"status", "mismatch"},
+                {"hostname", host_key},
+                {"port", port},
+                {"key_type", stored_type},
+                {"stored_fingerprint", stored_fp}};
+    }
+    return {{"status", "unknown"}, {"hostname", host_key}, {"port", port}};
+}
+
+json Service::known_host_trust(const std::string& hostname, int port, const std::string& key_type,
+                               const std::string& key_blob_b64, const std::string& fingerprint) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    const std::string host_key = lower(trim(hostname));
+    const std::string type = trim(key_type);
+    const std::string blob = trim(key_blob_b64);
+    const std::string fp = trim(fingerprint);
+    if (host_key.empty() || host_key.size() > 253 || port < 1 || port > 65535 || type.empty() || type.size() > 64 ||
+        blob.empty() || blob.size() > 32768 || fp.empty() || fp.size() > 256) {
+        throw Error("invalid_input", "known_hosts 记录参数无效", 400);
+    }
+    const int64_t now = now_ts();
+    const std::string enc_host = db_encrypt_text(host_key, true);
+    bool created = false;
+    {
+        Statement q(db_->raw(), "SELECT COUNT(*) FROM known_hosts WHERE hostname = ?1 AND port = ?2");
+        q.bind(1, enc_host).bind(2, port);
+        created = !q.step() || q.integer(0) == 0;
+    }
+    {
+        // One trusted key per hostname+port; accepting a new key replaces the previous record (including key type changes).
+        Statement del(db_->raw(), "DELETE FROM known_hosts WHERE hostname = ?1 AND port = ?2");
+        del.bind(1, enc_host).bind(2, port);
+        del.exec();
+    }
+    int64_t id = 0;
+    {
+        Statement ins(db_->raw(),
+                      "INSERT INTO known_hosts(hostname, port, key_type, key_blob, fingerprint, added_at, updated_at) "
+                      "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)");
+        ins.bind(1, enc_host).bind(2, port).bind(3, type).bind(4, blob).bind(5, fp).bind(6, now).bind(7, now);
+        ins.exec();
+        id = sqlite3_last_insert_rowid(db_->raw());
+    }
+    audit("ssh.host_key_trust", "known_host", id, host_key + ":" + std::to_string(port),
+          std::string("信任主机密钥并保存到 Keybox known_hosts 数据库（") + type + "，" + fp + "）");
+    return {{"trusted", true}, {"id", id}, {"hostname", host_key}, {"port", port}, {"key_type", type},
+            {"fingerprint", fp}, {"created", created}};
+}
+
+json Service::list_known_hosts() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    json arr = json::array();
+    Statement st(db_->raw(),
+                 "SELECT id, hostname, port, key_type, key_blob, fingerprint, added_at, updated_at FROM known_hosts ORDER BY id ASC");
+    while (st.step()) {
+        arr.push_back({{"id", st.integer(0)},
+                       {"hostname", db_decrypt_text(st.text(1))},
+                       {"port", st.integer(2)},
+                       {"key_type", st.text(3)},
+                       {"key_blob", st.text(4)},
+                       {"fingerprint", st.text(5)},
+                       {"added_at", st.integer(6)},
+                       {"updated_at", st.integer(7)}});
+    }
+    return {{"known_hosts", arr}, {"count", arr.size()}, {"now", now_ts()}};
+}
+
+json Service::delete_known_host(int64_t id) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    std::string hostname;
+    int port = 0;
+    std::string key_type;
+    {
+        Statement q(db_->raw(), "SELECT hostname, port, key_type FROM known_hosts WHERE id = ?1");
+        q.bind(1, id);
+        if (!q.step()) throw Error("not_found", "known_hosts 记录不存在", 404);
+        hostname = db_decrypt_text(q.text(0));
+        port = static_cast<int>(q.integer(1));
+        key_type = q.text(2);
+    }
+    Statement del(db_->raw(), "DELETE FROM known_hosts WHERE id = ?1");
+    del.bind(1, id);
+    del.exec();
+    audit("ssh.host_key_delete", "known_host", id, hostname + ":" + std::to_string(port),
+          "删除 Keybox known_hosts 主机密钥记录（" + key_type + "）");
+    return {{"deleted", true}, {"id", id}};
+}
+
+bool Service::ssh_takeover_enabled() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return db_->get_meta("ssh_takeover_enabled").value_or("0") == "1";
+}
+
+json Service::ssh_takeover_apply(bool enable, const std::string& agent_socket_dir, std::vector<std::string>& warnings,
+                                 std::vector<std::string>& removed_paths) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+
+    std::vector<std::string> purge_identity_paths;
+    if (enable) {
+        std::vector<DeploymentRow> deps;
+        {
+            Statement st(db_->raw(), std::string("SELECT ") + kDeploymentCols + " FROM deployments ORDER BY id");
+            while (st.step()) deps.push_back(read_deployment_row(*this, st));
+        }
+        for (const auto& dep : deps) {
+            purge_identity_paths.push_back(dep.path);
+            std::vector<std::string> dep_warnings;
+            if (cleanup_deployment(dep, true, dep_warnings)) {
+                removed_paths.push_back(dep.path);
+            }
+            for (const auto& w : dep_warnings) warnings.push_back(w);
+        }
+    }
+
+    std::vector<HostRow> hosts;
+    {
+        Statement st(db_->raw(), std::string("SELECT ") + kHostCols + " FROM hosts ORDER BY id ASC");
+        while (st.step()) hosts.push_back(read_host_row(*this, st));
+    }
+    std::vector<sshconfig::TakeoverHostIdentity> targets;
+    for (const auto& h : hosts) {
+        sshconfig::TakeoverHostIdentity t;
+        t.host_id = h.id;
+        t.name = h.name;
+        t.hostname = h.hostname;
+        t.port = h.port;
+        t.username = h.username;
+        t.ignore_known_hosts = h.ignore_known_hosts;
+        if (h.auth_type == "password") {
+            t.auth_type = "password";
+        } else {
+            t.auth_type = "key";
+            t.agent_socket = sshtakeover::agent_socket_path(agent_socket_dir, h.id);
+        }
+        targets.push_back(std::move(t));
+    }
+    const std::string config_path = fsutil::join_path(options_.ssh_dir, "config");
+    sshconfig::ConfigTakeoverResult res = sshconfig::apply_takeover_config(
+        config_path, options_.ssh_dir, targets, purge_identity_paths, enable, fsutil::home_dir(), "");
+    for (const auto& w : res.warnings) warnings.push_back(w);
+
+    db_->set_meta("ssh_takeover_enabled", enable ? "1" : "0");
+    json entries = json::array();
+    for (const auto& e : res.entries) {
+        entries.push_back({{"host_id", e.host_id}, {"host_name", e.host_name}, {"alias", e.alias}, {"action", e.action}});
+    }
+    std::string detail = enable ? "已启用系统 ssh 接管（配置仅包含非敏感路由与 Keybox agent 路径，已清理导出私钥）"
+                                : "已停用系统 ssh 接管并移除 Keybox 配置指令";
+    if (enable && !removed_paths.empty()) detail += "，已清理 " + std::to_string(removed_paths.size()) + " 个导出私钥文件";
+    audit("ssh_takeover.apply", "ssh_takeover", std::nullopt, enable ? "启用" : "停用", detail);
+
+    json out;
+    out["enabled"] = enable;
+    out["updated"] = res.updated;
+    out["path"] = config_path;
+    out["entries"] = entries;
+    out["removed_paths"] = removed_paths;
+    out["warnings"] = warnings;
+    return out;
+}
+
+json Service::ssh_takeover_rebind(const std::string& agent_socket_dir) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    std::vector<HostRow> hosts;
+    {
+        Statement st(db_->raw(), std::string("SELECT ") + kHostCols + " FROM hosts ORDER BY id ASC");
+        while (st.step()) hosts.push_back(read_host_row(*this, st));
+    }
+    std::vector<sshconfig::TakeoverHostIdentity> targets;
+    for (const auto& h : hosts) {
+        sshconfig::TakeoverHostIdentity t;
+        t.host_id = h.id;
+        t.name = h.name;
+        t.hostname = h.hostname;
+        t.port = h.port;
+        t.username = h.username;
+        t.ignore_known_hosts = h.ignore_known_hosts;
+        if (h.auth_type == "password") {
+            t.auth_type = "password";
+        } else {
+            t.auth_type = "key";
+            t.agent_socket = sshtakeover::agent_socket_path(agent_socket_dir, h.id);
+        }
+        targets.push_back(std::move(t));
+    }
+    const std::string config_path = fsutil::join_path(options_.ssh_dir, "config");
+    sshconfig::ConfigTakeoverResult res =
+        sshconfig::apply_takeover_config(config_path, options_.ssh_dir, targets, {}, true, fsutil::home_dir(), "");
+    json entries = json::array();
+    for (const auto& e : res.entries) {
+        entries.push_back({{"host_id", e.host_id}, {"host_name", e.host_name}, {"alias", e.alias}, {"action", e.action}});
+    }
+    json out;
+    out["updated"] = res.updated;
+    out["path"] = config_path;
+    out["entries"] = entries;
+    out["warnings"] = res.warnings;
+    return out;
+}
+
+std::optional<SshTakeoverHostInfo> Service::ssh_takeover_host_info(int64_t host_id) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (!unlocked_) return std::nullopt;
+    try {
+        enforce_lifecycle();
+        HostRow host = load_host(host_id);
+        SshTakeoverHostInfo info;
+        info.id = host.id;
+        info.name = host.name;
+        info.hostname = host.hostname;
+        info.port = host.port;
+        info.username = host.username;
+        info.auth_type = host.auth_type == "password" ? "password" : "key";
+        if (info.auth_type == "key" && host.key_id) {
+            KeyRow key = load_key(*host.key_id);
+            if (key.status == "active") {
+                std::istringstream iss(key.public_key);
+                std::string ssh_type;
+                std::string b64;
+                if (iss >> ssh_type >> b64) {
+                    try {
+                        std::string blob = crypto::b64_decode(b64);
+                        if (!blob.empty()) {
+                            info.has_key = true;
+                            info.key_name = key.name;
+                            info.key_fingerprint = key.fingerprint;
+                            info.public_blob = blob;
+                            info.public_line = ssh_type + " " + b64;
+                        }
+                    } catch (const Error&) {
+                    }
+                }
+            }
+        }
+        return info;
+    } catch (const Error&) {
+        return std::nullopt;
+    }
+}
+
+std::string Service::ssh_takeover_sign(int64_t host_id, const std::string& key_blob, const std::string& data,
+                                       uint32_t flags) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    HostRow host = load_host(host_id);
+    if (host.auth_type != "key" || !host.key_id) {
+        throw Error("credentials_missing", "主机「" + host.name + "」未配置密钥认证", 409);
+    }
+    KeyRow key = load_key(*host.key_id);
+    if (key.status != "active") {
+        throw Error("credentials_missing", "主机「" + host.name + "」绑定的密钥已失效", 409);
+    }
+    std::string expected_blob;
+    {
+        std::istringstream iss(key.public_key);
+        std::string ssh_type;
+        std::string b64;
+        if (iss >> ssh_type >> b64) {
+            try {
+                expected_blob = crypto::b64_decode(b64);
+            } catch (const Error&) {
+            }
+        }
+    }
+    if (expected_blob.empty() || !crypto::constant_time_equal(expected_blob, key_blob)) {
+        throw Error("key_mismatch", "请求签名的公钥与主机绑定密钥不一致", 403);
+    }
+    auto material = open_key_material(key);
+    ZeroString pem_guard{material.first};
+    ZeroString pass_guard{material.second};
+    std::string sig = sshkey::sign_ssh(material.first, material.second, data, flags);
+    {
+        Statement up(db_->raw(), "UPDATE keys SET last_used_at = ?1 WHERE id = ?2");
+        up.bind(1, now_ts()).bind(2, key.id);
+        up.exec();
+    }
+    audit("ssh_takeover.sign", "host", host.id, host.name,
+          "系统 ssh 使用密钥「" + key.name + "」完成公钥签名（" + key.fingerprint + "）");
+    return sig;
+}
+
+std::string Service::ssh_takeover_password(int64_t host_id) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    HostRow host = load_host(host_id);
+    if (host.auth_type != "password" || !host.password_enc) {
+        throw Error("credentials_missing", "主机「" + host.name + "」未保存登录密码", 409);
+    }
+    return decrypt_blob(*host.password_enc);
+}
+
 namespace {
 
 struct SqlEncCol {
@@ -642,13 +1559,31 @@ const SqlEncCol kSqlEncCols[] = {
     {"hosts", "username", true},
     {"hosts", "notes", false},
     {"hosts", "mac_address", true},
+    {"hosts", "extra_ips", false},
+    {"hosts", "address_probes", false},
+    {"hosts", "address_jumps", false},
+    {"hosts", "address_proxies", false},
+    {"hosts", "address_ports", false},
     {"hosts", "last_probe_error", false},
     {"hosts", "last_probe_banner", false},
+    {"known_hosts", "hostname", true},
     {"host_groups", "name", false},
     {"deployments", "path", true},
     {"deployments", "public_path", false},
+    {"password_groups", "name", false},
+    {"password_entries", "name", false},
+    {"password_entries", "account", false},
+    {"password_entries", "password_enc", false},
+    {"password_entries", "url", false},
+    {"password_entries", "category", false},
+    {"password_entries", "notes", false},
+    {"proxies", "name", false},
+    {"proxies", "host", false},
+    {"proxies", "username", false},
+    {"proxies", "password_enc", false},
     {"port_forwards", "name", false},
     {"port_forwards", "remote_host", false},
+    {"port_forwards", "creator_fingerprint_hash", false},
     {"kube_configs", "content_enc", false},
     {"kube_configs", "name", false},
     {"kube_configs", "filename", true},
@@ -677,9 +1612,13 @@ const SqlEncCol kSqlEncCols[] = {
     {"mcp_grants", "scopes_json", false},
     {"mcp_grants", "commands_json", false},
     {"mcp_grants", "request_id", false},
+    {"mcp_grants", "fingerprint_hash", false},
     {"mcp_auto_rules", "fingerprint_hash", false},
     {"mcp_auto_rules", "client_name", false},
     {"mcp_auto_rules", "client_version", false},
+    {"mcp_auto_rules", "device_scope", false},
+    {"mcp_auto_rules", "commands_json", false},
+    {"mcp_auto_rules", "approval_key_hash", false},
 };
 
 // Re-encrypts selected columns from old_key to new_key, or (when only_plaintext) encrypts legacy plaintext
@@ -738,6 +1677,25 @@ void encrypt_legacy_sql_fields_locked(Database& db, const crypto::Key256& key) {
     }
 }
 
+// One-time migration for vaults created by older pre-Keybox builds:
+// - re-seal the legacy password verifier with the current marker,
+// - re-encrypt deterministic columns with the current nonce domain so equality lookups work,
+// - disable biometric unlock because its keychain service/identity changed (UI re-enables it on unlock).
+bool migrate_legacy_keybox_vault_locked(Database& db, const crypto::Key256& key) {
+    try {
+        Transaction tx(db);
+        transform_sql_fields(db, key, key, false);
+        db.set_meta("vault_verifier", crypto::seal("keybox-vault-v1", key));
+        db.set_meta("biometric_vault_enabled", "0");
+        db.set_meta("biometric_vault_blob", "");
+        db.set_meta("biometric_keychain_identity", "");
+        tx.commit();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 } // namespace
 
 nlohmann::json Service::mcp_load_state() {
@@ -747,7 +1705,7 @@ nlohmann::json Service::mcp_load_state() {
     {
         Statement st(db_->raw(),
                      "SELECT id, token_hash, token_enc, client_name, client_version, scopes_json, commands_json, "
-                     "duration_seconds, created_at, expires_at, last_used_at, request_id, auto_approved FROM mcp_grants");
+                     "duration_seconds, created_at, expires_at, last_used_at, request_id, auto_approved, fingerprint_hash FROM mcp_grants");
         while (st.step()) {
             try {
                 json g;
@@ -766,6 +1724,7 @@ nlohmann::json Service::mcp_load_state() {
                 g["last_used_at"] = st.is_null(10) ? json(nullptr) : json(st.integer(10));
                 g["request_id"] = db_decrypt_text(st.text(11));
                 g["auto_approved"] = st.integer(12) != 0;
+                g["fingerprint_hash"] = db_decrypt_text(st.text(13));
                 grants.push_back(std::move(g));
             } catch (const std::exception&) {
             }
@@ -774,7 +1733,8 @@ nlohmann::json Service::mcp_load_state() {
     json rules = json::array();
     {
         Statement st(db_->raw(),
-                     "SELECT id, fingerprint_hash, client_name, client_version, allow_low_risk, allow_high_risk, created_at, expires_at FROM mcp_auto_rules");
+                     "SELECT id, fingerprint_hash, client_name, client_version, allow_low_risk, allow_high_risk, "
+                     "device_scope, commands_json, approval_key_hash, created_at, expires_at FROM mcp_auto_rules");
         while (st.step()) {
             try {
                 json r;
@@ -784,8 +1744,21 @@ nlohmann::json Service::mcp_load_state() {
                 r["client_version"] = db_decrypt_text(st.text(3));
                 r["allow_low_risk"] = st.integer(4) != 0;
                 r["allow_high_risk"] = st.integer(5) != 0;
-                r["created_at"] = st.integer(6);
-                r["expires_at"] = st.integer(7);
+                try {
+                    r["device_scope"] = json::parse(db_decrypt_text(st.text(6)));
+                    if (!r["device_scope"].is_array()) r["device_scope"] = json::array();
+                } catch (const std::exception&) {
+                    r["device_scope"] = json::array();
+                }
+                try {
+                    r["commands"] = json::parse(db_decrypt_text(st.text(7)));
+                    if (!r["commands"].is_array()) r["commands"] = json::array();
+                } catch (const std::exception&) {
+                    r["commands"] = json::array();
+                }
+                r["approval_key_hash"] = db_decrypt_text(st.text(8));
+                r["created_at"] = st.integer(9);
+                r["expires_at"] = st.integer(10);
                 rules.push_back(std::move(r));
             } catch (const std::exception&) {
             }
@@ -809,8 +1782,8 @@ void Service::mcp_persist_grant(const nlohmann::json& grant) {
     require_unlocked();
     Statement st(db_->raw(),
                  "INSERT OR REPLACE INTO mcp_grants(id, token_hash, token_enc, client_name, client_version, scopes_json, "
-                 "commands_json, duration_seconds, created_at, expires_at, last_used_at, request_id, auto_approved) "
-                 "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)");
+                 "commands_json, duration_seconds, created_at, expires_at, last_used_at, request_id, auto_approved, fingerprint_hash) "
+                 "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)");
     st.bind(1, grant.value("id", ""));
     st.bind(2, db_encrypt_text(grant.value("token_hash", ""), false));
     std::string token_enc = grant.value("token_enc", "");
@@ -832,6 +1805,7 @@ void Service::mcp_persist_grant(const nlohmann::json& grant) {
     }
     st.bind(12, db_encrypt_text(grant.value("request_id", ""), false));
     st.bind(13, grant.value("auto_approved", false) ? 1 : 0);
+    st.bind(14, db_encrypt_text(grant.value("fingerprint_hash", ""), false));
     st.exec();
 }
 
@@ -840,15 +1814,19 @@ void Service::mcp_persist_auto_rule(const nlohmann::json& rule) {
     require_unlocked();
     Statement st(db_->raw(),
                  "INSERT OR REPLACE INTO mcp_auto_rules(id, fingerprint_hash, client_name, client_version, "
-                 "allow_low_risk, allow_high_risk, created_at, expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)");
+                 "allow_low_risk, allow_high_risk, device_scope, commands_json, approval_key_hash, created_at, expires_at) "
+                 "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)");
     st.bind(1, rule.value("id", ""));
     st.bind(2, db_encrypt_text(rule.value("fingerprint_hash", ""), false));
     st.bind(3, db_encrypt_text(rule.value("client_name", ""), false));
     st.bind(4, db_encrypt_text(rule.value("client_version", ""), false));
     st.bind(5, rule.value("allow_low_risk", true) ? 1 : 0);
     st.bind(6, rule.value("allow_high_risk", false) ? 1 : 0);
-    st.bind(7, rule.value("created_at", 0LL));
-    st.bind(8, rule.value("expires_at", 0LL));
+    st.bind(7, db_encrypt_text(rule.contains("device_scope") ? rule["device_scope"].dump() : "[]", false));
+    st.bind(8, db_encrypt_text(rule.contains("commands") ? rule["commands"].dump() : "[]", false));
+    st.bind(9, db_encrypt_text(rule.value("approval_key_hash", ""), false));
+    st.bind(10, rule.value("created_at", 0LL));
+    st.bind(11, rule.value("expires_at", 0LL));
     st.exec();
 }
 
@@ -891,14 +1869,20 @@ json Service::status() {
     j["ui_locked"] = unlocked_ && ui_locked_;
     j["auto_lock_seconds"] = read_auto_lock_seconds(*db_);
     j["host_probe_interval_seconds"] = options_.host_probe_interval_ms / 1000;
+    j["host_probe_enabled"] = unlocked_ && host_probe_enabled_locked();
     const bool biometric_available = platform_auth::biometric_available();
+    const std::string current_identity = platform_auth::vault_keychain_code_identity();
+    const bool biometric_identity_matches =
+        current_identity.empty() ||
+        db_->get_meta("biometric_keychain_identity").value_or("") == current_identity;
     j["biometric_available"] = biometric_available;
-    j["biometric_vault_enabled"] = biometric_available &&
+    j["biometric_vault_enabled"] = biometric_available && biometric_identity_matches &&
                                    db_->get_meta("biometric_vault_enabled").value_or("0") == "1" &&
                                    !db_->get_meta("biometric_vault_blob").value_or("").empty();
     j["ssh_dir"] = options_.ssh_dir;
     j["kube_dir"] = options_.kube_dir;
     j["data_dir"] = options_.data_dir;
+    j["ssh_takeover_enabled"] = db_->get_meta("ssh_takeover_enabled").value_or("0") == "1";
     j["now"] = now_ts();
     Statement st(db_->raw(),
                  "SELECT (SELECT COUNT(*) FROM keys), "
@@ -926,7 +1910,7 @@ json Service::setup_vault(const std::string& password) {
     choose_scrypt_params(options_.kdf_iterations, scrypt_n, scrypt_r, scrypt_p);
     std::string salt = crypto::random_bytes(16);
     crypto::Key256 key = crypto::derive_key_scrypt(password, salt, scrypt_n, scrypt_r, scrypt_p);
-    std::string verifier = crypto::seal("keymaker-vault-v1", key);
+    std::string verifier = crypto::seal("keybox-vault-v1", key);
     {
         Transaction tx(*db_);
         db_->set_meta("schema_version", "2");
@@ -935,6 +1919,7 @@ json Service::setup_vault(const std::string& password) {
         db_->set_meta("vault_created_at", std::to_string(now_ts()));
         db_->set_meta("biometric_vault_enabled", "0");
         db_->set_meta("biometric_vault_blob", "");
+        db_->set_meta("biometric_keychain_identity", "");
         clear_unlock_failures(*db_);
         tx.commit();
     }
@@ -946,6 +1931,7 @@ json Service::setup_vault(const std::string& password) {
     ui_locked_ = false;
     encrypt_legacy_sql_fields_locked(*db_, vault_key_);
     flush_pending_request_logs_locked();
+    migrate_manual_connect_history_locked();
     audit("vault.setup", "vault", std::nullopt, "主密码", "已设置主密码并初始化保险库");
     return status();
 }
@@ -960,14 +1946,8 @@ json Service::unlock_vault(const std::string& password) {
     wait_unlock_backoff(*db_);
     const VaultKdfMeta kdf = read_vault_kdf_meta(*db_, options_.kdf_iterations);
     crypto::Key256 key = derive_vault_key(password, kdf);
-    bool ok = false;
-    try {
-        std::string dec = crypto::unseal(*verifier, key);
-        ok = crypto::constant_time_equal(dec, "keymaker-vault-v1");
-        crypto::secure_zero(dec);
-    } catch (const Error&) {
-        ok = false;
-    }
+    bool legacy_check = false;
+    bool ok = verify_vault_verifier(*verifier, key, &legacy_check);
     if (!ok) {
         crypto::secure_zero(key.data(), key.size());
         record_failed_unlock(*db_);
@@ -982,7 +1962,7 @@ json Service::unlock_vault(const std::string& password) {
             choose_scrypt_params(options_.kdf_iterations, new_n, new_r, new_p);
             std::string new_salt = crypto::random_bytes(16);
             crypto::Key256 new_key = crypto::derive_key_scrypt(password, new_salt, new_n, new_r, new_p);
-            std::string new_verifier = crypto::seal("keymaker-vault-v1", new_key);
+            std::string new_verifier = crypto::seal("keybox-vault-v1", new_key);
             {
                 Transaction tx(*db_);
                 transform_sql_fields(*db_, key, new_key, false);
@@ -990,17 +1970,24 @@ json Service::unlock_vault(const std::string& password) {
                                   options_.kdf_iterations);
                 db_->set_meta("biometric_vault_enabled", "0");
                 db_->set_meta("biometric_vault_blob", "");
+                db_->set_meta("biometric_keychain_identity", "");
                 tx.commit();
             }
             crypto::secure_zero(new_salt.data(), new_salt.size());
             crypto::secure_zero(key.data(), key.size());
             key = new_key;
             crypto::secure_zero(new_key.data(), new_key.size());
-            std::string del_err;
-            platform_auth::vault_keychain_delete(biometric_keychain_account(), del_err);
             audit_detail = "保险库已解锁（主密码 KDF 已从 PBKDF2 升级为 scrypt，Touch ID 需重新启用）";
+            legacy_check = false;
         } catch (...) {
             // Keep using the legacy key if an in-place upgrade fails; unlock still succeeds.
+        }
+    }
+    if (legacy_check) {
+        if (migrate_legacy_keybox_vault_locked(*db_, key)) {
+            audit_detail += "；已迁移旧版保险库加密格式";
+        } else {
+            audit_detail += "；旧版保险库格式迁移将在下次解锁重试";
         }
     }
 
@@ -1011,12 +1998,16 @@ json Service::unlock_vault(const std::string& password) {
     unlocked_ = true;
     ui_locked_ = false;
     encrypt_legacy_sql_fields_locked(*db_, vault_key_);
+    if (refresh_biometric_keychain_locked()) {
+        audit_detail += "；已按当前应用签名刷新 Touch ID 钥匙串授权";
+    }
     flush_pending_request_logs_locked();
+    migrate_manual_connect_history_locked();
     audit("vault.unlock", "vault", std::nullopt, "主密码", audit_detail);
     return status();
 }
 
-json Service::unlock_vault_biometric() {
+json Service::unlock_vault_biometric(const std::string& attestation) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     auto salt_b64 = db_->get_meta("vault_salt");
     if (!salt_b64) throw Error("not_initialized", "尚未设置主密码", 409);
@@ -1031,29 +2022,47 @@ json Service::unlock_vault_biometric() {
         throw Error("biometric_vault_not_enabled", "尚未启用 Touch ID 解锁保险库，请先使用主密码解锁一次", 409);
     }
     const std::string account = biometric_keychain_account();
-    auto disable_biometric_locked = [&]() {
-        std::string del_err;
-        platform_auth::vault_keychain_delete(account, del_err);
+    const std::string current_identity = platform_auth::vault_keychain_code_identity();
+    if (!current_identity.empty() &&
+        db_->get_meta("biometric_keychain_identity").value_or("") != current_identity) {
+        throw Error("biometric_failed", "应用已更新，请先使用主密码解锁一次以刷新 Touch ID 授权", 401);
+    }
+    auto clear_biometric_locked = [&]() {
         db_->set_meta("biometric_vault_enabled", "0");
         db_->set_meta("biometric_vault_blob", "");
+        db_->set_meta("biometric_keychain_identity", "");
     };
 
-    auto auth = platform_auth::authenticate_biometric("使用 Touch ID 解锁 Keymaker 保险库");
-    if (!auth.ok) {
-        if (auth.cancelled) throw Error("biometric_cancelled", "已取消指纹验证", 401);
-        throw Error("biometric_failed", auth.error.empty() ? "指纹验证失败，请重试" : "指纹验证失败：" + auth.error, 401);
+    if (!attestation.empty()) {
+        std::string attestation_error;
+        if (!platform_auth::consume_biometric_attestation(attestation, attestation_error)) {
+            throw Error("biometric_failed", attestation_error, 401);
+        }
+    } else {
+        auto auth = platform_auth::authenticate_biometric("使用 Touch ID 解锁 Keybox 保险库");
+        if (!auth.ok) {
+            if (auth.cancelled) throw Error("biometric_cancelled", "已取消指纹验证", 401);
+            throw Error("biometric_failed", auth.error.empty() ? "指纹验证失败，请重试" : "指纹验证失败：" + auth.error, 401);
+        }
     }
 
     std::string wrapper;
     bool not_found = false;
     std::string key_err;
-    const bool loaded = platform_auth::vault_keychain_load(account, wrapper, not_found, key_err);
-    if (!loaded || wrapper.size() != 32) {
+    const bool loaded = platform_auth::vault_keychain_load(biometric_keychain_path(), account, wrapper, not_found, key_err);
+    if (!loaded) {
         crypto::secure_zero(wrapper);
-        disable_biometric_locked();
-        throw Error("biometric_failed", not_found ? "钥匙串中的指纹解锁密钥缺失，请使用主密码解锁后重新启用" :
-                                                      (key_err.empty() ? "指纹解锁密钥无效，请使用主密码解锁后重新启用" : key_err),
-                    401);
+        if (not_found) {
+            // Keep the wrapped blob so the next master-password unlock can migrate it into the
+            // app-local Touch ID keychain without another login-keychain password prompt.
+            throw Error("biometric_failed", "Touch ID 钥匙串已升级，请先使用主密码解锁一次完成迁移", 401);
+        }
+        throw Error("biometric_failed", key_err.empty() ? "无法读取独立钥匙串中的指纹解锁密钥，请重试" : key_err, 401);
+    }
+    if (wrapper.size() != 32) {
+        crypto::secure_zero(wrapper);
+        clear_biometric_locked();
+        throw Error("biometric_failed", "指纹解锁密钥无效，请使用主密码解锁后重新启用", 401);
     }
     crypto::Key256 wrap_key{};
     std::memcpy(wrap_key.data(), wrapper.data(), wrap_key.size());
@@ -1064,31 +2073,26 @@ json Service::unlock_vault_biometric() {
     } catch (const Error&) {
         crypto::secure_zero(raw_vault_key);
         crypto::secure_zero(wrap_key.data(), wrap_key.size());
-        disable_biometric_locked();
+        clear_biometric_locked();
         throw Error("biometric_failed", "已保存的指纹解锁密钥与当前保险库不匹配，请使用主密码解锁后重新启用", 401);
     }
     crypto::secure_zero(wrap_key.data(), wrap_key.size());
     if (raw_vault_key.size() != 32) {
         crypto::secure_zero(raw_vault_key);
-        disable_biometric_locked();
+        clear_biometric_locked();
         throw Error("biometric_failed", "已保存的指纹解锁密钥无效，请使用主密码解锁后重新启用", 401);
     }
     crypto::Key256 candidate{};
     std::memcpy(candidate.data(), raw_vault_key.data(), candidate.size());
     crypto::secure_zero(raw_vault_key);
-    bool valid = false;
-    try {
-        std::string dec = crypto::unseal(*verifier, candidate);
-        valid = crypto::constant_time_equal(dec, "keymaker-vault-v1");
-        crypto::secure_zero(dec);
-    } catch (const Error&) {
-        valid = false;
-    }
+    bool legacy_check = false;
+    bool valid = verify_vault_verifier(*verifier, candidate, &legacy_check);
     if (!valid) {
         crypto::secure_zero(candidate.data(), candidate.size());
-        disable_biometric_locked();
+        clear_biometric_locked();
         throw Error("biometric_failed", "已保存的指纹解锁密钥与当前保险库不匹配，请使用主密码解锁后重新启用", 401);
     }
+    if (legacy_check) migrate_legacy_keybox_vault_locked(*db_, candidate);
     crypto::secure_zero(vault_key_.data(), vault_key_.size());
     vault_key_ = candidate;
     crypto::secure_zero(candidate.data(), candidate.size());
@@ -1097,6 +2101,7 @@ json Service::unlock_vault_biometric() {
     clear_unlock_failures(*db_);
     encrypt_legacy_sql_fields_locked(*db_, vault_key_);
     flush_pending_request_logs_locked();
+    migrate_manual_connect_history_locked();
     audit("vault.unlock", "vault", std::nullopt, "Touch ID", "通过 macOS 指纹解锁保险库");
     return status();
 }
@@ -1115,12 +2120,13 @@ json Service::vault_biometric_enable() {
     crypto::secure_zero(raw_vault_key);
     crypto::secure_zero(wrap_key.data(), wrap_key.size());
     std::string err;
-    const bool ok = platform_auth::vault_keychain_store(biometric_keychain_account(), wrapper, err);
+    const bool ok = platform_auth::vault_keychain_store(biometric_keychain_path(), biometric_keychain_account(), wrapper, err);
     crypto::secure_zero(wrapper);
     if (!ok) {
         throw Error("biometric_failed", err.empty() ? "无法启用 Touch ID 解锁保险库" : err, 500);
     }
     db_->set_meta("biometric_vault_blob", blob);
+    db_->set_meta("biometric_keychain_identity", platform_auth::vault_keychain_code_identity());
     db_->set_meta("biometric_vault_enabled", "1");
     audit("vault.biometric_enabled", "vault", std::nullopt, "Touch ID",
           "已启用 Touch ID 指纹解锁保险库（保险库密钥经包装后保存，包装密钥保存在本机钥匙串）");
@@ -1131,11 +2137,12 @@ json Service::vault_biometric_disable() {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     require_unlocked();
     std::string err;
-    if (!platform_auth::vault_keychain_delete(biometric_keychain_account(), err)) {
+    if (!platform_auth::vault_keychain_delete(biometric_keychain_path(), biometric_keychain_account(), err)) {
         throw Error("biometric_failed", err.empty() ? "无法停用 Touch ID 解锁保险库" : err, 500);
     }
     db_->set_meta("biometric_vault_blob", "");
     db_->set_meta("biometric_vault_enabled", "0");
+    db_->set_meta("biometric_keychain_identity", "");
     audit("vault.biometric_disabled", "vault", std::nullopt, "Touch ID", "已停用 Touch ID 指纹解锁保险库并删除钥匙串中的包装密钥");
     return status();
 }
@@ -1164,7 +2171,8 @@ json Service::lock_ui() {
     require_unlocked();
     if (!ui_locked_) {
         ui_locked_ = true;
-        audit("ui.lock", "ui", std::nullopt, "主界面", "主界面已锁定（保险库保持解锁，已授权的 MCP 调用不受影响）");
+        audit("ui.lock", "ui", std::nullopt, "主界面",
+              "主界面已锁定（保险库保持解锁，已授权的 MCP 调用保持运行；新的 MCP 授权需解锁后处理）");
     }
     return status();
 }
@@ -1179,14 +2187,7 @@ json Service::unlock_ui(const std::string& password) {
     wait_unlock_backoff(*db_);
     const VaultKdfMeta kdf = read_vault_kdf_meta(*db_, options_.kdf_iterations);
     crypto::Key256 key = derive_vault_key(password, kdf);
-    bool ok = false;
-    try {
-        std::string dec = crypto::unseal(*verifier, key);
-        ok = crypto::constant_time_equal(dec, "keymaker-vault-v1");
-        crypto::secure_zero(dec);
-    } catch (const Error&) {
-        ok = false;
-    }
+    bool ok = verify_vault_verifier(*verifier, key);
     crypto::secure_zero(key.data(), key.size());
     if (!ok) {
         record_failed_unlock(*db_);
@@ -1198,7 +2199,7 @@ json Service::unlock_ui(const std::string& password) {
     return status();
 }
 
-json Service::unlock_ui_biometric() {
+json Service::unlock_ui_biometric(const std::string& attestation) {
     {
         std::lock_guard<std::recursive_mutex> lk(mu_);
         require_unlocked();
@@ -1207,10 +2208,17 @@ json Service::unlock_ui_biometric() {
             throw Error("biometric_unavailable", "当前设备不支持或未启用 macOS Touch ID 指纹解锁", 409);
         }
     }
-    auto result = platform_auth::authenticate_biometric("解锁 Keymaker 主界面");
-    if (!result.ok) {
-        if (result.cancelled) throw Error("biometric_cancelled", "已取消指纹验证", 401);
-        throw Error("biometric_failed", "指纹验证失败：" + (result.error.empty() ? std::string("未通过验证") : result.error), 401);
+    if (!attestation.empty()) {
+        std::string attestation_error;
+        if (!platform_auth::consume_biometric_attestation(attestation, attestation_error)) {
+            throw Error("biometric_failed", attestation_error, 401);
+        }
+    } else {
+        auto result = platform_auth::authenticate_biometric("解锁 Keybox 主界面");
+        if (!result.ok) {
+            if (result.cancelled) throw Error("biometric_cancelled", "已取消指纹验证", 401);
+            throw Error("biometric_failed", "指纹验证失败：" + (result.error.empty() ? std::string("未通过验证") : result.error), 401);
+        }
     }
     std::lock_guard<std::recursive_mutex> lk(mu_);
     require_unlocked();
@@ -1238,6 +2246,420 @@ json Service::set_auto_lock_seconds(const json& params) {
     return status();
 }
 
+json Service::get_host_probe_settings() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    const bool persisted = db_->get_meta("host_probe_enabled").value_or("1") != "0";
+    const bool configured = options_.host_probe_interval_ms > 0;
+    json out;
+    out["enabled"] = persisted;
+    out["active"] = persisted && configured;
+    out["disabled_by_cli"] = !configured;
+    out["interval_seconds"] = options_.host_probe_interval_ms / 1000;
+    out["single_threaded"] = true;
+    return out;
+}
+
+json Service::set_host_probe_settings(const json& params) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    if (!params.is_object() || !params.contains("enabled") || !params["enabled"].is_boolean()) {
+        invalid("缺少布尔参数 enabled");
+    }
+    const bool enabled = params["enabled"].get<bool>();
+    if (enabled && options_.host_probe_interval_ms == 0) {
+        throw Error("invalid_state", "启动参数 --probe-interval 0 已禁用后台扫描，无法在设置中开启", 409);
+    }
+    const bool was = db_->get_meta("host_probe_enabled").value_or("1") != "0";
+    db_->set_meta("host_probe_enabled", enabled ? "1" : "0");
+    if (enabled && !was) next_host_probe_at_ = std::chrono::steady_clock::now();
+    if (enabled != was) {
+        audit("settings.host_probe_update", "settings", std::nullopt, "主机在线状态扫描",
+              enabled ? "开启后台定时扫描主机在线状态（单线程顺序扫描）" : "关闭后台定时扫描主机在线状态");
+    }
+    return get_host_probe_settings();
+}
+
+json Service::get_network_settings() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    const int64_t gid = read_global_jump_host_id(*db_);
+    json out;
+    out["global_jump_host_id"] = gid > 0 ? json(gid) : json(nullptr);
+    out["global_jump_host"] = nullptr;
+    if (gid > 0) {
+        try {
+            HostRow h = load_host(gid);
+            out["global_jump_host"] = {{"id", h.id},
+                                       {"name", h.name},
+                                       {"hostname", h.hostname},
+                                       {"port", h.port},
+                                       {"username", h.username},
+                                       {"is_jump", h.is_jump}};
+        } catch (const Error&) {
+            out["global_jump_host"] = nullptr;
+        }
+    }
+    out["skip_proxy_for_local_network"] = read_skip_proxy_for_local_network(*db_);
+    const bool use_system_proxy = read_use_system_proxy(*db_);
+    const ProxySettings detected_proxy = detect_system_proxy();
+    out["use_system_proxy"] = use_system_proxy;
+    out["system_proxy"] = {{"enabled", use_system_proxy},
+                           {"detected", detected_proxy.endpoint.valid()},
+                           {"type", detected_proxy.endpoint.type_label()},
+                           {"host", detected_proxy.endpoint.host},
+                           {"port", detected_proxy.endpoint.port}};
+    json nets = json::array();
+    json addresses = json::array();
+    for (const auto& net : local_ipv4_networks()) {
+        nets.push_back({{"interface", net.interface_name},
+                        {"address", net.address},
+                        {"netmask", net.netmask},
+                        {"cidr", net.cidr}});
+        addresses.push_back(net.address);
+    }
+    out["local_networks"] = std::move(nets);
+    out["local_addresses"] = std::move(addresses);
+    out["now"] = now_ts();
+    return out;
+}
+
+json Service::set_network_settings(const json& params) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    if (!params.is_object()) invalid("请求参数必须为 JSON 对象");
+    if (!params.contains("global_jump_host_id") && !params.contains("skip_proxy_for_local_network") &&
+        !params.contains("use_system_proxy")) {
+        invalid("至少需要提供 global_jump_host_id、skip_proxy_for_local_network 或 use_system_proxy");
+    }
+    const bool old_skip = read_skip_proxy_for_local_network(*db_);
+    const bool old_use_proxy = read_use_system_proxy(*db_);
+    const int64_t old_gid = read_global_jump_host_id(*db_);
+    int64_t new_gid = old_gid;
+    bool new_skip = old_skip;
+    bool new_use_proxy = old_use_proxy;
+    std::string jump_name;
+    if (params.contains("global_jump_host_id")) {
+        auto gid = optional_int(params, "global_jump_host_id");
+        if (gid && *gid < 0) invalid("全局跳板机参数无效");
+        if (gid && *gid > 0) {
+            HostRow h = load_host(*gid);
+            if (!h.is_jump) {
+                throw Error("invalid_jump", "所选主机「" + h.name + "」尚未设为跳板机，请先开启它的跳板机角色", 409);
+            }
+            new_gid = *gid;
+            jump_name = h.name;
+        } else {
+            new_gid = 0;
+        }
+    }
+    if (params.contains("skip_proxy_for_local_network")) {
+        if (!params["skip_proxy_for_local_network"].is_boolean()) {
+            invalid("skip_proxy_for_local_network 必须为布尔值");
+        }
+        new_skip = params["skip_proxy_for_local_network"].get<bool>();
+    }
+    if (params.contains("use_system_proxy")) {
+        if (!params["use_system_proxy"].is_boolean()) {
+            invalid("use_system_proxy 必须为布尔值");
+        }
+        new_use_proxy = params["use_system_proxy"].get<bool>();
+    }
+    if (new_gid != old_gid) {
+        if (new_gid > 0) db_->set_meta("global_jump_host_id", std::to_string(new_gid));
+        else db_->set_meta("global_jump_host_id", "");
+    }
+    if (new_skip != old_skip) {
+        db_->set_meta("skip_proxy_for_local_network", new_skip ? "1" : "0");
+    }
+    if (new_use_proxy != old_use_proxy) {
+        db_->set_meta("use_system_proxy", new_use_proxy ? "1" : "0");
+    }
+    if (new_gid != old_gid || new_skip != old_skip || new_use_proxy != old_use_proxy) {
+        std::string detail = "更新网络与全局跳板机设置：";
+        if (new_gid != old_gid) {
+            if (new_gid > 0) detail += "全局跳板机=" + (jump_name.empty() ? load_host(new_gid).name : jump_name);
+            else detail += "清除全局跳板机";
+            detail += "；";
+        }
+        if (new_skip != old_skip) detail += std::string("内网设备跳过代理=") + (new_skip ? "开启" : "关闭") + "；";
+        if (new_use_proxy != old_use_proxy) {
+            detail += std::string("使用系统代理=") + (new_use_proxy ? "开启" : "关闭") + "；";
+        }
+        if (detail.size() >= 3 && detail.compare(detail.size() - 3, 3, "；") == 0) detail.erase(detail.size() - 3);
+        audit("settings.network_update", "settings", std::nullopt, "网络设置", detail);
+    }
+    return get_network_settings();
+}
+
+namespace {
+std::string normalize_proxy_type(const std::string& raw, bool validate_only = false) {
+    std::string value = lower(trim(raw));
+    if (value == "socks5" || value == "socks5h" || value == "socks") return "socks5";
+    if (value == "socks4") return "socks4";
+    if (value == "socks4a") return "socks4a";
+    if (value == "http" || value == "https" || value == "http-connect" || value == "https-connect") return "http";
+    if (!validate_only) invalid("代理协议必须为 http / socks5 / socks4 / socks4a");
+    return {};
+}
+
+void validate_proxy_text_field(const std::string& value, const char* label, size_t max_len) {
+    if (value.size() > max_len) invalid(std::string(label) + "过长（最多 " + std::to_string(max_len) + " 个字符）");
+    if (value.find('\n') != std::string::npos || value.find('\r') != std::string::npos ||
+        value.find('\0') != std::string::npos) {
+        invalid(std::string(label) + "不能包含换行或控制字符");
+    }
+}
+} // namespace
+
+ProxyRow Service::load_proxy(int64_t id) {
+    Statement st(db_->raw(),
+                 "SELECT id, name, type, host, port, username, password_enc, created_at, updated_at FROM proxies WHERE id = ?1");
+    st.bind(1, id);
+    if (!st.step()) throw Error("not_found", "代理不存在", 404);
+    ProxyRow row;
+    row.id = st.integer(0);
+    row.name = db_decrypt_text(st.text(1));
+    row.type = st.text(2);
+    row.host = db_decrypt_text(st.text(3));
+    row.port = static_cast<int>(st.integer(4));
+    row.username = db_decrypt_text(st.text(5));
+    row.password_enc = st.text(6);
+    row.created_at = st.integer(7);
+    row.updated_at = st.integer(8);
+    return row;
+}
+
+json Service::proxy_to_json(const ProxyRow& proxy) {
+    return {{"id", proxy.id},
+            {"name", proxy.name},
+            {"type", proxy.type},
+            {"host", proxy.host},
+            {"port", proxy.port},
+            {"username", proxy.username},
+            {"has_password", !proxy.password_enc.empty()},
+            {"created_at", proxy.created_at},
+            {"updated_at", proxy.updated_at}};
+}
+
+ProxyEndpoint Service::proxy_endpoint_from_row(const ProxyRow& proxy) {
+    ProxyEndpoint ep;
+    if (proxy.type == "socks5") ep.type = ProxyType::Socks5;
+    else if (proxy.type == "socks4") ep.type = ProxyType::Socks4;
+    else if (proxy.type == "socks4a") ep.type = ProxyType::Socks4a;
+    else if (proxy.type == "http") ep.type = ProxyType::HttpConnect;
+    else ep.type = ProxyType::None;
+    ep.host = proxy.host;
+    ep.port = proxy.port;
+    ep.username = proxy.username;
+    if (!proxy.password_enc.empty()) {
+        try {
+            ep.password = db_decrypt_text(proxy.password_enc);
+        } catch (...) {
+            ep.password.clear();
+        }
+    }
+    return ep;
+}
+
+json Service::list_proxies() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    json arr = json::array();
+    Statement st(db_->raw(), "SELECT id FROM proxies ORDER BY id ASC");
+    std::vector<int64_t> ids;
+    while (st.step()) ids.push_back(st.integer(0));
+    for (int64_t id : ids) arr.push_back(proxy_to_json(load_proxy(id)));
+    return {{"proxies", arr}, {"count", arr.size()}, {"now", now_ts()}};
+}
+
+json Service::create_proxy(const json& params) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    if (!params.is_object()) invalid("请求参数必须为 JSON 对象");
+    const std::string name = trim(require_string(params, "name"));
+    if (name.empty() || name.size() > 80) invalid("代理名称长度需在 1 到 80 个字符之间");
+    const std::string type = normalize_proxy_type(require_string(params, "type"));
+    const std::string host_raw = trim(require_string(params, "host"));
+    if (host_raw.empty()) invalid("请填写代理服务器地址");
+    const std::string host = validate_host_address_value(host_raw, "代理服务器地址");
+    auto port_opt = optional_int(params, "port");
+    if (!port_opt || *port_opt < 1 || *port_opt > 65535) invalid("代理端口需为 1 到 65535 之间的整数");
+    std::string username = optional_string(params, "username").value_or("");
+    username = trim(username);
+    validate_proxy_text_field(username, "代理用户名", 200);
+    std::string password = optional_string(params, "password").value_or("");
+    validate_proxy_text_field(password, "代理密码", 1024);
+    for (const auto& row : [&] {
+             json list = list_proxies()["proxies"];
+             std::vector<ProxyRow> rows;
+             for (const auto& p : list) rows.push_back(load_proxy(p["id"].get<int64_t>()));
+             return rows;
+         }()) {
+        if (lower(row.name) == lower(name)) throw Error("proxy_exists", "已存在同名代理「" + name + "」", 409);
+    }
+    const int64_t now = now_ts();
+    Statement ins(db_->raw(),
+                  "INSERT INTO proxies(name, type, host, port, username, password_enc, created_at, updated_at) "
+                  "VALUES(?1,?2,?3,?4,?5,?6,?7,?8)");
+    ins.bind(1, db_encrypt_text(name, false))
+        .bind(2, type)
+        .bind(3, db_encrypt_text(host, false))
+        .bind(4, *port_opt)
+        .bind(5, db_encrypt_text(username, false))
+        .bind(6, password.empty() ? std::string() : db_encrypt_text(password, false))
+        .bind(7, now)
+        .bind(8, now);
+    ins.exec();
+    const int64_t id = sqlite3_last_insert_rowid(db_->raw());
+    audit("proxy.create", "proxy", id, name,
+          "新增代理「" + name + "」（" + type + " " + host + ":" + std::to_string(*port_opt) + "）");
+    return {{"proxy", proxy_to_json(load_proxy(id))}};
+}
+
+json Service::update_proxy(int64_t id, const json& params) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    if (!params.is_object()) invalid("请求参数必须为 JSON 对象");
+    ProxyRow current = load_proxy(id);
+    std::string name = current.name;
+    std::string type = current.type;
+    std::string host = current.host;
+    int port = current.port;
+    std::string username = current.username;
+    std::string password_enc = current.password_enc;
+    if (params.contains("name") && !params["name"].is_null()) {
+        name = trim(require_string(params, "name"));
+        if (name.empty() || name.size() > 80) invalid("代理名称长度需在 1 到 80 个字符之间");
+    }
+    if (params.contains("type") && !params["type"].is_null()) type = normalize_proxy_type(require_string(params, "type"));
+    if (params.contains("host") && !params["host"].is_null()) host = validate_host_address_value(trim(require_string(params, "host")), "代理服务器地址");
+    if (params.contains("port") && !params["port"].is_null()) {
+        auto p = optional_int(params, "port");
+        if (!p || *p < 1 || *p > 65535) invalid("代理端口需为 1 到 65535 之间的整数");
+        port = static_cast<int>(*p);
+    }
+    if (params.contains("username") && !params["username"].is_null()) {
+        username = trim(require_string(params, "username"));
+        validate_proxy_text_field(username, "代理用户名", 200);
+    }
+    if (params.contains("password") && !params["password"].is_null()) {
+        const std::string pwd = require_string(params, "password");
+        validate_proxy_text_field(pwd, "代理密码", 1024);
+        if (!pwd.empty()) password_enc = db_encrypt_text(pwd, false);
+    }
+    const int64_t proxy_id = id;
+    {
+        Statement check(db_->raw(), "SELECT id, name FROM proxies WHERE id <> ?1");
+        check.bind(1, proxy_id);
+        while (check.step()) {
+            if (lower(db_decrypt_text(check.text(1))) == lower(name)) {
+                throw Error("proxy_exists", "已存在同名代理「" + name + "」", 409);
+            }
+        }
+    }
+    const int64_t now = now_ts();
+    Statement up(db_->raw(),
+                 "UPDATE proxies SET name = ?1, type = ?2, host = ?3, port = ?4, username = ?5, password_enc = ?6, updated_at = ?7 WHERE id = ?8");
+    up.bind(1, db_encrypt_text(name, false))
+        .bind(2, type)
+        .bind(3, db_encrypt_text(host, false))
+        .bind(4, port)
+        .bind(5, db_encrypt_text(username, false))
+        .bind(6, password_enc)
+        .bind(7, now)
+        .bind(8, id);
+    up.exec();
+    audit("proxy.update", "proxy", id, name,
+          "更新代理「" + name + "」（" + type + " " + host + ":" + std::to_string(port) + "）");
+    return {{"proxy", proxy_to_json(load_proxy(id))}};
+}
+
+void Service::remap_address_proxy_references_locked(int64_t proxy_id, std::optional<int64_t> to_id) {
+    std::vector<std::pair<int64_t, json>> updates;
+    {
+        Statement st(db_->raw(), std::string("SELECT ") + kHostCols + " FROM hosts");
+        while (st.step()) {
+            HostRow h = read_host_row(*this, st);
+            if (!h.address_proxies.is_object() || h.address_proxies.empty()) continue;
+            json next = h.address_proxies;
+            bool changed = false;
+            for (auto it = next.begin(); it != next.end();) {
+                if ((it->is_number_integer() || it->is_number_unsigned()) && it->get<int64_t>() == proxy_id) {
+                    changed = true;
+                    if (to_id && *to_id > 0 && *to_id != proxy_id) {
+                        *it = *to_id;
+                        ++it;
+                    } else {
+                        it = next.erase(it);
+                    }
+                } else {
+                    ++it;
+                }
+            }
+            if (changed) updates.emplace_back(h.id, next);
+        }
+    }
+    if (updates.empty()) return;
+    const int64_t now = now_ts();
+    for (const auto& item : updates) {
+        const std::string plain = item.second.empty() ? std::string() : item.second.dump();
+        Statement up(db_->raw(), "UPDATE hosts SET address_proxies = ?1, updated_at = ?2 WHERE id = ?3");
+        up.bind(1, plain.empty() ? std::string() : db_encrypt_text(plain, false)).bind(2, now).bind(3, item.first);
+        up.exec();
+    }
+}
+
+json Service::delete_proxy(int64_t id) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    ProxyRow proxy = load_proxy(id);
+    remap_address_proxy_references_locked(id, std::nullopt);
+    {
+        Statement clear_hosts(db_->raw(), "UPDATE hosts SET proxy_id = NULL, updated_at = ?1 WHERE proxy_id = ?2");
+        clear_hosts.bind(1, now_ts()).bind(2, id);
+        clear_hosts.exec();
+    }
+    Statement del(db_->raw(), "DELETE FROM proxies WHERE id = ?1");
+    del.bind(1, id);
+    del.exec();
+    audit("proxy.delete", "proxy", id, proxy.name, "删除代理「" + proxy.name + "」");
+    return {{"deleted", true}, {"id", id}};
+}
+
+ProxyEndpoint Service::effective_proxy_endpoint_for_host_row_locked(const HostRow& host) {
+    if (const auto pid = explicit_proxy_id_for_address(host, host.hostname)) {
+        ProxyRow row = load_proxy(*pid);
+        ProxyEndpoint ep = proxy_endpoint_from_row(row);
+        if (!ep.valid()) throw Error("proxy_unavailable", "所选代理「" + row.name + "」配置无效", 409);
+        return ep;
+    }
+    return proxy_endpoint_for_host_locked(host.hostname);
+}
+
+std::optional<int64_t> Service::global_jump_host_for_address(const std::string& address) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    const int64_t gid = read_global_jump_host_id(*db_);
+    if (gid <= 0) return std::nullopt;
+    if (read_skip_proxy_for_local_network(*db_) && host_in_local_networks(address, local_ipv4_networks())) {
+        return std::nullopt;
+    }
+    try {
+        HostRow h = load_host(gid);
+        if (!h.is_jump) return std::nullopt;
+    } catch (const Error&) {
+        return std::nullopt;
+    }
+    return gid;
+}
+
 json Service::change_master_password(const std::string& current_password, const std::string& new_password) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     require_unlocked();
@@ -1247,14 +2669,7 @@ json Service::change_master_password(const std::string& current_password, const 
     if (!verifier || !db_->get_meta("vault_salt")) throw Error("vault_corrupt", "保险库元数据不完整", 500);
     const VaultKdfMeta old_kdf = read_vault_kdf_meta(*db_, options_.kdf_iterations);
     crypto::Key256 old_check = derive_vault_key(current_password, old_kdf);
-    bool ok = false;
-    try {
-        std::string dec = crypto::unseal(*verifier, old_check);
-        ok = crypto::constant_time_equal(dec, "keymaker-vault-v1");
-        crypto::secure_zero(dec);
-    } catch (const Error&) {
-        ok = false;
-    }
+    bool ok = verify_vault_verifier(*verifier, old_check);
     crypto::secure_zero(old_check.data(), old_check.size());
     if (!ok) {
         record_failed_unlock(*db_);
@@ -1265,7 +2680,7 @@ json Service::change_master_password(const std::string& current_password, const 
     choose_scrypt_params(options_.kdf_iterations, new_n, new_r, new_p);
     std::string new_salt = crypto::random_bytes(16);
     crypto::Key256 new_key = crypto::derive_key_scrypt(new_password, new_salt, new_n, new_r, new_p);
-    std::string new_verifier = crypto::seal("keymaker-vault-v1", new_key);
+    std::string new_verifier = crypto::seal("keybox-vault-v1", new_key);
 
     // Re-encrypt every encrypted SQLite field (existing + metadata + MCP approval data) with the new vault key.
     {
@@ -1290,12 +2705,14 @@ json Service::change_master_password(const std::string& current_password, const 
         crypto::secure_zero(raw_vault_key);
         crypto::secure_zero(wrap_key.data(), wrap_key.size());
         std::string key_err;
-        if (platform_auth::vault_keychain_store(biometric_keychain_account(), wrapper, key_err)) {
+        if (platform_auth::vault_keychain_store(biometric_keychain_path(), biometric_keychain_account(), wrapper, key_err)) {
             db_->set_meta("biometric_vault_blob", blob);
+            db_->set_meta("biometric_keychain_identity", platform_auth::vault_keychain_code_identity());
             detail += "；已同步更新 Touch ID 指纹解锁密钥";
         } else {
             db_->set_meta("biometric_vault_enabled", "0");
             db_->set_meta("biometric_vault_blob", "");
+            db_->set_meta("biometric_keychain_identity", "");
             detail += "；更新 Touch ID 指纹解锁密钥失败，已停用指纹解锁";
         }
         crypto::secure_zero(wrapper);
@@ -3001,9 +4418,12 @@ json Service::merge_hosts_by_mac_locked(int64_t host_id, bool keep_current) {
                 survivor.jump_host_id.reset();
             }
         }
-        if (!survivor.jump_host_id && dup.jump_host_id && *dup.jump_host_id != survivor.id &&
+        if (!survivor.jump_host_id && !survivor.proxy_id && dup.jump_host_id && *dup.jump_host_id != survivor.id &&
             *dup.jump_host_id != dup.id && removed_ids.count(*dup.jump_host_id) == 0) {
             survivor.jump_host_id = dup.jump_host_id;
+        }
+        if (!survivor.proxy_id && !survivor.jump_host_id && dup.proxy_id) {
+            survivor.proxy_id = dup.proxy_id;
         }
         if (dup.probe_status == "ok" && survivor.probe_status != "ok") {
             survivor.probe_status = "ok";
@@ -3040,6 +4460,7 @@ json Service::merge_hosts_by_mac_locked(int64_t host_id, bool keep_current) {
             Statement kc(db_->raw(), "UPDATE kube_configs SET jump_host_id = ?1 WHERE jump_host_id = ?2");
             kc.bind(1, survivor.id).bind(2, dup.id);
             kc.exec();
+            remap_address_jump_references_locked(dup.id, survivor.id);
             Statement del(db_->raw(), "DELETE FROM hosts WHERE id = ?1");
             del.bind(1, dup.id);
             del.exec();
@@ -3058,7 +4479,7 @@ json Service::merge_hosts_by_mac_locked(int64_t host_id, bool keep_current) {
                      "UPDATE hosts SET auth_type=?1, key_id=?2, password_enc=?3, sudo_password_enc=?4, notes=?5, "
                      "group_id=?6, is_jump=?7, jump_host_id=?8, kind=?9, probe_status=?10, last_probe_at=?11, "
                      "last_probe_error=?12, last_probe_latency_ms=?13, last_probe_banner=?14, last_connected_at=?15, "
-                     "mac_address=?16, updated_at=?17 WHERE id=?18");
+                     "mac_address=?16, updated_at=?17, proxy_id=?19 WHERE id=?18");
         up.bind(1, survivor.auth_type);
         if (survivor.key_id) up.bind(2, *survivor.key_id);
         else up.bind_null(2);
@@ -3082,6 +4503,8 @@ json Service::merge_hosts_by_mac_locked(int64_t host_id, bool keep_current) {
         if (survivor.last_connected_at) up.bind(15, *survivor.last_connected_at);
         else up.bind_null(15);
         up.bind(16, db_encrypt_text(mac, true)).bind(17, now).bind(18, survivor.id);
+        if (survivor.proxy_id) up.bind(19, *survivor.proxy_id);
+        else up.bind_null(19);
         up.exec();
     }
     tx.commit();
@@ -3302,22 +4725,88 @@ json Service::host_to_json(const HostRow& host) {
     } else {
         j["jump_host"] = nullptr;
     }
+    j["proxy_id"] = opt_json(host.proxy_id);
+    j["proxy"] = nullptr;
+    if (host.proxy_id) {
+        try {
+            j["proxy"] = proxy_to_json(load_proxy(*host.proxy_id));
+        } catch (const Error&) {
+            j["proxy"] = nullptr;
+        }
+    }
+    const int64_t global_jump_id = read_global_jump_host_id(*db_);
+    const bool primary_has_override = address_jump_override(host, host.hostname).has_value();
+    const bool primary_uses_proxy = explicit_proxy_id_for_address(host, host.hostname).has_value();
+    const bool global_jump_skipped = !primary_uses_proxy && !primary_has_override && !host.jump_host_id && global_jump_id > 0 &&
+                                     global_jump_id != host.id && host_bypasses_global_proxy(*db_, host);
     const JumpChain chain = build_jump_chain(host);
     j["jump_chain"] = json::array();
     for (const auto& hop : chain.hosts) j["jump_chain"].push_back(jump_hop_json(hop));
     const bool uses_jump = chain.error.empty() && !chain.hosts.empty();
     j["uses_jump"] = uses_jump;
+    j["global_jump_host_id"] = global_jump_id > 0 ? json(global_jump_id) : json(nullptr);
+    j["uses_global_jump"] = !primary_uses_proxy && !primary_has_override && !host.jump_host_id && global_jump_id > 0 &&
+                            global_jump_id != host.id && !global_jump_skipped && uses_jump;
+    j["uses_proxy"] = primary_uses_proxy;
+    j["global_jump_skipped"] = global_jump_skipped;
     j["jump_spec"] = uses_jump ? json(chain.spec) : json(nullptr);
     j["jump_error"] = chain.error.empty() ? json(nullptr) : json(chain.error);
     j["jump_dependent_count"] = count_jump_dependents(host.id);
-    const std::string probe_status = (host.probe_status == "ok" || host.probe_status == "failed") ? host.probe_status : "unknown";
-    j["probe"] = {{"status", probe_status},
-                  {"at", opt_json(host.last_probe_at)},
-                  {"latency_ms", opt_json(host.last_probe_latency_ms)},
-                  {"error", host.last_probe_error},
-                  {"banner", host.last_probe_banner}};
+    j["probe"] = host_aggregate_probe_json(host);
     j["kind"] = host.kind;
     j["mac_address"] = host.mac_address;
+    j["extra_ips"] = host.extra_ips;
+    j["address_jumps"] = host.address_jumps;
+    j["address_proxies"] = host.address_proxies;
+    j["address_ports"] = host.address_ports;
+    j["ignore_known_hosts"] = host.ignore_known_hosts;
+    json addresses = host_addresses_json(host);
+    for (auto& item : addresses) {
+        const std::string address = item.value("address", "");
+        const auto proxy_id = explicit_proxy_id_for_address(host, address);
+        item["proxy_id"] = proxy_id ? json(*proxy_id) : json(nullptr);
+        item["proxy"] = nullptr;
+        if (proxy_id) {
+            try {
+                item["proxy"] = proxy_to_json(load_proxy(*proxy_id));
+            } catch (const Error&) {
+                item["proxy"] = nullptr;
+            }
+            item["jump_host_id"] = nullptr;
+            item["jump_host"] = nullptr;
+            item["jump_source"] = "proxy";
+            item["route_mode"] = "proxy";
+            continue;
+        }
+        std::optional<int64_t> jump_id;
+        std::string jump_source = "direct";
+        if (const auto override_id = address_jump_override(host, address)) {
+            if (*override_id > 0) {
+                jump_id = *override_id;
+                jump_source = "address";
+            }
+        } else if (host.jump_host_id) {
+            jump_id = host.jump_host_id;
+            jump_source = "host";
+        } else if (global_jump_id > 0 && global_jump_id != host.id && !host_bypasses_global_proxy(*db_, host)) {
+            jump_id = global_jump_id;
+            jump_source = "global";
+        }
+        item["jump_host_id"] = jump_id ? json(*jump_id) : json(nullptr);
+        item["jump_source"] = jump_source;
+        item["route_mode"] = jump_id ? "jump" : "direct";
+        if (jump_id) {
+            try {
+                HostRow parent = load_host(*jump_id);
+                item["jump_host"] = {{"id", parent.id}, {"name", parent.name}};
+            } catch (const Error&) {
+                item["jump_host"] = nullptr;
+            }
+        } else {
+            item["jump_host"] = nullptr;
+        }
+    }
+    j["addresses"] = addresses;
     j["notes"] = host.notes;
     j["created_at"] = host.created_at;
     j["updated_at"] = host.updated_at;
@@ -3353,7 +4842,7 @@ json Service::host_to_json(const HostRow& host) {
     return j;
 }
 
-json Service::list_hosts() {
+json Service::list_hosts(bool include_forbidden) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     require_unlocked();
     enforce_lifecycle();
@@ -3362,6 +4851,20 @@ json Service::list_hosts() {
     std::vector<HostRow> rows;
     Statement st(db_->raw(), std::string("SELECT ") + kHostCols + " FROM hosts ORDER BY id ASC");
     while (st.step()) rows.push_back(read_host_row(*this, st));
+    int hidden_forbidden = 0;
+    if (!include_forbidden) {
+        std::vector<HostRow> visible;
+        visible.reserve(rows.size());
+        for (const auto& h : rows) {
+            const SecurityPolicyModes modes = effective_security_policy(h.id);
+            if (modes.none == "deny" && modes.low == "deny" && modes.high == "deny") {
+                ++hidden_forbidden;
+                continue;
+            }
+            visible.push_back(h);
+        }
+        rows = std::move(visible);
+    }
     std::sort(rows.begin(), rows.end(), [](const HostRow& a, const HostRow& b) {
         const std::string an = [&] {
             std::string s = a.name;
@@ -3378,7 +4881,7 @@ json Service::list_hosts() {
     });
     json arr = json::array();
     for (const auto& h : rows) arr.push_back(host_to_json(h));
-    return {{"hosts", arr}, {"groups", groups}, {"now", now_ts()}};
+    return {{"hosts", arr}, {"groups", groups}, {"hidden_forbidden_count", hidden_forbidden}, {"now", now_ts()}};
 }
 
 json Service::get_host(int64_t id) {
@@ -3405,6 +4908,12 @@ struct HostInput {
     bool is_jump = false;
     std::optional<int64_t> jump_host_id;
     std::string kind = "standard";
+    std::vector<std::string> extra_ips;
+    json address_jumps = json::object();
+    std::optional<int64_t> proxy_id;
+    json address_proxies = json::object();
+    json address_ports = json::object();
+    bool ignore_known_hosts = false;
 };
 
 } // namespace
@@ -3454,6 +4963,7 @@ json Service::create_host(const json& params) {
         in.group_id = *gid;
     }
     in.is_jump = parse_bool(params, "is_jump", false);
+    in.ignore_known_hosts = parse_bool(params, "ignore_known_hosts", false);
     in.kind = optional_string(params, "kind").value_or("standard");
     if (in.kind != "standard" && in.kind != "kubernetes") invalid("主机类型必须为 standard 或 kubernetes");
     std::string mac;
@@ -3461,12 +4971,46 @@ json Service::create_host(const json& params) {
         if (!params["mac_address"].is_string()) invalid("MAC 地址必须为字符串");
         mac = normalize_mac_address(params["mac_address"].get<std::string>());
     }
+    if (params.contains("extra_ips")) {
+        in.extra_ips = normalize_extra_ips_param(params["extra_ips"], in.hostname);
+        validate_host_addresses_list(in.extra_ips, in.hostname);
+    }
+    {
+        std::vector<std::string> all_addresses;
+        all_addresses.push_back(in.hostname);
+        all_addresses.insert(all_addresses.end(), in.extra_ips.begin(), in.extra_ips.end());
+        if (params.contains("address_jumps")) {
+            in.address_jumps = normalize_address_jumps_param(params["address_jumps"], all_addresses);
+        }
+        if (params.contains("address_proxies")) {
+            in.address_proxies = normalize_address_proxies_param(params["address_proxies"], all_addresses);
+        }
+        if (params.contains("address_ports")) {
+            in.address_ports = normalize_address_ports_param(params["address_ports"], all_addresses);
+        }
+        ensure_address_routes_disjoint(in.address_jumps, in.address_proxies);
+        for (auto it = in.address_jumps.begin(); it != in.address_jumps.end(); ++it) {
+            if (it->is_number_integer() || it->is_number_unsigned()) {
+                validate_jump_parent(0, it->get<int64_t>());
+            }
+        }
+        for (auto it = in.address_proxies.begin(); it != in.address_proxies.end(); ++it) {
+            if (it->is_number_integer() || it->is_number_unsigned()) load_proxy(it->get<int64_t>());
+        }
+    }
     if (params.contains("jump_host_id") && !params["jump_host_id"].is_null()) {
         auto jid = optional_int(params, "jump_host_id");
         if (!jid || *jid <= 0) invalid("跳板机参数无效");
         validate_jump_parent(0, *jid);
         in.jump_host_id = *jid;
     }
+    if (params.contains("proxy_id") && !params["proxy_id"].is_null()) {
+        auto pid = optional_int(params, "proxy_id");
+        if (!pid || *pid <= 0) invalid("代理参数无效");
+        load_proxy(*pid);
+        in.proxy_id = *pid;
+    }
+    if (in.jump_host_id && in.proxy_id) invalid("同一主机默认连接不能同时设置跳板机和代理");
 
     read_sudo_password_param(params, in.sudo_password);
     std::optional<std::string> sealed_sudo_password;
@@ -3488,8 +5032,8 @@ json Service::create_host(const json& params) {
 
     const int64_t now = now_ts();
     Statement st(db_->raw(),
-                 "INSERT INTO hosts(name, hostname, port, username, auth_type, key_id, password_enc, notes, created_at, updated_at, group_id, is_jump, jump_host_id, kind, sudo_password_enc, mac_address) "
-                 "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)");
+                 "INSERT INTO hosts(name, hostname, port, username, auth_type, key_id, password_enc, notes, created_at, updated_at, group_id, is_jump, jump_host_id, kind, sudo_password_enc, mac_address, extra_ips, address_probes, address_jumps, proxy_id, address_proxies, address_ports, ignore_known_hosts) "
+                 "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)");
     st.bind(1, db_encrypt_text(in.name, true))
         .bind(2, db_encrypt_text(in.hostname, true))
         .bind(3, in.port)
@@ -3509,6 +5053,17 @@ json Service::create_host(const json& params) {
     if (sealed_sudo_password) st.bind(15, *sealed_sudo_password);
     else st.bind_null(15);
     st.bind(16, db_encrypt_text(mac, true));
+    st.bind(17, in.extra_ips.empty() ? std::string() : db_encrypt_text(json(in.extra_ips).dump(), false));
+    st.bind(18, std::string());
+    const std::string address_jumps_plain = in.address_jumps.empty() ? std::string() : in.address_jumps.dump();
+    st.bind(19, address_jumps_plain.empty() ? std::string() : db_encrypt_text(address_jumps_plain, false));
+    if (in.proxy_id) st.bind(20, *in.proxy_id);
+    else st.bind_null(20);
+    const std::string address_proxies_plain = in.address_proxies.empty() ? std::string() : in.address_proxies.dump();
+    st.bind(21, address_proxies_plain.empty() ? std::string() : db_encrypt_text(address_proxies_plain, false));
+    const std::string address_ports_plain = in.address_ports.empty() ? std::string() : in.address_ports.dump();
+    st.bind(22, address_ports_plain.empty() ? std::string() : db_encrypt_text(address_ports_plain, false));
+    st.bind(23, in.ignore_known_hosts ? 1 : 0);
     st.exec();
     const int64_t id = sqlite3_last_insert_rowid(db_->raw());
     std::string create_detail = "已添加远程主机 " + in.username + "@" + in.hostname + ":" + std::to_string(in.port);
@@ -3516,6 +5071,8 @@ json Service::create_host(const json& params) {
     if (in.jump_host_id) create_detail += "，经跳板机「" + load_host(*in.jump_host_id).name + "」连接";
     if (in.is_jump) create_detail += "，设为跳板机";
     if (in.kind == "kubernetes") create_detail += "，类型为 Kubernetes（K8s）";
+    if (!in.extra_ips.empty()) create_detail += "，包含 " + std::to_string(in.extra_ips.size()) + " 个备用 IP";
+    if (!in.address_jumps.empty()) create_detail += "，已设置 " + std::to_string(in.address_jumps.size()) + " 个单独 IP 跳板";
     if (!mac.empty()) create_detail += "，MAC " + mac;
     audit("host.create", "host", id, in.name, create_detail);
     json out;
@@ -3545,15 +5102,39 @@ json Service::update_host(int64_t id, const json& params) {
         in.group_id = gid;
     }
     in.kind = host.kind;
+    in.extra_ips = host.extra_ips;
+    in.address_jumps = host.address_jumps;
+    in.proxy_id = host.proxy_id;
+    in.address_proxies = host.address_proxies;
+    in.address_ports = host.address_ports;
+    in.ignore_known_hosts = host.ignore_known_hosts;
+    if (params.contains("ignore_known_hosts")) {
+        in.ignore_known_hosts = parse_bool(params, "ignore_known_hosts", host.ignore_known_hosts);
+    }
     if (params.contains("kind") && !params["kind"].is_null()) in.kind = require_string(params, "kind");
     if (in.kind != "standard" && in.kind != "kubernetes") invalid("主机类型必须为 standard 或 kubernetes");
     in.is_jump = host.is_jump;
     if (params.contains("is_jump")) in.is_jump = parse_bool(params, "is_jump", host.is_jump);
     in.jump_host_id = host.jump_host_id;
-    if (params.contains("jump_host_id")) {
+    const bool has_jump_param = params.contains("jump_host_id");
+    const bool has_proxy_param = params.contains("proxy_id");
+    if (has_jump_param && has_proxy_param && !params["jump_host_id"].is_null() && !params["proxy_id"].is_null()) {
+        invalid("同一主机默认连接不能同时设置跳板机和代理");
+    }
+    if (has_jump_param) {
         auto jid = optional_int(params, "jump_host_id");
         if (jid && *jid <= 0) invalid("跳板机参数无效");
         in.jump_host_id = jid;
+        if (jid) in.proxy_id.reset();
+    }
+    if (has_proxy_param) {
+        auto pid = optional_int(params, "proxy_id");
+        if (pid && *pid <= 0) invalid("代理参数无效");
+        in.proxy_id = pid;
+        if (pid) {
+            load_proxy(*pid);
+            in.jump_host_id.reset();
+        }
     }
     if (params.contains("name") && !params["name"].is_null()) in.name = trim(require_string(params, "name"));
     if (params.contains("hostname") && !params["hostname"].is_null()) in.hostname = trim(require_string(params, "hostname"));
@@ -3565,7 +5146,41 @@ json Service::update_host(int64_t id, const json& params) {
     if (params.contains("username") && !params["username"].is_null()) in.username = trim(require_string(params, "username"));
     if (params.contains("auth_type") && !params["auth_type"].is_null()) in.auth_type = require_string(params, "auth_type");
     if (params.contains("notes") && !params["notes"].is_null()) in.notes = require_string(params, "notes");
+    if (params.contains("extra_ips")) {
+        if (params["extra_ips"].is_null()) in.extra_ips.clear();
+        else in.extra_ips = normalize_extra_ips_param(params["extra_ips"], in.hostname);
+    }
     validate_host_fields(in.name, in.hostname, in.port, in.username, in.auth_type, in.notes);
+    validate_host_addresses_list(in.extra_ips, in.hostname);
+    {
+        std::vector<std::string> all_addresses;
+        all_addresses.push_back(in.hostname);
+        all_addresses.insert(all_addresses.end(), in.extra_ips.begin(), in.extra_ips.end());
+        if (params.contains("address_jumps")) {
+            in.address_jumps = normalize_address_jumps_param(params["address_jumps"], all_addresses);
+        } else {
+            in.address_jumps = filter_address_jumps_to_addresses(in.address_jumps, all_addresses);
+        }
+        if (params.contains("address_proxies")) {
+            in.address_proxies = normalize_address_proxies_param(params["address_proxies"], all_addresses);
+        } else {
+            in.address_proxies = filter_address_proxies_to_addresses(in.address_proxies, all_addresses);
+        }
+        if (params.contains("address_ports")) {
+            in.address_ports = normalize_address_ports_param(params["address_ports"], all_addresses);
+        } else {
+            in.address_ports = filter_address_ports_to_addresses(in.address_ports, all_addresses);
+        }
+        ensure_address_routes_disjoint(in.address_jumps, in.address_proxies);
+        for (auto it = in.address_jumps.begin(); it != in.address_jumps.end(); ++it) {
+            if (it->is_number_integer() || it->is_number_unsigned()) {
+                validate_jump_parent(host.id, it->get<int64_t>());
+            }
+        }
+        for (auto it = in.address_proxies.begin(); it != in.address_proxies.end(); ++it) {
+            if (it->is_number_integer() || it->is_number_unsigned()) load_proxy(it->get<int64_t>());
+        }
+    }
 
     std::string final_mac = host.mac_address;
     if (params.contains("mac_address") && !params["mac_address"].is_null()) {
@@ -3603,6 +5218,9 @@ json Service::update_host(int64_t id, const json& params) {
 
     // Removing the jump-host role while other hosts still route through this host would break their chains.
     if (original.is_jump && !in.is_jump) {
+        if (read_global_jump_host_id(*db_) == host.id) {
+            throw Error("jump_in_use", "该主机当前被设置为全局跳板机，请先在「设置 → 网络与全局跳板机」中清除或更换全局跳板机", 409);
+        }
         const int64_t dependents = count_jump_dependents(host.id);
         if (dependents > 0) {
             throw Error("jump_in_use",
@@ -3613,11 +5231,44 @@ json Service::update_host(int64_t id, const json& params) {
     }
     if (in.jump_host_id) validate_jump_parent(host.id, *in.jump_host_id);
 
+    const bool endpoint_changed = in.hostname != original.hostname || in.port != original.port;
+    const bool extra_changed = in.extra_ips != original.extra_ips;
+    HostRow probe_view = host;
+    probe_view.hostname = in.hostname;
+    probe_view.extra_ips = in.extra_ips;
+    probe_view.probe_status = "unknown";
+    probe_view.last_probe_at.reset();
+    probe_view.last_probe_error.clear();
+    probe_view.last_probe_latency_ms.reset();
+    probe_view.last_probe_banner.clear();
+    json final_probes = json::object();
+    if (in.port == original.port && in.address_ports == original.address_ports) {
+        for (const auto& address : host_address_list(probe_view)) {
+            if (host.address_probes.is_object() && host.address_probes.contains(address) &&
+                host.address_probes[address].is_object()) {
+                final_probes[address] = host.address_probes[address];
+            } else if (address == original.hostname) {
+                json legacy = host_probe_state_json(original, address);
+                if (legacy.value("status", "unknown") != "unknown") final_probes[address] = legacy;
+            }
+        }
+    }
+    probe_view.address_probes = final_probes;
+    const json aggregate = host_aggregate_probe_json(probe_view);
+    const std::string extra_ips_plain = in.extra_ips.empty() ? std::string() : json(in.extra_ips).dump();
+    const std::string probes_plain = final_probes.empty() ? std::string() : final_probes.dump();
+    const std::string address_jumps_plain = in.address_jumps.empty() ? std::string() : in.address_jumps.dump();
+    const std::string address_proxies_plain = in.address_proxies.empty() ? std::string() : in.address_proxies.dump();
+    const std::string address_ports_plain = in.address_ports.empty() ? std::string() : in.address_ports.dump();
+
     const int64_t now = now_ts();
     Statement st(db_->raw(),
                  "UPDATE hosts SET name = ?1, hostname = ?2, port = ?3, username = ?4, auth_type = ?5, key_id = ?6, "
                  "password_enc = ?7, notes = ?8, updated_at = ?9, group_id = ?10, is_jump = ?11, jump_host_id = ?12, "
-                 "kind = ?14, sudo_password_enc = ?15, mac_address = ?16 WHERE id = ?13");
+                 "kind = ?14, sudo_password_enc = ?15, mac_address = ?16, extra_ips = ?17, address_probes = ?18, "
+                 "probe_status = ?19, last_probe_at = ?20, last_probe_error = ?21, last_probe_latency_ms = ?22, "
+                 "last_probe_banner = ?23, address_jumps = ?24, proxy_id = ?25, address_proxies = ?26, address_ports = ?27, "
+                 "ignore_known_hosts = ?28 WHERE id = ?13");
     st.bind(1, db_encrypt_text(in.name, true))
         .bind(2, db_encrypt_text(in.hostname, true))
         .bind(3, in.port)
@@ -3638,17 +5289,25 @@ json Service::update_host(int64_t id, const json& params) {
     if (sealed_sudo_password) st.bind(15, *sealed_sudo_password);
     else st.bind_null(15);
     st.bind(16, db_encrypt_text(final_mac, true));
-    st.exec();
-
-    const bool endpoint_changed = in.hostname != original.hostname || in.port != original.port;
-    if (endpoint_changed) {
-        // A probe result belongs to the old address/port; force a fresh probe before connecting again.
-        Statement pu(db_->raw(),
-                     "UPDATE hosts SET probe_status = 'unknown', last_probe_at = NULL, last_probe_error = '', "
-                     "last_probe_latency_ms = NULL, last_probe_banner = '' WHERE id = ?1");
-        pu.bind(1, id);
-        pu.exec();
+    st.bind(17, db_encrypt_text(extra_ips_plain, false));
+    st.bind(18, db_encrypt_text(probes_plain, false));
+    st.bind(19, aggregate.value("status", "unknown"));
+    if (aggregate.contains("at") && aggregate["at"].is_number_integer()) st.bind(20, aggregate["at"].get<int64_t>());
+    else st.bind_null(20);
+    st.bind(21, db_encrypt_text(aggregate.value("error", ""), false));
+    if (aggregate.contains("latency_ms") && aggregate["latency_ms"].is_number_integer()) {
+        st.bind(22, aggregate["latency_ms"].get<int64_t>());
+    } else {
+        st.bind_null(22);
     }
+    st.bind(23, db_encrypt_text(aggregate.value("banner", ""), false));
+    st.bind(24, address_jumps_plain.empty() ? std::string() : db_encrypt_text(address_jumps_plain, false));
+    if (in.proxy_id) st.bind(25, *in.proxy_id);
+    else st.bind_null(25);
+    st.bind(26, address_proxies_plain.empty() ? std::string() : db_encrypt_text(address_proxies_plain, false));
+    st.bind(27, address_ports_plain.empty() ? std::string() : db_encrypt_text(address_ports_plain, false));
+    st.bind(28, in.ignore_known_hosts ? 1 : 0);
+    st.exec();
 
     std::vector<std::string> changes;
     if (in.group_id != original.group_id) {
@@ -3657,13 +5316,35 @@ json Service::update_host(int64_t id, const json& params) {
     }
     if (in.jump_host_id != original.jump_host_id) {
         if (in.jump_host_id) changes.push_back("改为经跳板机「" + load_host(*in.jump_host_id).name + "」连接");
+        else if (in.proxy_id) changes.push_back("改为经代理连接");
         else changes.push_back("改为直连（不使用跳板机）");
+    }
+    if (in.proxy_id != original.proxy_id && in.proxy_id) {
+        try {
+            changes.push_back("改为经代理「" + load_proxy(*in.proxy_id).name + "」连接");
+        } catch (const Error&) {
+        }
     }
     if (in.is_jump != original.is_jump) changes.push_back(in.is_jump ? "设为跳板机" : "取消跳板机角色");
     if (in.kind != original.kind) changes.push_back(in.kind == "kubernetes" ? "主机类型改为 Kubernetes（K8s）" : "主机类型改为普通主机");
+    if (in.ignore_known_hosts != original.ignore_known_hosts) {
+        changes.push_back(in.ignore_known_hosts ? "忽略主机密钥校验" : "启用主机密钥校验");
+    }
     if (in.name != original.name) changes.push_back("名称改为「" + in.name + "」");
     if (in.hostname != original.hostname || in.port != original.port || in.username != original.username) {
-        changes.push_back(endpoint_changed ? "更新连接信息（探测状态已重置）" : "更新连接信息");
+        changes.push_back(endpoint_changed ? "更新连接信息（探测状态已更新）" : "更新连接信息");
+    }
+    if (extra_changed) {
+        changes.push_back(in.extra_ips.empty() ? "清除备用 IP 地址" : "更新备用 IP 地址");
+    }
+    if (in.address_jumps != original.address_jumps) {
+        changes.push_back(in.address_jumps.empty() ? "清除单独 IP 跳板设置" : "更新单独 IP 跳板设置");
+    }
+    if (in.address_proxies != original.address_proxies) {
+        changes.push_back(in.address_proxies.empty() ? "清除单独 IP 代理设置" : "更新单独 IP 代理设置");
+    }
+    if (in.address_ports != original.address_ports) {
+        changes.push_back(in.address_ports.empty() ? "清除单独 IP 端口设置" : "更新单独 IP 端口设置");
     }
     if (in.auth_type != original.auth_type) changes.push_back("认证方式改为" + std::string(in.auth_type == "key" ? "密钥认证" : "密码认证"));
     else if (in.auth_type == "key" && key_id != original.key_id) changes.push_back("更换认证密钥");
@@ -3692,9 +5373,17 @@ json Service::delete_host(int64_t id) {
     require_unlocked();
     HostRow host = load_host(id);
     const int64_t dependents = count_jump_dependents(id);
+    const bool was_global_jump = read_global_jump_host_id(*db_) == id;
+    remap_address_jump_references_locked(id, std::nullopt);
     Statement st(db_->raw(), "DELETE FROM hosts WHERE id = ?1");
     st.bind(1, id);
     st.exec(); // hosts.jump_host_id has ON DELETE SET NULL, so dependents become direct
+    {
+        Statement del_policy(db_->raw(), "DELETE FROM security_policies WHERE scope = 'host' AND target_id = ?1");
+        del_policy.bind(1, id);
+        del_policy.exec();
+    }
+    if (was_global_jump) db_->set_meta("global_jump_host_id", "");
     host_merge_requests_.erase(
         std::remove_if(host_merge_requests_.begin(), host_merge_requests_.end(),
                        [&](const HostMergeRequest& r) {
@@ -3704,6 +5393,7 @@ json Service::delete_host(int64_t id) {
         host_merge_requests_.end());
     std::string detail = "已删除远程主机";
     if (dependents > 0) detail += "；" + std::to_string(dependents) + " 台经它跳转的主机已改为直连";
+    if (was_global_jump) detail += "；已清除全局跳板机设置";
     audit("host.delete", "host", id, host.name, detail);
     return {{"deleted", true}};
 }
@@ -3721,7 +5411,7 @@ json Service::reveal_host_password(int64_t id) {
     return out;
 }
 
-bool Service::apply_host_probe_result_locked(int64_t id, const std::string& expected_hostname, int expected_port,
+bool Service::apply_host_probe_result_locked(int64_t id, const std::string& address, int expected_port,
                                              const ProbeResult& probe) {
     HostRow host;
     try {
@@ -3730,104 +5420,210 @@ bool Service::apply_host_probe_result_locked(int64_t id, const std::string& expe
         if (e.code == "not_found") return false;
         throw;
     }
-    if (host.hostname != expected_hostname || host.port != expected_port) return false;
+    const auto addresses = host_address_list(host);
+    if (std::find(addresses.begin(), addresses.end(), address) == addresses.end()) return false;
+    if (effective_port_for_address(host, address) != expected_port) return false;
+    if (probe.proxy_transient) return false;
     const int64_t now = now_ts();
+    json probes = host.address_probes.is_object() ? host.address_probes : json::object();
+    json entry;
+    entry["status"] = probe.ok ? "ok" : "failed";
+    entry["at"] = now;
+    entry["via_proxy"] = probe.via_proxy;
     if (probe.ok) {
-        Statement up(db_->raw(),
-                     "UPDATE hosts SET last_connected_at = ?1, probe_status = 'ok', last_probe_at = ?1, last_probe_error = '', "
-                     "last_probe_latency_ms = ?3, last_probe_banner = ?4 WHERE id = ?2");
-        up.bind(1, now).bind(2, id).bind(3, probe.latency_ms).bind(4, db_encrypt_text(probe.banner, false));
-        up.exec();
+        entry["latency_ms"] = probe.latency_ms;
+        entry["error"] = "";
+        entry["banner"] = probe.banner;
     } else {
-        Statement up(db_->raw(),
-                     "UPDATE hosts SET probe_status = 'failed', last_probe_at = ?1, last_probe_error = ?3, "
-                     "last_probe_latency_ms = NULL, last_probe_banner = '' WHERE id = ?2");
-        up.bind(1, now).bind(2, id).bind(3, db_encrypt_text(probe.error.empty() ? std::string("无法连接到主机") : probe.error, false));
-        up.exec();
+        entry["latency_ms"] = nullptr;
+        entry["error"] = probe.error.empty() ? std::string("无法 Ping 通主机") : probe.error;
+        entry["banner"] = "";
     }
+    probes[address] = entry;
+    host.address_probes = probes;
+    const json aggregate = host_aggregate_probe_json(host);
+    const std::string probes_plain = probes.dump();
+    const std::string probe_status = aggregate.value("status", "unknown");
+    const std::string probe_error = aggregate.value("error", "");
+    const std::string probe_banner = aggregate.value("banner", "");
+    const bool has_at = aggregate.contains("at") && aggregate["at"].is_number_integer();
+    const bool has_latency = aggregate.contains("latency_ms") && aggregate["latency_ms"].is_number_integer();
+    const std::string sql =
+        "UPDATE hosts SET address_probes = ?1, probe_status = ?2, last_probe_at = ?3, last_probe_error = ?4, "
+        "last_probe_latency_ms = ?5, last_probe_banner = ?6 WHERE id = ?7";
+    Statement up(db_->raw(), sql);
+    up.bind(1, db_encrypt_text(probes_plain, false));
+    up.bind(2, probe_status);
+    if (has_at) up.bind(3, aggregate["at"].get<int64_t>());
+    else up.bind_null(3);
+    up.bind(4, db_encrypt_text(probe_error, false));
+    if (has_latency) up.bind(5, aggregate["latency_ms"].get<int64_t>());
+    else up.bind_null(5);
+    up.bind(6, db_encrypt_text(probe_banner, false));
+    up.bind(7, id);
+    up.exec();
     return true;
 }
 
 json Service::test_host(int64_t id) {
     HostRow host;
+    std::vector<std::string> addresses;
+    std::vector<int> address_ports;
+    std::vector<ProxyEndpoint> route_proxies;
     {
         std::lock_guard<std::recursive_mutex> lk(mu_);
         require_unlocked();
         host = load_host(id);
+        addresses = host_address_list(host);
+        address_ports.resize(addresses.size());
+        route_proxies.resize(addresses.size());
+        for (size_t i = 0; i < addresses.size(); ++i) {
+            address_ports[i] = effective_port_for_address(host, addresses[i]);
+            try {
+                if (const auto pid = explicit_proxy_id_for_address(host, addresses[i])) {
+                    route_proxies[i] = proxy_endpoint_from_row(load_proxy(*pid));
+                } else {
+                    route_proxies[i] = proxy_endpoint_for_host_locked(addresses[i]);
+                }
+            } catch (...) {
+                route_proxies[i] = ProxyEndpoint{};
+            }
+        }
     }
-    ProbeResult probe = tcp_ssh_probe(host.hostname, host.port, 3000);
+    struct AddressProbe {
+        std::string address;
+        int port = 0;
+        ProbeResult probe;
+    };
+    std::vector<AddressProbe> results(addresses.size());
+    std::atomic<size_t> next_index{0};
+    auto worker = [&]() {
+        for (;;) {
+            const size_t i = next_index.fetch_add(1);
+            if (i >= addresses.size()) return;
+            results[i].address = addresses[i];
+            results[i].port = address_ports[i];
+            const ProxyEndpoint& proxy = route_proxies[i];
+            results[i].probe = proxy.valid() ? proxy_tcp_probe(proxy, addresses[i], address_ports[i], 3000)
+                                             : ping_probe(addresses[i], 3000);
+        }
+    };
+    const size_t worker_count = std::min<size_t>(4, addresses.size());
+    std::vector<std::thread> workers;
+    workers.reserve(worker_count);
+    for (size_t i = 0; i < worker_count; ++i) workers.emplace_back(worker);
+    for (auto& t : workers) t.join();
+
     std::lock_guard<std::recursive_mutex> lk(mu_);
     require_unlocked();
-    apply_host_probe_result_locked(id, host.hostname, host.port, probe);
+    for (const auto& item : results) apply_host_probe_result_locked(id, item.address, item.port, item.probe);
+
+    json address_results = json::array();
+    bool any_ok = false;
+    std::string best_address;
+    int best_latency = 0;
+    std::string best_banner;
+    bool best_via_proxy = false;
+    std::string first_error;
+    for (const auto& item : results) {
+        json r;
+        r["address"] = item.address;
+        r["port"] = item.port;
+        r["ok"] = item.probe.ok;
+        r["latency_ms"] = item.probe.latency_ms;
+        r["banner"] = item.probe.banner;
+        r["via_proxy"] = item.probe.via_proxy;
+        r["error"] = item.probe.error;
+        address_results.push_back(std::move(r));
+        if (item.probe.ok) {
+            if (!any_ok || item.probe.latency_ms < best_latency) {
+                any_ok = true;
+                best_address = item.address;
+                best_latency = item.probe.latency_ms;
+                best_banner = item.probe.banner;
+                best_via_proxy = item.probe.via_proxy;
+            }
+        } else if (first_error.empty()) {
+            first_error = item.probe.error;
+        }
+    }
     json out;
-    out["ok"] = probe.ok;
-    out["latency_ms"] = probe.latency_ms;
-    out["banner"] = probe.banner;
-    out["error"] = probe.error;
+    out["ok"] = any_ok;
+    out["address"] = best_address;
+    out["latency_ms"] = best_latency;
+    out["banner"] = best_banner;
+    out["via_proxy"] = best_via_proxy;
+    out["error"] = any_ok ? std::string() : first_error;
+    out["addresses"] = std::move(address_results);
     out["host"] = host_to_json(load_host(id));
     return out;
+}
+
+bool Service::host_probe_enabled_locked() const {
+    if (options_.host_probe_interval_ms == 0) return false;
+    auto raw = db_->get_meta("host_probe_enabled");
+    return !raw || *raw != "0";
 }
 
 void Service::probe_hosts_cycle() {
     struct ProbeTarget {
         int64_t id = 0;
-        std::string hostname;
+        std::string address;
         int port = 0;
+        ProxyEndpoint proxy;
     };
-    struct ProbeOutcome {
-        ProbeTarget target;
-        ProbeResult probe;
-        bool done = false;
-    };
-
     std::vector<ProbeTarget> targets;
     {
         std::lock_guard<std::recursive_mutex> lk(mu_);
-        if (!unlocked_) return;
-        Statement st(db_->raw(), "SELECT id, hostname, port FROM hosts ORDER BY id ASC");
-        while (st.step()) {
-            ProbeTarget target;
-            target.id = st.integer(0);
-            target.hostname = db_decrypt_text(st.text(1));
-            target.port = static_cast<int>(st.integer(2));
-            targets.push_back(std::move(target));
+        if (!unlocked_ || !host_probe_enabled_locked()) return;
+        Statement st(db_->raw(), "SELECT id FROM hosts ORDER BY id ASC");
+        std::vector<int64_t> host_ids;
+        while (st.step()) host_ids.push_back(st.integer(0));
+        for (int64_t id : host_ids) {
+            HostRow host;
+            try {
+                host = load_host(id);
+            } catch (const Error&) {
+                continue;
+            }
+            for (const auto& address : host_address_list(host)) {
+                ProxyEndpoint route_proxy;
+                try {
+                    if (const auto pid = explicit_proxy_id_for_address(host, address)) {
+                        route_proxy = proxy_endpoint_from_row(load_proxy(*pid));
+                    } else {
+                        route_proxy = proxy_endpoint_for_host_locked(address);
+                    }
+                } catch (const Error&) {
+                    route_proxy = ProxyEndpoint{};
+                }
+                targets.push_back(ProbeTarget{id, address, effective_port_for_address(host, address), std::move(route_proxy)});
+            }
         }
     }
     if (host_probe_stop_.load()) return;
-    if (targets.empty()) {
-        next_host_probe_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.host_probe_interval_ms);
-        return;
-    }
-
-    std::vector<ProbeOutcome> outcomes(targets.size());
-    std::atomic<size_t> next_index{0};
-    auto worker = [&]() {
-        for (;;) {
-            if (host_probe_stop_.load()) return;
-            const size_t i = next_index.fetch_add(1);
-            if (i >= targets.size()) return;
-            outcomes[i].target = targets[i];
-            outcomes[i].probe = tcp_ssh_probe(targets[i].hostname, targets[i].port, 3000);
-            outcomes[i].done = true;
+    // Single-threaded sequential probing avoids connection bursts / network storms.
+    for (const auto& target : targets) {
+        if (host_probe_stop_.load()) return;
+        {
+            std::lock_guard<std::recursive_mutex> lk(mu_);
+            if (!unlocked_ || !host_probe_enabled_locked()) return;
         }
-    };
-    const size_t worker_count = std::min<size_t>(4, targets.size());
-    std::vector<std::thread> workers;
-    workers.reserve(worker_count);
-    for (size_t i = 0; i < worker_count; ++i) workers.emplace_back(worker);
-    for (auto& t : workers) t.join();
-    if (host_probe_stop_.load()) return;
-
-    std::lock_guard<std::recursive_mutex> lk(mu_);
-    if (!unlocked_) return;
-    for (const auto& outcome : outcomes) {
-        if (!outcome.done) continue;
+        const ProbeResult probe = target.proxy.valid() ? proxy_tcp_probe(target.proxy, target.address, target.port, 3000)
+                                                       : ping_probe(target.address, 3000);
+        if (host_probe_stop_.load()) return;
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        if (!unlocked_ || !host_probe_enabled_locked()) return;
         try {
-            apply_host_probe_result_locked(outcome.target.id, outcome.target.hostname, outcome.target.port, outcome.probe);
+            apply_host_probe_result_locked(target.id, target.address, target.port, probe);
         } catch (...) {
         }
     }
-    next_host_probe_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.host_probe_interval_ms);
+    {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        if (!host_probe_enabled_locked()) return;
+        next_host_probe_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.host_probe_interval_ms);
+    }
 }
 
 DeployKeyTarget Service::deploy_key_target(int64_t host_id, int64_t key_id) {
@@ -3836,6 +5632,7 @@ DeployKeyTarget Service::deploy_key_target(int64_t host_id, int64_t key_id) {
     enforce_lifecycle();
     DeployKeyTarget target;
     target.host = load_host(host_id);
+    apply_connection_address(target.host, choose_connection_address(target.host, std::nullopt, false));
     KeyRow key = load_key(key_id);
     if (key.status != "active") {
         throw Error("key_inactive", "所选密钥不是活跃状态，无法部署公钥", 409);
@@ -3870,6 +5667,8 @@ HostCredentials Service::credentials_for_host_row(const HostRow& host) {
         }
         creds.password = decrypt_blob(*host.password_enc);
     }
+    creds.proxy = effective_proxy_endpoint_for_host_row_locked(host);
+    creds.use_proxy = creds.proxy.valid();
     return creds;
 }
 
@@ -3877,7 +5676,9 @@ HostCredentials Service::host_credentials(int64_t id) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     require_unlocked();
     enforce_lifecycle();
-    return credentials_for_host_row(load_host(id));
+    HostRow host = load_host(id);
+    apply_connection_address(host, choose_connection_address(host, std::nullopt, false));
+    return credentials_for_host_row(host);
 }
 
 std::optional<std::string> Service::host_sudo_password_for_internal_use(int64_t host_id) {
@@ -3890,25 +5691,40 @@ std::optional<std::string> Service::host_sudo_password_for_internal_use(int64_t 
     return std::nullopt;
 }
 
-std::vector<HostCredentials> Service::host_jump_credentials(int64_t host_id) {
-    std::lock_guard<std::recursive_mutex> lk(mu_);
-    require_unlocked();
-    enforce_lifecycle();
-    HostRow host = load_host(host_id);
-    if (!host.jump_host_id) return {};
-    const JumpChain chain = build_jump_chain(host);
+std::vector<HostCredentials> Service::jump_credentials_for_target_row(const HostRow& target) {
+    const JumpChain chain = build_jump_chain(target);
     if (!chain.error.empty()) throw Error("jump_invalid", "跳板机关系不可用：" + chain.error, 409);
+    if (chain.hosts.empty()) return {};
     std::vector<HostCredentials> hops;
     hops.reserve(chain.hosts.size());
     for (auto it = chain.hosts.rbegin(); it != chain.hosts.rend(); ++it) {
-        hops.push_back(credentials_for_host_row(*it));
+        HostRow hop = *it;
+        apply_connection_address(hop, choose_connection_address(hop, std::nullopt, false));
+        hops.push_back(credentials_for_host_row(hop));
     }
     return hops;
 }
 
-std::vector<HostCredentials> Service::host_connection_chain(int64_t host_id) {
-    std::vector<HostCredentials> hops = host_jump_credentials(host_id);
-    hops.push_back(host_credentials(host_id));
+std::vector<HostCredentials> Service::host_jump_credentials(int64_t host_id, const std::optional<std::string>& preferred_address) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    HostRow host = load_host(host_id);
+    if (preferred_address && !preferred_address->empty()) {
+        apply_connection_address(host, choose_connection_address(host, preferred_address, false));
+    }
+    return jump_credentials_for_target_row(host);
+}
+
+std::vector<HostCredentials> Service::host_connection_chain(int64_t host_id, const std::optional<std::string>& preferred_address,
+                                                            bool require_choice) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    HostRow target = load_host(host_id);
+    apply_connection_address(target, choose_connection_address(target, preferred_address, require_choice));
+    std::vector<HostCredentials> hops = jump_credentials_for_target_row(target);
+    hops.push_back(credentials_for_host_row(target));
     return hops;
 }
 
@@ -3918,17 +5734,96 @@ void Service::record_audit(const std::string& action, const std::string& entity_
     audit(action, entity_type, entity_id, subject, detail);
 }
 
+bool Service::use_system_proxy_locked() const {
+    return read_use_system_proxy(*db_);
+}
+
+ProxyEndpoint Service::proxy_endpoint_for_host_locked(const std::string& host) {
+    if (!unlocked_) return {};
+    if (!read_use_system_proxy(*db_)) return {};
+    const ProxySettings settings = detect_system_proxy();
+    if (!settings.endpoint.valid()) return {};
+    if (proxy_bypasses_host(settings, host, read_skip_proxy_for_local_network(*db_))) return {};
+    return settings.endpoint;
+}
+
+ProxyEndpoint Service::proxy_endpoint_for_host(const std::string& host) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return proxy_endpoint_for_host_locked(host);
+}
+
+void Service::mark_host_connected(int64_t id) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (!unlocked_) return;
+    Statement st(db_->raw(), "UPDATE hosts SET last_connected_at = ?1 WHERE id = ?2");
+    st.bind(1, now_ts()).bind(2, id);
+    st.exec();
+}
+
+void Service::migrate_manual_connect_history_locked() {
+    if (db_->get_meta("host_history_manual_only").value_or("") == "1") return;
+    std::map<int64_t, int64_t> last_manual;
+    {
+        Statement st(db_->raw(),
+                     "SELECT ts, action, entity_type, entity_id FROM audit_log WHERE entity_id IS NOT NULL "
+                     "ORDER BY ts ASC, id ASC");
+        while (st.step()) {
+            const int64_t ts = st.integer(0);
+            std::string action;
+            std::string entity_type;
+            try {
+                action = db_decrypt_text(st.text(1));
+                entity_type = db_decrypt_text(st.text(2));
+            } catch (...) {
+                continue;
+            }
+            if (entity_type == "host" && (action == "ssh.connect" || action == "host.connect")) {
+                const int64_t host_id = st.integer(3);
+                auto it = last_manual.find(host_id);
+                if (it == last_manual.end() || ts > it->second) last_manual[host_id] = ts;
+            }
+        }
+    }
+    Transaction tx(*db_);
+    std::vector<int64_t> host_ids;
+    {
+        Statement st(db_->raw(), "SELECT id FROM hosts ORDER BY id ASC");
+        while (st.step()) host_ids.push_back(st.integer(0));
+    }
+    for (int64_t host_id : host_ids) {
+        auto it = last_manual.find(host_id);
+        if (it != last_manual.end()) {
+            Statement up(db_->raw(), "UPDATE hosts SET last_connected_at = ?1 WHERE id = ?2");
+            up.bind(1, it->second).bind(2, host_id);
+            up.exec();
+        } else {
+            Statement up(db_->raw(), "UPDATE hosts SET last_connected_at = NULL WHERE id = ?1");
+            up.bind(1, host_id);
+            up.exec();
+        }
+    }
+    db_->set_meta("host_history_manual_only", "1");
+    tx.commit();
+}
+
 json Service::connect_host(int64_t id, const nlohmann::json& params) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     require_unlocked();
     enforce_lifecycle();
     if (!params.is_object()) invalid("请求参数必须为 JSON 对象");
     const bool print_only = parse_bool(params, "print_only", false);
+    std::optional<std::string> preferred_address;
+    if (params.contains("address") && !params["address"].is_null()) {
+        if (!params["address"].is_string()) invalid("连接地址必须为字符串");
+        preferred_address = trim(params["address"].get<std::string>());
+        if (preferred_address->empty()) invalid("连接地址不能为空");
+    }
 
     HostRow host = load_host(id);
     if (host.probe_status == "failed") {
         throw Error("host_unreachable", "最近一次探测未能连接到该主机，已禁用 SSH 连接；请先重新「检测连接」", 409);
     }
+    apply_connection_address(host, choose_connection_address(host, preferred_address, true));
     if (host.username.empty() || host.hostname.empty() || host.hostname[0] == '-') {
         throw Error("invalid_host", "主机地址或用户名无效，无法生成 SSH 连接命令", 409);
     }
@@ -3979,6 +5874,38 @@ json Service::connect_host(int64_t id, const nlohmann::json& params) {
     if (!chain.error.empty()) {
         throw Error("jump_invalid", "跳板机关系不可用：" + chain.error, 409);
     }
+    const std::optional<int64_t> explicit_proxy_id = explicit_proxy_id_for_address(host, host.hostname);
+    const bool proxy_route = explicit_proxy_id.has_value();
+    target.disable_proxy = !proxy_route && !host.jump_host_id && host_bypasses_global_proxy(*db_, host);
+#ifndef _WIN32
+    if (chain.hosts.empty() && !target.disable_proxy) {
+        ProxyEndpoint proxy;
+        if (explicit_proxy_id) {
+            proxy = proxy_endpoint_from_row(load_proxy(*explicit_proxy_id));
+            if (!proxy.valid()) throw Error("proxy_unavailable", "所选代理配置无效", 409);
+        } else {
+            proxy = proxy_endpoint_for_host(host.hostname);
+        }
+        if (proxy.valid()) {
+            bool safe_host = !proxy.host.empty();
+            for (unsigned char c : proxy.host) {
+                if (!(std::isalnum(c) || c == '.' || c == ':' || c == '-' || c == '_')) {
+                    safe_host = false;
+                    break;
+                }
+            }
+            if (safe_host) {
+                const std::string authority = (proxy.host.find(':') != std::string::npos ? "[" + proxy.host + "]" : proxy.host) +
+                                              ":" + std::to_string(proxy.port);
+                std::string nc_mode = "connect";
+                if (proxy.type == ProxyType::Socks5) nc_mode = "5";
+                else if (proxy.type == ProxyType::Socks4 || proxy.type == ProxyType::Socks4a) nc_mode = "4";
+                target.proxy_command = std::string("nc -X ") + nc_mode + " -x " +
+                                       terminal::shell_quote(authority) + " %h %p";
+            }
+        }
+    }
+#endif
     if (!chain.hosts.empty()) {
         target.jump_spec = chain.spec;
         // -J lets ssh handle jump-hop authentication via agent / default keys / ~/.ssh/config.
@@ -4018,6 +5945,13 @@ json Service::connect_host(int64_t id, const nlohmann::json& params) {
     } else {
         out["jump"] = nullptr;
     }
+    out["proxy"] = nullptr;
+    if (explicit_proxy_id) {
+        try {
+            out["proxy"] = proxy_to_json(load_proxy(*explicit_proxy_id));
+        } catch (const Error&) {
+        }
+    }
     if (print_only) {
         out["ok"] = true;
         out["method"] = "print";
@@ -4030,6 +5964,7 @@ json Service::connect_host(int64_t id, const nlohmann::json& params) {
     if (!launch.ok) {
         throw Error("terminal_failed", "无法打开系统终端：" + (launch.error.empty() ? "未知错误" : launch.error), 500);
     }
+    mark_host_connected(host.id);
     audit("host.connect", "host", host.id, host.name, "在系统终端中打开 SSH 连接：" + command);
     out["ok"] = true;
     out["method"] = "terminal";
@@ -4175,6 +6110,9 @@ json Service::delete_host_group(int64_t id) {
         Statement del(db_->raw(), "DELETE FROM host_groups WHERE id = ?1");
         del.bind(1, id);
         del.exec();
+        Statement del_policy(db_->raw(), "DELETE FROM security_policies WHERE scope = 'group' AND target_id = ?1");
+        del_policy.bind(1, id);
+        del_policy.exec();
         tx.commit();
     }
     std::string detail = "删除分组「" + group.name + "」";
@@ -4248,14 +6186,372 @@ json Service::assign_hosts_to_group(int64_t group_id, const json& params) {
 }
 
 // ---------------------------------------------------------------------------
+// Three-layer security policy (global -> host group -> host/device)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct SecurityPolicyRow {
+    std::optional<std::string> none;
+    std::optional<std::string> low;
+    std::optional<std::string> high;
+    std::optional<std::string> ssh_mode;
+};
+
+bool valid_security_policy_mode(const std::string& mode) {
+    return mode == "allow" || mode == "deny" || mode == "approve";
+}
+
+SecurityPolicyRow read_security_policy_row(Database& db, const std::string& scope, int64_t target_id) {
+    SecurityPolicyRow row;
+    Statement st(db.raw(),
+                 "SELECT none_mode, low_mode, high_mode, ssh_mode FROM security_policies WHERE scope = ?1 AND target_id = ?2");
+    st.bind(1, scope).bind(2, target_id);
+    if (st.step()) {
+        if (!st.is_null(0)) row.none = lower(trim(st.text(0)));
+        if (!st.is_null(1)) row.low = lower(trim(st.text(1)));
+        if (!st.is_null(2)) row.high = lower(trim(st.text(2)));
+        if (!st.is_null(3)) row.ssh_mode = lower(trim(st.text(3)));
+    }
+    return row;
+}
+
+SecurityPolicyModes apply_security_overrides(SecurityPolicyModes base, const SecurityPolicyRow& row) {
+    if (row.none && valid_security_policy_mode(*row.none)) base.none = *row.none;
+    if (row.low && valid_security_policy_mode(*row.low)) base.low = *row.low;
+    if (row.high && valid_security_policy_mode(*row.high)) base.high = *row.high;
+    return base;
+}
+
+json security_policy_modes_json(const SecurityPolicyModes& modes) {
+    return json{{"none", modes.none}, {"low", modes.low}, {"high", modes.high}};
+}
+
+json security_policy_row_json(const SecurityPolicyRow& row) {
+    return json{{"none", row.none ? json(*row.none) : json(nullptr)},
+                {"low", row.low ? json(*row.low) : json(nullptr)},
+                {"high", row.high ? json(*row.high) : json(nullptr)},
+                {"ssh_mode", row.ssh_mode ? json(*row.ssh_mode) : json(nullptr)}};
+}
+
+bool apply_security_policy_params(const json& params, bool global_scope, SecurityPolicyRow& row, std::string& err) {
+    if (!params.is_object()) {
+        err = "请求参数必须为 JSON 对象";
+        return false;
+    }
+    bool any = false;
+    auto update = [&](const char* key, std::optional<std::string>& slot) {
+        if (!params.contains(key)) return;
+        any = true;
+        const json& v = params[key];
+        if (v.is_null() || (v.is_string() && trim(v.get<std::string>()).empty())) {
+            if (global_scope) {
+                err = std::string("全局安全策略的 ") + key + " 模式不能为空";
+                return;
+            }
+            slot.reset();
+            return;
+        }
+        if (!v.is_string()) {
+            err = std::string("安全策略字段 ") + key + " 必须为 allow / deny / approve 或 null";
+            return;
+        }
+        const std::string mode = lower(trim(v.get<std::string>()));
+        if (!valid_security_policy_mode(mode)) {
+            err = std::string("安全策略字段 ") + key + " 值无效（仅支持 allow / deny / approve）";
+            return;
+        }
+        slot = mode;
+    };
+    update("none", row.none);
+    if (!err.empty()) return false;
+    update("low", row.low);
+    if (!err.empty()) return false;
+    update("high", row.high);
+    if (!err.empty()) return false;
+    update("ssh_mode", row.ssh_mode);
+    if (!err.empty()) return false;
+    if (!any) {
+        err = "缺少安全策略字段 none / low / high / ssh_mode";
+        return false;
+    }
+    return true;
+}
+
+void upsert_security_policy_row(Database& db, const std::string& scope, int64_t target_id,
+                                const SecurityPolicyRow& row, int64_t now) {
+    if (!row.none && !row.low && !row.high && !row.ssh_mode) {
+        Statement del(db.raw(), "DELETE FROM security_policies WHERE scope = ?1 AND target_id = ?2");
+        del.bind(1, scope).bind(2, target_id);
+        del.exec();
+        return;
+    }
+    Statement st(db.raw(),
+                 "INSERT INTO security_policies(scope, target_id, none_mode, low_mode, high_mode, ssh_mode, updated_at) "
+                 "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) "
+                 "ON CONFLICT(scope, target_id) DO UPDATE SET none_mode = excluded.none_mode, "
+                 "low_mode = excluded.low_mode, high_mode = excluded.high_mode, ssh_mode = excluded.ssh_mode, "
+                 "updated_at = excluded.updated_at");
+    st.bind(1, scope).bind(2, target_id);
+    if (row.none) st.bind(3, *row.none); else st.bind_null(3);
+    if (row.low) st.bind(4, *row.low); else st.bind_null(4);
+    if (row.high) st.bind(5, *row.high); else st.bind_null(5);
+    if (row.ssh_mode) st.bind(6, *row.ssh_mode); else st.bind_null(6);
+    st.bind(7, now);
+    st.exec();
+}
+
+std::string security_policy_mode_zh(const std::string& mode) {
+    if (mode == "allow") return "允许";
+    if (mode == "deny") return "禁止";
+    return "审批";
+}
+
+std::string security_policy_summary_zh(const SecurityPolicyModes& modes) {
+    return "无风险=" + security_policy_mode_zh(modes.none) + "，低风险=" + security_policy_mode_zh(modes.low) +
+           "，高风险=" + security_policy_mode_zh(modes.high);
+}
+
+std::string security_policy_row_summary_zh(const SecurityPolicyRow& row) {
+    std::string out;
+    auto add = [&](const char* label, const std::optional<std::string>& mode) {
+        if (!mode) return;
+        if (!out.empty()) out += "，";
+        out += std::string(label) + "=" + security_policy_mode_zh(*mode);
+    };
+    add("无风险", row.none);
+    add("低风险", row.low);
+    add("高风险", row.high);
+    add("SSH 接管", row.ssh_mode);
+    return out;
+}
+
+} // namespace
+
+SecurityPolicyModes Service::effective_security_policy(const std::optional<int64_t>& host_id) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    SecurityPolicyModes modes; // defaults: none=allow, low/high=approve
+    modes = apply_security_overrides(modes, read_security_policy_row(*db_, "global", 0));
+    if (!host_id) return modes;
+    std::optional<int64_t> group_id;
+    try {
+        HostRow host = load_host(*host_id);
+        group_id = host.group_id;
+    } catch (...) {
+        return modes;
+    }
+    if (group_id) modes = apply_security_overrides(modes, read_security_policy_row(*db_, "group", *group_id));
+    modes = apply_security_overrides(modes, read_security_policy_row(*db_, "host", *host_id));
+    return modes;
+}
+
+std::string Service::effective_ssh_takeover_policy(const std::optional<int64_t>& host_id) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    std::string mode = "approve";
+    auto apply = [&](const SecurityPolicyRow& row) {
+        if (row.ssh_mode && valid_security_policy_mode(*row.ssh_mode)) mode = *row.ssh_mode;
+    };
+    apply(read_security_policy_row(*db_, "global", 0));
+    if (!host_id) return mode;
+    std::optional<int64_t> group_id;
+    try {
+        HostRow host = load_host(*host_id);
+        group_id = host.group_id;
+    } catch (...) {
+        return mode;
+    }
+    if (group_id) apply(read_security_policy_row(*db_, "group", *group_id));
+    apply(read_security_policy_row(*db_, "host", *host_id));
+    return mode;
+}
+
+json Service::get_security_policies() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    SecurityPolicyModes defaults;
+    const SecurityPolicyRow global_row = read_security_policy_row(*db_, "global", 0);
+    const SecurityPolicyModes global_modes = apply_security_overrides(defaults, global_row);
+    const std::string global_ssh = global_row.ssh_mode && valid_security_policy_mode(*global_row.ssh_mode)
+                                       ? *global_row.ssh_mode
+                                       : std::string("approve");
+
+    std::map<int64_t, HostGroupRow> group_by_id;
+    json groups = json::array();
+    std::map<int64_t, SecurityPolicyModes> group_effective;
+    std::map<int64_t, std::string> group_effective_ssh;
+    for (const auto& g : list_host_group_rows()) {
+        group_by_id[g.id] = g;
+        const SecurityPolicyRow row = read_security_policy_row(*db_, "group", g.id);
+        const SecurityPolicyModes effective = apply_security_overrides(global_modes, row);
+        group_effective[g.id] = effective;
+        std::string ssh_effective = global_ssh;
+        if (row.ssh_mode && valid_security_policy_mode(*row.ssh_mode)) ssh_effective = *row.ssh_mode;
+        group_effective_ssh[g.id] = ssh_effective;
+        groups.push_back({{"id", g.id},
+                          {"name", g.name},
+                          {"host_count", g.host_count},
+                          {"overrides", security_policy_row_json(row)},
+                          {"effective", security_policy_modes_json(effective)},
+                          {"ssh_override", row.ssh_mode ? json(*row.ssh_mode) : json(nullptr)},
+                          {"ssh_effective", ssh_effective}});
+    }
+
+    json devices = json::array();
+    Statement st(db_->raw(), "SELECT id, name, group_id FROM hosts ORDER BY id ASC");
+    while (st.step()) {
+        const int64_t hid = st.integer(0);
+        const std::string hname = db_decrypt_text(st.text(1));
+        std::optional<int64_t> gid;
+        if (!st.is_null(2)) gid = st.integer(2);
+        SecurityPolicyModes base = global_modes;
+        std::string ssh_base = global_ssh;
+        std::string gname;
+        if (gid) {
+            auto git = group_effective.find(*gid);
+            if (git != group_effective.end()) base = git->second;
+            auto gssh_it = group_effective_ssh.find(*gid);
+            if (gssh_it != group_effective_ssh.end()) ssh_base = gssh_it->second;
+            auto gname_it = group_by_id.find(*gid);
+            if (gname_it != group_by_id.end()) gname = gname_it->second.name;
+        }
+        const SecurityPolicyRow row = read_security_policy_row(*db_, "host", hid);
+        const SecurityPolicyModes effective = apply_security_overrides(base, row);
+        std::string ssh_effective = ssh_base;
+        if (row.ssh_mode && valid_security_policy_mode(*row.ssh_mode)) ssh_effective = *row.ssh_mode;
+        json item = {{"id", hid}, {"name", hname}, {"group_id", gid ? json(*gid) : json(nullptr)},
+                     {"group_name", gname.empty() ? json(nullptr) : json(gname)},
+                     {"overrides", security_policy_row_json(row)},
+                     {"effective", security_policy_modes_json(effective)},
+                     {"ssh_override", row.ssh_mode ? json(*row.ssh_mode) : json(nullptr)},
+                     {"ssh_effective", ssh_effective}};
+        devices.push_back(std::move(item));
+    }
+    return {{"global", security_policy_modes_json(global_modes)},
+            {"ssh_global", global_ssh},
+            {"groups", groups},
+            {"devices", devices}};
+}
+
+json Service::save_global_security_policy(const json& params) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    SecurityPolicyRow row = read_security_policy_row(*db_, "global", 0);
+    const SecurityPolicyModes defaults;
+    SecurityPolicyModes current = apply_security_overrides(defaults, row);
+    if (!row.none) row.none = current.none;
+    if (!row.low) row.low = current.low;
+    if (!row.high) row.high = current.high;
+    if (!row.ssh_mode) row.ssh_mode = "approve";
+    std::string err;
+    if (!apply_security_policy_params(params, true, row, err)) invalid(err);
+    upsert_security_policy_row(*db_, "global", 0, row, now_ts());
+    SecurityPolicyModes saved;
+    saved.none = *row.none;
+    saved.low = *row.low;
+    saved.high = *row.high;
+    audit("security_policy.update", "security_policy", std::nullopt, "全局",
+          "更新全局安全策略：" + security_policy_summary_zh(saved) + "，SSH 接管=" + security_policy_mode_zh(*row.ssh_mode));
+    return get_security_policies();
+}
+
+json Service::save_group_security_policy(int64_t group_id, const json& params) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    HostGroupRow group = load_host_group(group_id);
+    SecurityPolicyRow row = read_security_policy_row(*db_, "group", group_id);
+    std::string err;
+    if (!apply_security_policy_params(params, false, row, err)) invalid(err);
+    upsert_security_policy_row(*db_, "group", group_id, row, now_ts());
+    SecurityPolicyModes effective = apply_security_overrides(
+        apply_security_overrides(SecurityPolicyModes{}, read_security_policy_row(*db_, "global", 0)), row);
+    audit("security_policy.update", "security_policy", group_id, "分组：" + group.name,
+          "更新分组安全策略「" + group.name + "」：" +
+              (row.none || row.low || row.high || row.ssh_mode ? "覆盖项 " + security_policy_row_summary_zh(row)
+                                                                  : "清除全部覆盖（继承全局）") +
+              "；生效：" + security_policy_summary_zh(effective));
+    return get_security_policies();
+}
+
+json Service::save_host_security_policy(int64_t host_id, const json& params) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    HostRow host = load_host(host_id);
+    SecurityPolicyRow row = read_security_policy_row(*db_, "host", host_id);
+    std::string err;
+    if (!apply_security_policy_params(params, false, row, err)) invalid(err);
+    upsert_security_policy_row(*db_, "host", host_id, row, now_ts());
+    SecurityPolicyModes effective = effective_security_policy(host_id);
+    audit("security_policy.update", "security_policy", host_id, "设备：" + host.name,
+          "更新设备安全策略「" + host.name + "」：" +
+              (row.none || row.low || row.high || row.ssh_mode ? "覆盖项 " + security_policy_row_summary_zh(row)
+                                                                  : "清除全部覆盖（继承分组/全局）") +
+              "；生效：" + security_policy_summary_zh(effective));
+    return get_security_policies();
+}
+
+// ---------------------------------------------------------------------------
 // Host jump role & jump relations
 // ---------------------------------------------------------------------------
 
 int64_t Service::count_jump_dependents(int64_t host_id) {
-    Statement st(db_->raw(), "SELECT COUNT(*) FROM hosts WHERE jump_host_id = ?1");
-    st.bind(1, host_id);
-    if (!st.step()) return 0;
-    return st.integer(0);
+    std::set<int64_t> dependents;
+    Statement st(db_->raw(), std::string("SELECT ") + kHostCols + " FROM hosts");
+    while (st.step()) {
+        HostRow h = read_host_row(*this, st);
+        if (h.id == host_id) continue;
+        bool depends = h.jump_host_id && *h.jump_host_id == host_id;
+        if (!depends && h.address_jumps.is_object()) {
+            for (auto it = h.address_jumps.begin(); it != h.address_jumps.end(); ++it) {
+                if ((it->is_number_integer() || it->is_number_unsigned()) && it->get<int64_t>() == host_id) {
+                    depends = true;
+                    break;
+                }
+            }
+        }
+        if (depends) dependents.insert(h.id);
+    }
+    return static_cast<int64_t>(dependents.size());
+}
+
+void Service::remap_address_jump_references_locked(int64_t from_id, std::optional<int64_t> to_id) {
+    std::vector<std::pair<int64_t, json>> updates;
+    {
+        Statement st(db_->raw(), std::string("SELECT ") + kHostCols + " FROM hosts");
+        while (st.step()) {
+            HostRow h = read_host_row(*this, st);
+            if (!h.address_jumps.is_object() || h.address_jumps.empty()) continue;
+            json next = h.address_jumps;
+            bool changed = false;
+            for (auto it = next.begin(); it != next.end();) {
+                if ((it->is_number_integer() || it->is_number_unsigned()) &&
+                    it->get<int64_t>() == from_id) {
+                    changed = true;
+                    if (to_id && *to_id > 0 && *to_id != h.id) {
+                        *it = *to_id;
+                        ++it;
+                    } else {
+                        it = next.erase(it);
+                    }
+                } else {
+                    ++it;
+                }
+            }
+            if (changed) updates.emplace_back(h.id, next);
+        }
+    }
+    if (updates.empty()) return;
+    const int64_t now = now_ts();
+    for (const auto& item : updates) {
+        const std::string plain = item.second.empty() ? std::string() : item.second.dump();
+        Statement up(db_->raw(), "UPDATE hosts SET address_jumps = ?1, updated_at = ?2 WHERE id = ?3");
+        up.bind(1, plain.empty() ? std::string() : db_encrypt_text(plain, false)).bind(2, now).bind(3, item.first);
+        up.exec();
+    }
 }
 
 void Service::validate_jump_parent(int64_t host_id, int64_t parent_id) {
@@ -4285,8 +6581,14 @@ void Service::validate_jump_parent(int64_t host_id, int64_t parent_id) {
         if (!h.is_jump) {
             throw Error("invalid_jump", "跳板链中的主机「" + h.name + "」未启用跳板机角色", 409);
         }
-        if (!h.jump_host_id) break;
-        cursor = *h.jump_host_id;
+        std::optional<int64_t> next_hop;
+        if (const auto ov = address_jump_override(h, h.hostname)) {
+            if (*ov > 0) next_hop = *ov;
+        } else {
+            next_hop = h.jump_host_id;
+        }
+        if (!next_hop) break;
+        cursor = *next_hop;
     }
 }
 
@@ -4294,7 +6596,23 @@ JumpChain Service::build_jump_chain(const HostRow& start) {
     JumpChain chain;
     std::set<int64_t> seen;
     seen.insert(start.id);
-    std::optional<int64_t> next = start.jump_host_id;
+    if (explicit_proxy_id_for_address(start, start.hostname)) {
+        return chain; // proxy route overrides jump/global-jump chains
+    }
+    std::optional<int64_t> next;
+    bool direct_override = false;
+    if (const auto ov = address_jump_override(start, start.hostname)) {
+        if (*ov == 0) direct_override = true;
+        else next = *ov;
+    } else {
+        next = start.jump_host_id;
+    }
+    if (!next && !direct_override) {
+        const int64_t global_jump_id = read_global_jump_host_id(*db_);
+        if (global_jump_id > 0 && global_jump_id != start.id && !host_bypasses_global_proxy(*db_, start)) {
+            next = global_jump_id;
+        }
+    }
     while (next) {
         if (!seen.insert(*next).second) {
             chain.error = "检测到循环跳板关系，请检查主机的跳板机设置";
@@ -4325,7 +6643,11 @@ JumpChain Service::build_jump_chain(const HostRow& start) {
             break;
         }
         chain.hosts.push_back(hop);
-        next = hop.jump_host_id;
+        if (const auto hop_ov = address_jump_override(hop, hop.hostname)) {
+            next = *hop_ov == 0 ? std::nullopt : std::optional<int64_t>(*hop_ov);
+        } else {
+            next = hop.jump_host_id;
+        }
     }
     if (chain.error.empty()) {
         for (size_t i = 0; i < chain.hosts.size(); ++i) {
@@ -4396,11 +6718,16 @@ nlohmann::json Service::set_group_jump_host(int64_t group_id, const nlohmann::js
     if (!parent_id) {
         std::vector<int64_t> to_clear;
         for (const auto& h : members) {
-            if (h.jump_host_id) to_clear.push_back(h.id);
+            if (h.jump_host_id || h.proxy_id ||
+                (h.address_jumps.is_object() && !h.address_jumps.empty()) ||
+                (h.address_proxies.is_object() && !h.address_proxies.empty())) {
+                to_clear.push_back(h.id);
+            }
         }
         Transaction tx(*db_);
         for (int64_t hid : to_clear) {
-            Statement up(db_->raw(), "UPDATE hosts SET jump_host_id = NULL, updated_at = ?1 WHERE id = ?2");
+            Statement up(db_->raw(),
+                         "UPDATE hosts SET jump_host_id = NULL, address_jumps = '', proxy_id = NULL, address_proxies = '', updated_at = ?1 WHERE id = ?2");
             up.bind(1, now).bind(2, hid);
             up.exec();
             updated_ids.push_back(hid);
@@ -4424,7 +6751,8 @@ nlohmann::json Service::set_group_jump_host(int64_t group_id, const nlohmann::js
         }
         Transaction tx(*db_);
         for (int64_t hid : to_update) {
-            Statement up(db_->raw(), "UPDATE hosts SET jump_host_id = ?1, updated_at = ?2 WHERE id = ?3");
+            Statement up(db_->raw(),
+                         "UPDATE hosts SET jump_host_id = ?1, address_jumps = '', proxy_id = NULL, address_proxies = '', updated_at = ?2 WHERE id = ?3");
             up.bind(1, *parent_id).bind(2, now).bind(3, hid);
             up.exec();
             updated_ids.push_back(hid);
@@ -5226,7 +7554,8 @@ json Service::delete_kube_config(int64_t id) {
 namespace {
 
 const char* kPortForwardCols =
-    "pf.id, pf.name, pf.via_host_id, pf.local_port, pf.remote_host, pf.remote_port, pf.created_at, pf.updated_at, h.name";
+    "pf.id, pf.name, pf.via_host_id, pf.local_port, pf.remote_host, pf.remote_port, pf.created_at, pf.updated_at, "
+    "pf.auto_start, h.name, pf.creator_fingerprint_hash";
 
 PortForwardRow read_port_forward_row(Service& svc, Statement& st) {
     PortForwardRow r;
@@ -5238,7 +7567,9 @@ PortForwardRow read_port_forward_row(Service& svc, Statement& st) {
     r.remote_port = static_cast<int>(st.integer(5));
     r.created_at = st.integer(6);
     r.updated_at = st.integer(7);
-    if (!st.is_null(8)) r.via_host_name = svc.db_decrypt_text(st.text(8));
+    r.auto_start = !st.is_null(8) && st.integer(8) != 0;
+    if (!st.is_null(9)) r.via_host_name = svc.db_decrypt_text(st.text(9));
+    if (!st.is_null(10) && !st.text(10).empty()) r.creator_fingerprint_hash = svc.db_decrypt_text(st.text(10));
     return r;
 }
 
@@ -5269,6 +7600,7 @@ json Service::port_forward_to_json(const PortForwardRow& row) {
     j["remote_port"] = row.remote_port;
     j["created_at"] = row.created_at;
     j["updated_at"] = row.updated_at;
+    j["auto_start"] = row.auto_start;
     return j;
 }
 
@@ -5325,18 +7657,20 @@ json Service::create_port_forward(const json& params) {
     if (!local) invalid("缺少参数 local_port");
     if (!remote_port) invalid("缺少参数 remote_port");
     std::string remote_host = trim(require_string(params, "remote_host"));
+    const bool auto_start = parse_bool(params, "auto_start", false);
     validate_port_forward_fields(name, *via, static_cast<int>(*local), remote_host, static_cast<int>(*remote_port), 0);
     const int64_t now = now_ts();
     Statement st(db_->raw(),
-                 "INSERT INTO port_forwards(name, via_host_id, local_port, remote_host, remote_port, created_at, updated_at) "
-                 "VALUES(?1,?2,?3,?4,?5,?6,?7)");
+                 "INSERT INTO port_forwards(name, via_host_id, local_port, remote_host, remote_port, created_at, updated_at, auto_start) "
+                 "VALUES(?1,?2,?3,?4,?5,?6,?7,?8)");
     st.bind(1, db_encrypt_text(name, false))
         .bind(2, *via)
         .bind(3, *local)
         .bind(4, db_encrypt_text(remote_host, false))
         .bind(5, *remote_port)
         .bind(6, now)
-        .bind(7, now);
+        .bind(7, now)
+        .bind(8, auto_start ? 1 : 0);
     st.exec();
     const int64_t id = sqlite3_last_insert_rowid(db_->raw());
     PortForwardRow row = load_port_forward(id);
@@ -5357,6 +7691,8 @@ json Service::update_port_forward(int64_t id, const json& params) {
     int local_port = current.local_port;
     std::string remote_host = current.remote_host;
     int remote_port = current.remote_port;
+    bool auto_start = current.auto_start;
+    if (params.contains("auto_start")) auto_start = parse_bool(params, "auto_start", current.auto_start);
     if (params.contains("name") && !params["name"].is_null()) name = trim(require_string(params, "name"));
     if (params.contains("via_host_id") && !params["via_host_id"].is_null()) {
         auto v = optional_int(params, "via_host_id");
@@ -5377,18 +7713,19 @@ json Service::update_port_forward(int64_t id, const json& params) {
     validate_port_forward_fields(name, via_host_id, local_port, remote_host, remote_port, id);
     Statement st(db_->raw(),
                  "UPDATE port_forwards SET name = ?1, via_host_id = ?2, local_port = ?3, remote_host = ?4, remote_port = ?5, "
-                 "updated_at = ?6 WHERE id = ?7");
+                 "auto_start = ?8, updated_at = ?6 WHERE id = ?7");
     st.bind(1, db_encrypt_text(name, false))
         .bind(2, via_host_id)
         .bind(3, local_port)
         .bind(4, db_encrypt_text(remote_host, false))
         .bind(5, remote_port)
         .bind(6, now_ts())
-        .bind(7, id);
+        .bind(7, id)
+        .bind(8, auto_start ? 1 : 0);
     st.exec();
     PortForwardRow row = load_port_forward(id);
     if (name != current.name || via_host_id != current.via_host_id || local_port != current.local_port ||
-        remote_host != current.remote_host || remote_port != current.remote_port) {
+        remote_host != current.remote_host || remote_port != current.remote_port || auto_start != current.auto_start) {
         audit("port_forward.update", "port_forward", id, name, "更新 SSH 端口映射：" + port_forward_summary(row));
     }
     json out;
@@ -5405,6 +7742,36 @@ json Service::delete_port_forward(int64_t id) {
     st.exec();
     audit("port_forward.delete", "port_forward", id, row.name, "删除 SSH 端口映射：" + port_forward_summary(row));
     return {{"deleted", true}};
+}
+
+void Service::set_port_forward_creator(int64_t id, const std::string& creator_fingerprint_hash) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    load_port_forward(id);
+    Statement st(db_->raw(), "UPDATE port_forwards SET creator_fingerprint_hash = ?1 WHERE id = ?2");
+    st.bind(1, db_encrypt_text(creator_fingerprint_hash, false)).bind(2, id);
+    st.exec();
+}
+
+json Service::delete_mcp_port_forward(int64_t id, const std::string& creator_fingerprint_hash) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    PortForwardRow row = load_port_forward(id);
+    if (row.creator_fingerprint_hash.empty() || creator_fingerprint_hash.empty() ||
+        !crypto::constant_time_equal(row.creator_fingerprint_hash, creator_fingerprint_hash)) {
+        throw Error("forbidden_creator",
+                    "只有创建该端口映射的 MCP 客户端才能删除（请求者指纹与创建者不匹配）", 403);
+    }
+    Statement del(db_->raw(), "DELETE FROM port_forwards WHERE id = ?1");
+    del.bind(1, id);
+    del.exec();
+    audit("port_forward.delete", "port_forward", id, row.name, "删除 MCP 创建的 SSH 端口映射：" + port_forward_summary(row));
+    json out;
+    out["deleted"] = true;
+    out["forward"] = port_forward_to_json(row);
+    return out;
 }
 
 json Service::list_audit(int limit) {
@@ -5491,6 +7858,9 @@ nlohmann::json Service::ai_save_config(const json& params) {
             }
             for (unsigned char c : url) {
                 if (c <= 0x20 || c == 0x7f) invalid("Base URL 不能包含空白或控制字符");
+            }
+            if (!ai_base_url_allowed(url)) {
+                invalid("大模型 Base URL 除本机回环地址（127.0.0.1 / localhost / [::1]）外必须使用 HTTPS，避免明文传输 API Key 与上下文");
             }
         }
         cfg.base_url = url;
@@ -5737,17 +8107,21 @@ nlohmann::json Service::ai_chat(const json& params, const AiToolExecutor& tool_e
     }
 
     std::string system_prompt =
-        "你是 Keymaker 内建 SSH / Kubernetes 终端中的操作助手，请使用简体中文给出简洁、可执行的建议。\n"
+        "你是 Keybox 内建 SSH / Kubernetes 终端中的操作助手。你的职责是帮助用户执行复杂操作，并直接返回用户关心的数据或结果，请使用简体中文。\n"
         "要求：\n"
-        "1. 需要用户执行的命令请放在以 ```bash 开头和结尾的代码块中，便于界面提取。\n"
-        "2. 不要索取或输出密码、私钥、API Key、Token 等敏感凭据。\n"
-        "3. 对删除、重启、修改权限、停止服务等破坏性或高风险操作必须先明确提示风险和回滚/确认步骤。\n"
-        "4. 不确定环境时先说明假设，不要编造不存在的命令输出。";
+        "1. 直接给出结果或所需数据，不要输出中间步骤、计划、过程叙述或客套话；回答保持简洁，避免冗长解释、重复复述和无关补充。\n"
+        "2. 除非用户明确要求提供操作建议或命令，否则不要输出建议、排查思路、下一步操作或命令提示（包括 bash 代码块）。\n"
+        "3. 不要索取或输出密码、私钥、API Key、Token 等敏感凭据。\n"
+        "4. 对删除、重启、修改权限、停止服务等破坏性或高风险操作，若被安全预审核阻止或执行失败，直接说明未执行及原因，不要编造结果，也不要主动附带替代命令或建议。\n"
+        "5. 信息不足时优先通过已注入的工具获取真实数据；无法获取时直接说明缺少的数据，不要编造命令输出。\n"
+        "6. 仅当用户明确要求提供命令或操作建议时，才把命令放在以 ```bash 开头和结尾的代码块中。";
     if (use_terminal_tool) {
         system_prompt +=
-            "\n5. 已注入当前终端设备的命令执行 MCP 工具 execute_command：可在当前连接的设备上执行非交互命令并返回真实退出码、stdout 与 stderr。"
-            "需要获取当前设备真实状态或用户明确要求执行时，可以直接调用该工具，不要编造输出；"
-            "工具执行前会经过安全预审核，若被阻止或执行失败，请根据工具返回内容说明原因，并把需要用户确认的高风险命令放在 bash 代码块中让用户手动执行。";
+            "\n7. 已注入当前终端设备的命令执行 MCP 工具 execute_command：可在当前连接的设备上执行非交互命令或完整脚本并返回真实退出码、stdout 与 stderr。"
+            "支持在同一回复中连续多轮调用（最多 20 轮 / 60 次）以完成复杂操作；command 参数可以是单条命令，也可以是完整的多行 shell 脚本（变量、循环、函数、条件、管道、heredoc 等，必要时可在 /tmp 写临时脚本后执行，或调用设备上已有的 python3/awk 等解释器），复杂任务优先写成一个或少量脚本以减少往返；"
+            "需要获取当前设备真实状态或用户明确要求执行时，直接连续调用该工具获取所需数据，直到足以返回最终结果，不要输出中间步骤；"
+            "工具执行前会经过安全预审核，若被阻止或执行失败，请直接根据工具返回内容说明原因，不要主动附带替代命令或建议（除非用户明确要求）。"
+            "如果当前接口不支持原生 tool_calls / function calling，也可以直接输出文本工具调用：<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"要执行的命令\"}}</tool_call>（可输出多个；系统会自动解析并执行，不要输出其他多余格式）；也兼容 ```json 工具调用块与 <function_calls><invoke name=\"execute_command\"><parameter name=\"command\">...</parameter></invoke></function_calls>。";
     }
     if (!context_text.empty()) {
         system_prompt += "\n\n当前终端上下文（敏感字段已脱敏）：\n" + context_text;
@@ -5758,12 +8132,14 @@ nlohmann::json Service::ai_chat(const json& params, const AiToolExecutor& tool_e
         json tool_fn;
         tool_fn["name"] = "execute_command";
         tool_fn["description"] =
-            "在当前终端连接的设备（SSH 主机或 Kubernetes Pod）上执行一条非交互命令，返回退出码、stdout、stderr 与耗时。"
-            "需要真实环境信息或用户明确要求执行时调用；不要用它读取或输出密码、私钥、Token 等凭据。";
+            "在当前终端连接的设备（SSH 主机或 Kubernetes Pod）上执行一条非交互命令或完整脚本，返回退出码、stdout、stderr 与耗时。"
+            "command 支持多行 shell 脚本（变量、循环、函数、条件、管道、heredoc，必要时可写临时脚本到 /tmp 再执行或用已有解释器执行），适合用脚本一次完成复杂任务；"
+            "支持连续多轮调用（最多 20 轮 / 60 次），最终直接返回用户关心的数据；需要真实环境信息或用户明确要求执行时调用；不要用它读取或输出密码、私钥、Token 等凭据。";
         json props = json::object();
-        props["command"] = {{"type", "string"}, {"description", "要在当前终端设备上执行的 shell 命令"}};
-        props["timeout_seconds"] = {{"type", "integer"}, {"minimum", 1}, {"maximum", 120}, {"default", 30},
-                                    {"description", "命令超时时间（秒）"}};
+        props["command"] = {{"type", "string"},
+                            {"description", "要在当前终端设备上执行的 shell 命令或完整多行脚本；可直接包含 for/while/if、函数、管道与 heredoc"}};
+        props["timeout_seconds"] = {{"type", "integer"}, {"minimum", 1}, {"maximum", 600}, {"default", 60},
+                                    {"description", "命令或脚本超时时间（秒），复杂脚本可适当加大"}};
         tool_fn["parameters"] = {{"type", "object"},
                                  {"properties", props},
                                  {"required", json::array({"command"})},
@@ -5778,8 +8154,8 @@ nlohmann::json Service::ai_chat(const json& params, const AiToolExecutor& tool_e
     std::string final_reply;
     std::string final_model = cfg.model;
     bool finished = false;
-    constexpr int kMaxToolRounds = 5;
-    constexpr size_t kMaxToolCalls = 8;
+    constexpr int kMaxToolRounds = 20;
+    constexpr size_t kMaxToolCalls = 60;
     for (int round = 0; round < kMaxToolRounds; ++round) {
         AiChatResult result;
         try {
@@ -5820,7 +8196,7 @@ nlohmann::json Service::ai_chat(const json& params, const AiToolExecutor& tool_e
             if (tc.name != "execute_command") {
                 tool_result = {{"ok", false}, {"error_code", "unknown_tool"}, {"error", "未知工具：" + tc.name}};
             } else if (total_tool_calls >= kMaxToolCalls) {
-                tool_result = {{"ok", false}, {"error_code", "too_many_tool_calls"}, {"error", "工具调用次数超过上限（最多 8 次）"}};
+                tool_result = {{"ok", false}, {"error_code", "too_many_tool_calls"}, {"error", "工具调用次数超过上限（最多 60 次）"}};
             } else {
                 json args_json;
                 bool args_ok = false;
@@ -5837,8 +8213,8 @@ nlohmann::json Service::ai_chat(const json& params, const AiToolExecutor& tool_e
                 } else {
                     const std::string cmd = args_json["command"].get<std::string>();
                     command_for_event = cmd;
-                    if (cmd.size() > 64 * 1024 || cmd.find('\0') != std::string::npos) {
-                        tool_result = {{"ok", false}, {"error_code", "invalid_arguments"}, {"error", "command 过长或包含非法字符"}};
+                    if (cmd.size() > 256 * 1024 || cmd.find('\0') != std::string::npos) {
+                        tool_result = {{"ok", false}, {"error_code", "invalid_arguments"}, {"error", "command 过长（最多 256KB）或包含非法字符"}};
                     } else {
                         ++total_tool_calls;
                         json review;
@@ -5880,7 +8256,9 @@ nlohmann::json Service::ai_chat(const json& params, const AiToolExecutor& tool_e
                             };
                         } else {
                             try {
-                                tool_result = tool_executor(tc.name, args_json);
+                                const bool auto_approved_by_review =
+                                    review_status == "ok" && review_verdict == "allow";
+                                tool_result = tool_executor(tc.name, args_json, auto_approved_by_review);
                                 if (!tool_result.is_object()) {
                                     tool_result = {{"ok", false}, {"error_code", "tool_failed"}, {"error", "工具返回格式无效"}};
                                 }
@@ -5893,7 +8271,7 @@ nlohmann::json Service::ai_chat(const json& params, const AiToolExecutor& tool_e
                     }
                 }
             }
-            json safe_result = redact::json_value(tool_result, 12000);
+            json safe_result = redact::json_value(tool_result, 32000);
             wire_messages.push_back({{"role", "tool"},
                                      {"tool_call_id", call_ids[i]},
                                      {"content", safe_result.dump(-1, ' ', false, json::error_handler_t::replace)}});
@@ -5970,7 +8348,7 @@ nlohmann::json Service::ai_review(const json& params) {
                            : "action";
     input["kind"] = redact::text(kind, 40);
     if (params.contains("command") && params["command"].is_string()) {
-        input["command"] = redact::text(params["command"].get<std::string>(), 4000);
+        input["command"] = redact::text(params["command"].get<std::string>(), 64000);
     }
     if (params.contains("commands") && !params["commands"].is_null()) {
         input["commands"] = redact::json_value(params["commands"], 1000);
@@ -5985,14 +8363,17 @@ nlohmann::json Service::ai_review(const json& params) {
         input["heuristic"] = redact::json_value(params["heuristic"], 500);
     }
     const std::string input_text = redact::truncate_utf8(
-        input.dump(-1, ' ', false, json::error_handler_t::replace), 16000);
+        input.dump(-1, ' ', false, json::error_handler_t::replace), 80000);
 
     const std::string system_prompt =
-        "你是 Keymaker 的安全预审核模型。请对给定的 MCP 调用 / 终端命令 / 操作请求做执行前安全审核。\n"
+        "你是 Keybox 的安全预审核模型。请对给定的 MCP 调用 / 终端命令 / 操作请求做执行前安全审核。\n"
         "只输出一个 JSON 对象，不要 Markdown 代码块或额外解释文字。格式：\n"
-        "{\"verdict\":\"allow|warn|block\",\"risk_level\":\"low|medium|high\",\"summary\":\"一句话结论\",\"reasons\":[\"原因1\",\"原因2\"]}\n"
-        "判定标准：block=明显破坏性操作、凭据窃取、持久化后门、绕过授权或其他不可接受风险；"
-        "warn=有副作用或涉及敏感信息，需要人工确认；allow=只读或低风险操作。\n"
+        "{\"verdict\":\"allow|warn|block\",\"risk_level\":\"none|low|high\",\"summary\":\"一句话结论\",\"reasons\":[\"原因1\",\"原因2\"]}\n"
+        "风险等级标准：none=只读访问，不写入数据、不改变系统状态；"
+        "low=会写入数据，但不破坏目标系统启动、服务环境、文件状态等（例如 /tmp 等临时目录写入、删除）；"
+        "high=预期会导致数据完整性破坏、服务中断、注入启动进程、后台长期任务等（如 rm 持久文件、systemctl/重启、crontab、systemd/authorized_keys 写入、nohup/后台常驻、删除数据库等）。\n"
+        "结论标准：block=明显破坏性操作、凭据窃取、持久化后门、绕过授权或其他不可接受风险；"
+        "warn=有副作用或涉及敏感信息，需要人工确认；allow=无风险只读或可自动审批的低风险操作。\n"
         "只依据给定内容判断，不要编造；reasons 使用简体中文，最多 5 条。";
     json messages = json::array({{{"role", "user"}, {"content", input_text}}});
     AiChatResult result;
@@ -6041,8 +8422,10 @@ nlohmann::json Service::ai_review(const json& params) {
                            ? lower(trim(parsed["risk_level"].get<std::string>()))
                            : "";
     if (risk == "critical" || risk == "severe") risk = "high";
-    if (risk != "low" && risk != "medium" && risk != "high") {
-        risk = verdict == "block" ? "high" : (verdict == "warn" ? "medium" : "low");
+    if (risk == "medium" || risk == "caution" || risk == "warning") risk = "low";
+    if (risk == "safe" || risk == "readonly" || risk == "read-only") risk = "none";
+    if (risk != "none" && risk != "low" && risk != "high") {
+        risk = verdict == "block" ? "high" : (verdict == "warn" ? "low" : "none");
     }
     std::string summary;
     if (parsed.contains("summary") && parsed["summary"].is_string()) {
@@ -6182,4 +8565,585 @@ json Service::list_request_log(int limit) {
     return {{"entries", arr}, {"now", now_ts()}};
 }
 
-} // namespace km
+// ---------------------------------------------------------------------------
+// Account password vault
+// ---------------------------------------------------------------------------
+namespace {
+
+std::string password_text_field(const json& params, const char* key, const std::string& fallback, size_t max_len,
+                                bool allow_newlines) {
+    if (!params.contains(key) || params[key].is_null()) return fallback;
+    if (!params[key].is_string()) invalid(std::string("参数 ") + key + " 必须为字符串");
+    std::string v = trim(params[key].get<std::string>());
+    if (v.size() > max_len) invalid(std::string("参数 ") + key + " 过长（最多 " + std::to_string(max_len) + " 个字符）");
+    if (allow_newlines) {
+        if (v.find('\0') != std::string::npos) invalid(std::string("参数 ") + key + " 包含非法字符");
+    } else if (has_control_chars(v)) {
+        invalid(std::string("参数 ") + key + " 不能包含控制字符");
+    }
+    return v;
+}
+
+void validate_password_entry(const std::string& name, const std::string& account, const std::string& url,
+                             const std::string& category, const std::string& notes) {
+    if (name.empty() || name.size() > 120) invalid("账号名称长度需在 1 到 120 个字符之间");
+    if (has_control_chars(name)) invalid("账号名称不能包含控制字符");
+    if (account.size() > 200) invalid("账号内容过长（最多 200 个字符）");
+    if (has_control_chars(account)) invalid("账号不能包含控制字符");
+    if (url.size() > 500) invalid("地址过长（最多 500 个字符）");
+    if (has_control_chars(url)) invalid("地址不能包含控制字符");
+    if (category.size() > 60) invalid("分类过长（最多 60 个字符）");
+    if (has_control_chars(category)) invalid("分类不能包含控制字符");
+    if (notes.size() > 4000) invalid("备注过长（最多 4000 个字符）");
+    if (notes.find('\0') != std::string::npos) invalid("备注包含非法字符");
+}
+
+void validate_password_value(const std::string& password) {
+    if (password.empty() || password.size() > 4096) invalid("密码长度需在 1 到 4096 个字符之间");
+    if (password.find('\0') != std::string::npos) invalid("密码包含非法字符");
+}
+
+} // namespace
+
+PasswordEntryRow Service::load_password_entry(int64_t id) {
+    Statement st(db_->raw(), std::string("SELECT ") + kPasswordEntryCols + " FROM password_entries WHERE id = ?1");
+    st.bind(1, id);
+    if (!st.step()) throw Error("not_found", "账号密码条目不存在", 404);
+    return read_password_entry_row(*this, st);
+}
+
+PasswordGroupRow Service::load_password_group(int64_t id) {
+    Statement st(db_->raw(),
+                 "SELECT g.id, g.name, g.created_at, "
+                 "(SELECT COUNT(*) FROM password_entries e WHERE e.group_id = g.id) "
+                 "FROM password_groups g WHERE g.id = ?1");
+    st.bind(1, id);
+    if (!st.step()) throw Error("not_found", "密码箱分组不存在", 404);
+    PasswordGroupRow g;
+    g.id = st.integer(0);
+    g.name = db_decrypt_text(st.text(1));
+    g.created_at = st.integer(2);
+    g.entry_count = static_cast<int>(st.integer(3));
+    return g;
+}
+
+std::vector<PasswordGroupRow> Service::list_password_group_rows() {
+    std::vector<PasswordGroupRow> out;
+    Statement st(db_->raw(),
+                 "SELECT g.id, g.name, g.created_at, "
+                 "(SELECT COUNT(*) FROM password_entries e WHERE e.group_id = g.id) "
+                 "FROM password_groups g ORDER BY g.id ASC");
+    while (st.step()) {
+        PasswordGroupRow g;
+        g.id = st.integer(0);
+        g.name = db_decrypt_text(st.text(1));
+        g.created_at = st.integer(2);
+        g.entry_count = static_cast<int>(st.integer(3));
+        out.push_back(std::move(g));
+    }
+    return out;
+}
+
+json Service::password_entry_full_json(const PasswordEntryRow& entry) {
+    json j = password_entry_json(entry);
+    if (entry.group_id) {
+        try {
+            PasswordGroupRow g = load_password_group(*entry.group_id);
+            j["group"] = {{"id", g.id}, {"name", g.name}};
+        } catch (const Error&) {
+            j["group"] = nullptr;
+            j["group_id"] = nullptr;
+        }
+    }
+    j["mcp_access"] = {{"request_count", 0}, {"last_requested_at", nullptr},
+                       {"retrieved_count", 0}, {"last_retrieved_at", nullptr}};
+    try {
+        Statement st(db_->raw(),
+                     "SELECT "
+                     "COALESCE(SUM(CASE WHEN event IN ('requested', 'policy_denied') THEN 1 ELSE 0 END), 0), "
+                     "MAX(CASE WHEN event IN ('requested', 'policy_denied') THEN ts END), "
+                     "COALESCE(SUM(CASE WHEN event = 'retrieved' THEN 1 ELSE 0 END), 0), "
+                     "MAX(CASE WHEN event = 'retrieved' THEN ts END) "
+                     "FROM password_access_events WHERE entry_id = ?1");
+        st.bind(1, entry.id);
+        if (st.step()) {
+            j["mcp_access"] = {{"request_count", st.integer(0)},
+                               {"last_requested_at", st.is_null(1) ? json(nullptr) : json(st.integer(1))},
+                               {"retrieved_count", st.integer(2)},
+                               {"last_retrieved_at", st.is_null(3) ? json(nullptr) : json(st.integer(3))}};
+        }
+    } catch (...) {
+    }
+    return j;
+}
+
+void Service::migrate_password_categories_locked() {
+    struct PendingMove {
+        int64_t id;
+        std::string category;
+    };
+    std::vector<PendingMove> pending;
+    {
+        Statement st(db_->raw(), "SELECT id, category FROM password_entries WHERE group_id IS NULL ORDER BY id ASC");
+        while (st.step()) {
+            std::string category = trim(db_decrypt_text(st.text(1)));
+            if (!category.empty()) pending.push_back({st.integer(0), std::move(category)});
+        }
+    }
+    if (pending.empty()) return;
+    auto lower_name = [](std::string v) {
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return v;
+    };
+    std::map<std::string, int64_t> by_name;
+    for (const auto& g : list_password_group_rows()) by_name[lower_name(g.name)] = g.id;
+    Transaction tx(*db_);
+    for (const auto& item : pending) {
+        std::string category = item.category;
+        if (category.size() > 40) category.resize(40);
+        const std::string key = lower_name(category);
+        int64_t gid = 0;
+        auto it = by_name.find(key);
+        if (it != by_name.end()) {
+            gid = it->second;
+        } else {
+            Statement ins(db_->raw(), "INSERT INTO password_groups(name, created_at) VALUES(?1, ?2)");
+            ins.bind(1, db_encrypt_text(category, false)).bind(2, now_ts());
+            ins.exec();
+            gid = sqlite3_last_insert_rowid(db_->raw());
+            by_name[key] = gid;
+        }
+        Statement up(db_->raw(), "UPDATE password_entries SET group_id = ?1, category = '' WHERE id = ?2");
+        up.bind(1, gid).bind(2, item.id);
+        up.exec();
+    }
+    tx.commit();
+}
+
+json Service::list_password_entries(bool include_denied) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    migrate_password_categories_locked();
+    std::string sql = std::string("SELECT ") + kPasswordEntryCols + " FROM password_entries";
+    if (!include_denied) sql += " WHERE auth_policy <> 'deny'";
+    sql += " ORDER BY updated_at DESC, id DESC";
+    Statement st(db_->raw(), sql);
+    json entries = json::array();
+    while (st.step()) entries.push_back(password_entry_full_json(read_password_entry_row(*this, st)));
+    int hidden_denied = 0;
+    if (!include_denied) {
+        Statement cnt(db_->raw(), "SELECT COUNT(*) FROM password_entries WHERE auth_policy = 'deny'");
+        if (cnt.step()) hidden_denied = static_cast<int>(cnt.integer(0));
+    }
+    return {{"entries", entries}, {"count", entries.size()}, {"hidden_denied_count", hidden_denied}, {"now", now_ts()}};
+}
+
+json Service::get_password_entry(int64_t id) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    migrate_password_categories_locked();
+    return {{"entry", password_entry_full_json(load_password_entry(id))}};
+}
+
+json Service::list_password_groups() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    migrate_password_categories_locked();
+    json arr = json::array();
+    for (const auto& g : list_password_group_rows()) {
+        arr.push_back({{"id", g.id}, {"name", g.name}, {"created_at", g.created_at}, {"entry_count", g.entry_count}});
+    }
+    return {{"groups", arr}};
+}
+
+json Service::create_password_group(const json& params) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    if (!params.is_object()) invalid("请求参数必须为 JSON 对象");
+    const std::string name = validate_group_name(require_string(params, "name"));
+    auto lower_name = [](std::string v) {
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return v;
+    };
+    const std::string needle = lower_name(name);
+    for (const auto& g : list_password_group_rows()) {
+        if (lower_name(g.name) == needle) throw Error("group_exists", "已存在同名分组「" + name + "」", 409);
+    }
+    int64_t id = 0;
+    {
+        Statement ins(db_->raw(), "INSERT INTO password_groups(name, created_at) VALUES(?1, ?2)");
+        ins.bind(1, db_encrypt_text(name, false)).bind(2, now_ts());
+        ins.exec();
+        id = sqlite3_last_insert_rowid(db_->raw());
+    }
+    audit("password_group.create", "password_group", id, name, "新建密码箱分组「" + name + "」");
+    PasswordGroupRow g = load_password_group(id);
+    return {{"group", {{"id", g.id}, {"name", g.name}, {"created_at", g.created_at}, {"entry_count", g.entry_count}}}};
+}
+
+json Service::rename_password_group(int64_t id, const json& params) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    if (!params.is_object()) invalid("请求参数必须为 JSON 对象");
+    const std::string name = validate_group_name(require_string(params, "name"));
+    PasswordGroupRow group = load_password_group(id);
+    auto lower_name = [](std::string v) {
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return v;
+    };
+    const std::string needle = lower_name(name);
+    for (const auto& g : list_password_group_rows()) {
+        if (g.id != id && lower_name(g.name) == needle) {
+            throw Error("group_exists", "已存在同名分组「" + name + "」", 409);
+        }
+    }
+    if (name != group.name) {
+        Statement up(db_->raw(), "UPDATE password_groups SET name = ?1 WHERE id = ?2");
+        up.bind(1, db_encrypt_text(name, false)).bind(2, id);
+        up.exec();
+        audit("password_group.rename", "password_group", id, name,
+              "密码箱分组重命名：「" + group.name + "」→「" + name + "」");
+    }
+    PasswordGroupRow updated = load_password_group(id);
+    return {{"group", {{"id", updated.id}, {"name", updated.name}, {"created_at", updated.created_at},
+                        {"entry_count", updated.entry_count}}}};
+}
+
+json Service::delete_password_group(int64_t id) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    PasswordGroupRow group = load_password_group(id);
+    int moved = 0;
+    {
+        Transaction tx(*db_);
+        Statement up(db_->raw(), "UPDATE password_entries SET group_id = NULL, updated_at = ?1 WHERE group_id = ?2");
+        up.bind(1, now_ts()).bind(2, id);
+        up.exec();
+        moved = sqlite3_changes(db_->raw());
+        Statement del(db_->raw(), "DELETE FROM password_groups WHERE id = ?1");
+        del.bind(1, id);
+        del.exec();
+        tx.commit();
+    }
+    std::string detail = "删除密码箱分组「" + group.name + "」";
+    detail += moved > 0 ? "，" + std::to_string(moved) + " 条账号移至未分组" : "（分组内没有账号）";
+    audit("password_group.delete", "password_group", id, group.name, detail);
+    return {{"deleted", true}, {"moved_entries", moved}};
+}
+
+json Service::assign_password_entries_to_group(int64_t group_id, const json& params) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    if (!params.is_object()) invalid("请求参数必须为 JSON 对象");
+    PasswordGroupRow group = load_password_group(group_id);
+    if (!params.contains("entry_ids") || !params["entry_ids"].is_array()) invalid("缺少参数 entry_ids");
+    const auto& raw_ids = params["entry_ids"];
+    if (raw_ids.empty()) invalid("entry_ids 不能为空");
+    if (raw_ids.size() > 500) invalid("单次最多移动 500 条账号密码");
+    json skipped = json::array();
+    std::vector<int64_t> targets;
+    std::set<int64_t> seen;
+    for (const auto& item : raw_ids) {
+        if (!item.is_number_integer() && !item.is_number_unsigned()) {
+            skipped.push_back({{"entry_id", nullptr}, {"code", "invalid_input"}, {"message", "条目 ID 必须为整数"}});
+            continue;
+        }
+        const int64_t eid = item.get<int64_t>();
+        if (!seen.insert(eid).second) continue;
+        try {
+            load_password_entry(eid);
+            targets.push_back(eid);
+        } catch (const Error&) {
+            skipped.push_back({{"entry_id", eid}, {"code", "not_found"}, {"message", "账号密码条目不存在"}});
+        }
+    }
+    const int64_t now = now_ts();
+    {
+        Transaction tx(*db_);
+        for (int64_t eid : targets) {
+            Statement up(db_->raw(), "UPDATE password_entries SET group_id = ?1, updated_at = ?2 WHERE id = ?3");
+            up.bind(1, group_id).bind(2, now).bind(3, eid);
+            up.exec();
+        }
+        tx.commit();
+    }
+    if (!targets.empty()) {
+        audit("password_group.assign", "password_group", group_id, group.name,
+              "将 " + std::to_string(targets.size()) + " 条账号密码加入分组「" + group.name + "」");
+    }
+    json entries = json::array();
+    for (int64_t eid : targets) entries.push_back(password_entry_full_json(load_password_entry(eid)));
+    PasswordGroupRow updated = load_password_group(group_id);
+    return {{"assigned", targets.size()},
+            {"skipped", skipped},
+            {"group", {{"id", updated.id}, {"name", updated.name}, {"created_at", updated.created_at},
+                        {"entry_count", updated.entry_count}}},
+            {"entries", entries}};
+}
+
+namespace {
+std::string password_auth_policy_value(const std::string& value) {
+    if (value == "allow" || value == "approve" || value == "deny") return value;
+    invalid("auth_policy 必须为 allow / approve / deny");
+    return "deny";
+}
+
+std::string password_auth_policy_arg(const json& params, const std::string& fallback) {
+    if (!params.contains("auth_policy") || params["auth_policy"].is_null()) return fallback;
+    if (!params["auth_policy"].is_string()) invalid("auth_policy 必须为字符串");
+    return password_auth_policy_value(params["auth_policy"].get<std::string>());
+}
+} // namespace
+
+json Service::create_password_entry(const json& params) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    if (!params.is_object()) invalid("请求参数必须为 JSON 对象");
+    std::string name = password_text_field(params, "name", "", 120, false);
+    std::string account = password_text_field(params, "account", "", 200, false);
+    std::string url = password_text_field(params, "url", "", 500, false);
+    std::string category = password_text_field(params, "category", "", 60, false);
+    std::string notes = password_text_field(params, "notes", "", 4000, true);
+    const std::string auth_policy = password_auth_policy_arg(params, "deny");
+    validate_password_entry(name, account, url, category, notes);
+    std::optional<int64_t> group_id;
+    if (params.contains("group_id") && !params["group_id"].is_null()) {
+        auto gid = optional_int(params, "group_id");
+        if (!gid || *gid <= 0) invalid("group_id 必须为正整数");
+        load_password_group(*gid);
+        group_id = *gid;
+    }
+    if (!params.contains("password") || params["password"].is_null()) invalid("缺少字符串参数 password");
+    if (!params["password"].is_string()) invalid("参数 password 必须为字符串");
+    std::string password = params["password"].get<std::string>();
+    validate_password_value(password);
+    const int64_t now = now_ts();
+    std::string sealed = db_encrypt_text(password, false);
+    crypto::secure_zero(password);
+    Statement st(db_->raw(),
+                 "INSERT INTO password_entries(name, account, password_enc, url, category, group_id, notes, auth_policy, created_at, updated_at) "
+                 "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)");
+    st.bind(1, db_encrypt_text(name, false))
+        .bind(2, db_encrypt_text(account, false))
+        .bind(3, sealed)
+        .bind(4, db_encrypt_text(url, false))
+        .bind(5, db_encrypt_text(category, false));
+    if (group_id) st.bind(6, *group_id);
+    else st.bind_null(6);
+    st.bind(7, db_encrypt_text(notes, false)).bind(8, auth_policy).bind(9, now).bind(10, now);
+    st.exec();
+    const int64_t id = sqlite3_last_insert_rowid(db_->raw());
+    std::string detail = "新增账号密码「" + name + "」";
+    if (group_id) detail += "，分组「" + load_password_group(*group_id).name + "」";
+    else if (!category.empty()) detail += "，分类「" + category + "」";
+    audit("password.create", "password", id, name, detail);
+    json out;
+    out["entry"] = password_entry_full_json(load_password_entry(id));
+    return out;
+}
+
+json Service::update_password_entry(int64_t id, const json& params) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    if (!params.is_object()) invalid("请求参数必须为 JSON 对象");
+    PasswordEntryRow current = load_password_entry(id);
+    std::string name = password_text_field(params, "name", current.name, 120, false);
+    std::string account = password_text_field(params, "account", current.account, 200, false);
+    std::string url = password_text_field(params, "url", current.url, 500, false);
+    std::string category = password_text_field(params, "category", current.category, 60, false);
+    std::string notes = password_text_field(params, "notes", current.notes, 4000, true);
+    const std::string auth_policy = password_auth_policy_arg(params, current.auth_policy);
+    validate_password_entry(name, account, url, category, notes);
+    std::optional<int64_t> group_id = current.group_id;
+    if (params.contains("group_id")) {
+        if (params["group_id"].is_null()) {
+            group_id.reset();
+        } else {
+            auto gid = optional_int(params, "group_id");
+            if (!gid || *gid <= 0) invalid("group_id 必须为正整数");
+            load_password_group(*gid);
+            group_id = *gid;
+        }
+    }
+    std::string sealed = current.password_enc;
+    bool password_changed = false;
+    if (params.contains("password") && !params["password"].is_null()) {
+        if (!params["password"].is_string()) invalid("参数 password 必须为字符串");
+        std::string password = params["password"].get<std::string>();
+        if (!password.empty()) {
+            validate_password_value(password);
+            sealed = db_encrypt_text(password, false);
+            password_changed = true;
+        }
+        crypto::secure_zero(password);
+    }
+    const int64_t now = now_ts();
+    Statement st(db_->raw(),
+                 "UPDATE password_entries SET name=?1, account=?2, password_enc=?3, url=?4, category=?5, "
+                 "group_id=?6, notes=?7, auth_policy=?8, updated_at=?9 WHERE id=?10");
+    st.bind(1, db_encrypt_text(name, false))
+        .bind(2, db_encrypt_text(account, false))
+        .bind(3, sealed)
+        .bind(4, db_encrypt_text(url, false))
+        .bind(5, db_encrypt_text(category, false));
+    if (group_id) st.bind(6, *group_id);
+    else st.bind_null(6);
+    st.bind(7, db_encrypt_text(notes, false)).bind(8, auth_policy).bind(9, now).bind(10, id);
+    st.exec();
+    std::vector<std::string> changes;
+    if (name != current.name) changes.push_back("名称");
+    if (account != current.account) changes.push_back("账号");
+    if (url != current.url) changes.push_back("地址");
+    if (category != current.category) changes.push_back("分类");
+    if (group_id != current.group_id) changes.push_back("分组");
+    if (notes != current.notes) changes.push_back("备注");
+    if (auth_policy != current.auth_policy) changes.push_back("授权策略");
+    if (password_changed) changes.push_back("密码");
+    std::string detail = "更新账号密码「" + name + "」";
+    if (!changes.empty()) {
+        detail += "（";
+        for (size_t i = 0; i < changes.size(); ++i) {
+            if (i > 0) detail += "、";
+            detail += changes[i];
+        }
+        detail += "）";
+    }
+    audit("password.update", "password", id, name, detail);
+    json out;
+    out["entry"] = password_entry_full_json(load_password_entry(id));
+    return out;
+}
+
+json Service::delete_password_entry(int64_t id) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    PasswordEntryRow entry = load_password_entry(id);
+    Statement st(db_->raw(), "DELETE FROM password_entries WHERE id = ?1");
+    st.bind(1, id);
+    st.exec();
+    {
+        Statement del_events(db_->raw(), "DELETE FROM password_access_events WHERE entry_id = ?1");
+        del_events.bind(1, id);
+        del_events.exec();
+    }
+    audit("password.delete", "password", id, entry.name, "删除账号密码「" + entry.name + "」");
+    return {{"deleted", true}, {"id", id}};
+}
+
+json Service::reveal_password_entry(int64_t id, const std::string& master_password) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    PasswordEntryRow entry = load_password_entry(id);
+    if (entry.password_enc.empty()) throw Error("password_not_stored", "该账号未保存密码", 404);
+    if (master_password.empty()) {
+        throw Error("reauth_required", "查看账号密码需要再次输入主密码确认", 401);
+    }
+    auto verifier = db_->get_meta("vault_verifier");
+    if (!verifier) throw Error("vault_corrupt", "保险库元数据不完整", 500);
+    wait_unlock_backoff(*db_);
+    const VaultKdfMeta kdf = read_vault_kdf_meta(*db_, options_.kdf_iterations);
+    crypto::Key256 key = derive_vault_key(master_password, kdf);
+    bool ok = verify_vault_verifier(*verifier, key);
+    crypto::secure_zero(key.data(), key.size());
+    if (!ok) {
+        record_failed_unlock(*db_);
+        throw Error("bad_password", "主密码错误，二次确权失败", 401);
+    }
+    clear_unlock_failures(*db_);
+
+    std::string plain = db_decrypt_text(entry.password_enc);
+    audit("password.revealed", "password", id, entry.name, "二次确权后查看账号密码「" + entry.name + "」");
+    json out;
+    out["id"] = id;
+    out["password"] = plain;
+    crypto::secure_zero(plain);
+    return out;
+}
+
+json Service::get_password_entry_secret_for_mcp(int64_t id) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    PasswordEntryRow entry = load_password_entry(id);
+    if (entry.auth_policy == "deny") {
+        throw Error("policy_denied", "密码箱条目的授权策略为「禁止」，已拒绝 MCP 获取", 403);
+    }
+    if (entry.password_enc.empty()) throw Error("password_not_stored", "该账号未保存密码", 404);
+    std::string plain = db_decrypt_text(entry.password_enc);
+    json out;
+    out["id"] = entry.id;
+    out["name"] = entry.name;
+    out["account"] = entry.account;
+    out["url"] = entry.url;
+    out["password"] = plain;
+    out["retrieved_at"] = now_ts();
+    if (entry.group_id) {
+        try {
+            PasswordGroupRow g = load_password_group(*entry.group_id);
+            out["group"] = {{"id", g.id}, {"name", g.name}};
+        } catch (...) {
+            out["group"] = nullptr;
+        }
+    } else {
+        out["group"] = nullptr;
+    }
+    crypto::secure_zero(plain);
+    return out;
+}
+
+std::string Service::password_entry_auth_policy(int64_t id) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    Statement st(db_->raw(), "SELECT auth_policy FROM password_entries WHERE id = ?1");
+    st.bind(1, id);
+    if (!st.step()) throw Error("not_found", "账号密码条目不存在", 404);
+    const std::string value = st.text(0);
+    return (value == "allow" || value == "approve") ? value : "deny";
+}
+
+void Service::record_password_access_event(int64_t entry_id, const std::string& event, const std::string& risk_level) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (!unlocked_) return;
+    static const std::set<std::string> allowed_events = {
+        "requested", "approved", "denied", "policy_denied", "expired", "retrieved"};
+    if (allowed_events.count(event) == 0) return;
+    const std::string risk = (risk_level == "low" || risk_level == "high" || risk_level == "none") ? risk_level : "high";
+    Statement st(db_->raw(),
+                 "INSERT INTO password_access_events(entry_id, ts, event, risk_level, source) VALUES(?1, ?2, ?3, ?4, 'mcp')");
+    st.bind(1, entry_id).bind(2, now_ts()).bind(3, event).bind(4, risk);
+    st.exec();
+}
+
+json Service::list_password_access_events(int64_t entry_id, int limit) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    require_unlocked();
+    enforce_lifecycle();
+    load_password_entry(entry_id);
+    const int bounded = std::max(1, std::min(limit, 500));
+    json events = json::array();
+    Statement st(db_->raw(),
+                 "SELECT id, ts, event, risk_level, source FROM password_access_events "
+                 "WHERE entry_id = ?1 ORDER BY ts DESC, id DESC LIMIT ?2");
+    st.bind(1, entry_id).bind(2, bounded);
+    while (st.step()) {
+        events.push_back({{"id", st.integer(0)},
+                          {"ts", st.integer(1)},
+                          {"event", st.text(2)},
+                          {"risk_level", st.text(3)},
+                          {"source", st.text(4)}});
+    }
+    return {{"entry_id", entry_id}, {"events", events}};
+}
+} // namespace keybox

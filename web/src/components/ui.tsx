@@ -221,24 +221,149 @@ export function PasswordInput({
 }
 
 interface FieldProps {
-  label: string;
+  label: ReactNode;
   hint?: ReactNode;
   error?: ReactNode;
+  help?: ReactNode;
   children: ReactNode;
   optional?: boolean;
   className?: string;
 }
 
-export function Field({ label, hint, error, children, optional, className }: FieldProps) {
+export function Field({ label, hint, error, help, children, optional, className }: FieldProps) {
   return (
     <label className={cx('field', className)}>
       <span className="field-label">
-        {label}
-        {optional && <span className="field-optional">可选</span>}
+        <span className="field-label-text">
+          {label}
+          {optional && <span className="field-optional">可选</span>}
+        </span>
+        {help && <HelpTip label={typeof label === 'string' ? `关于${label}` : '字段说明'}>{help}</HelpTip>}
       </span>
       {children}
       {error ? <span className="field-error">{error}</span> : hint ? <span className="field-hint">{hint}</span> : null}
     </label>
+  );
+}
+
+interface HelpTipProps {
+  children: ReactNode;
+  label?: string;
+  className?: string;
+}
+
+export function HelpTip({ children, label = '查看说明', className }: HelpTipProps) {
+  const [open, setOpen] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [pos, setPos] = useState<{ left: number; width: number; top?: number; bottom?: number }>({ left: 0, width: 320 });
+  const wrapRef = useRef<HTMLSpanElement | null>(null);
+  const popRef = useRef<HTMLSpanElement | null>(null);
+  const hideTimer = useRef<number | null>(null);
+  const visible = open || hovered;
+
+  const place = useCallback(() => {
+    const rect = wrapRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const width = Math.min(340, window.innerWidth - 16);
+    const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
+    const above = rect.bottom + 220 > window.innerHeight && rect.top > window.innerHeight / 2;
+    setPos(above ? { left, width, bottom: window.innerHeight - rect.top + 5 } : { left, width, top: rect.bottom + 5 });
+  }, []);
+
+  const cancelHide = useCallback(() => {
+    if (hideTimer.current !== null) {
+      window.clearTimeout(hideTimer.current);
+      hideTimer.current = null;
+    }
+  }, []);
+
+  const scheduleHide = useCallback(() => {
+    cancelHide();
+    hideTimer.current = window.setTimeout(() => {
+      hideTimer.current = null;
+      setHovered(false);
+    }, 140);
+  }, [cancelHide]);
+
+  useEffect(() => () => cancelHide(), [cancelHide]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (wrapRef.current?.contains(target) || popRef.current?.contains(target)) return;
+      setOpen(false);
+      setHovered(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpen(false);
+        setHovered(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!visible) return;
+    place();
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [visible, place]);
+
+  return (
+    <span
+      ref={wrapRef}
+      className={cx('help-tip', visible && 'is-open', className)}
+      onMouseEnter={() => {
+        cancelHide();
+        place();
+        setHovered(true);
+      }}
+      onMouseLeave={scheduleHide}
+    >
+      <button
+        type="button"
+        className="help-tip-btn"
+        aria-label={label}
+        aria-expanded={open}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          place();
+          setOpen((v) => !v);
+        }}
+        onMouseDown={(e) => e.preventDefault()}
+      >
+        ?
+      </button>
+      {visible &&
+        createPortal(
+          <span
+            ref={popRef}
+            className="help-tip-popover"
+            role="tooltip"
+            style={{ left: pos.left, width: pos.width, top: pos.top, bottom: pos.bottom }}
+            onMouseEnter={() => {
+              cancelHide();
+              setHovered(true);
+            }}
+            onMouseLeave={scheduleHide}
+          >
+            <span className="help-tip-card">{children}</span>
+          </span>,
+          document.body,
+        )}
+    </span>
   );
 }
 
@@ -278,10 +403,11 @@ interface ToggleProps {
   onChange: (checked: boolean) => void;
   label?: ReactNode;
   description?: ReactNode;
+  help?: ReactNode;
   disabled?: boolean;
 }
 
-export function Toggle({ checked, onChange, label, description, disabled }: ToggleProps) {
+export function Toggle({ checked, onChange, label, description, help, disabled }: ToggleProps) {
   const flip = () => {
     if (!disabled) onChange(!checked);
   };
@@ -304,6 +430,7 @@ export function Toggle({ checked, onChange, label, description, disabled }: Togg
           {description && <span className="toggle-desc">{description}</span>}
         </span>
       )}
+      {help && <HelpTip label="查看开关说明">{help}</HelpTip>}
     </div>
   );
 }

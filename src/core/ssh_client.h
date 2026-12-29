@@ -9,7 +9,7 @@
 #include <memory>
 #include <string>
 
-namespace km::sshclient {
+namespace keybox::sshclient {
 
 // Result of appending a public key to a remote ~/.ssh/authorized_keys.
 struct AuthorizedKeyDeployResult {
@@ -19,8 +19,8 @@ struct AuthorizedKeyDeployResult {
 };
 
 // Connects with the supplied credentials (password or key), verifies the host key against
-// known_hosts (TOFU) and appends public_key to the remote ~/.ssh/authorized_keys via SFTP.
-AuthorizedKeyDeployResult deploy_authorized_key(const std::string& ssh_dir, const HostCredentials& creds,
+// Keybox's known_hosts database (TOFU) and appends public_key to the remote ~/.ssh/authorized_keys via SFTP.
+AuthorizedKeyDeployResult deploy_authorized_key(Service& service, const HostCredentials& creds,
                                                 const std::string& public_key, const std::string& key_label);
 
 // Sink used by the HTTP layer to stream SSE events without coupling core to httplib.
@@ -44,6 +44,11 @@ public:
     bool cancel_connect(const std::string& connect_id);
     nlohmann::json list_sessions();
     nlohmann::json get_session(const std::string& id);
+    // Pending host-key confirmation requests (backend blocks the connection until the user approves/denies).
+    nlohmann::json list_host_key_requests();
+    nlohmann::json approve_host_key_request(const std::string& id);
+    nlohmann::json deny_host_key_request(const std::string& id);
+    void cancel_pending_host_keys();
     void close_session(const std::string& id);
     uint64_t open_stream(const std::string& id);
     // Writes the next batch of SSE events; returns false when the HTTP connection should be dropped.
@@ -97,4 +102,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace km::sshclient
+} // namespace keybox::sshclient

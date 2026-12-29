@@ -1,0 +1,73 @@
+name: Bug report
+description: Report a Keybox malfunction or crash
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a problem. Please search existing issues first and check whether this is already covered by the known limitations in `docs/limitations.md`.
+        **Do not paste real private keys, key passphrases, login passwords, kubeconfig tokens, MCP tokens, or requester fingerprints into issues.**
+  - type: textarea
+    id: description
+    attributes:
+      label: Problem description
+      description: Briefly describe what went wrong.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Provide minimal reproduction steps.
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should have happened instead?
+  - type: input
+    id: version
+    attributes:
+      label: Keybox version
+      description: Output of `./build/keybox --version` or the version shown in the app.
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Linux
+        - Windows
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: os_version
+    attributes:
+      label: OS version and architecture
+      placeholder: "macOS 15.2 arm64"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Paste redacted terminal output, browser console errors, or UI screenshots.
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Confirmations
+      options:
+        - label: I searched existing issues and found no duplicate
+          required: true
+        - label: I removed keys, passwords, tokens, and other secrets from logs and screenshots
+          required: true

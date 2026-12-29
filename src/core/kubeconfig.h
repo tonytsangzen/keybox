@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace km::kubeconfig {
+namespace keybox::kubeconfig {
 
 struct ContextSummary {
     std::string name;
@@ -42,4 +42,4 @@ Document parse_document(const std::string& content);
 // Serializes an edited JSON tree back to YAML or JSON kubeconfig text.
 std::string serialize_document(const nlohmann::json& data, bool as_json);
 
-} // namespace km::kubeconfig
+} // namespace keybox::kubeconfig

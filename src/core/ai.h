@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace km {
+namespace keybox {
 
 struct AiConfig {
     bool enabled = false;
@@ -33,6 +33,9 @@ struct AiChatResult {
     std::vector<AiToolCall> tool_calls;
 };
 
+// Allows HTTPS, and plaintext HTTP only for explicit loopback endpoints.
+bool ai_base_url_allowed(const std::string& base_url);
+
 // Minimal OpenAI-compatible Chat Completions client (POST <base_url>/chat/completions).
 class AiClient {
 public:
@@ -40,4 +43,4 @@ public:
                              const nlohmann::json& messages, const nlohmann::json& tools = nlohmann::json());
 };
 
-} // namespace km
+} // namespace keybox

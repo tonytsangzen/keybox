@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Bot,
   Boxes,
+  Globe,
   KeyRound,
   KeySquare,
   LayoutDashboard,
   Lock,
+  LockKeyhole,
   Network,
   Plug,
   RefreshCw,
@@ -18,16 +19,17 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { api, ApiError, hasToken, initToken } from './api';
-import type { AuditEntry, HostGroup, HostInfo, KeyInfo, Page, ScanResult, SshHostScan, Status } from './types';
+import type { AuditEntry, HostGroup, HostInfo, KeyInfo, Page, ProxyInfo, ScanResult, SshHostScan, Status } from './types';
 import { LockScreen } from './pages/LockScreen';
 import { UiLockScreen } from './pages/UiLockScreen';
 import { Dashboard } from './pages/Dashboard';
 import { KeysPage } from './pages/KeysPage';
 import { HostsPage } from './pages/HostsPage';
+import { ProxiesPage } from './pages/ProxiesPage';
 import { PortForwardsPage } from './pages/PortForwardsPage';
 import { KubernetesPage } from './pages/KubernetesPage';
 import { McpPage } from './pages/McpPage';
-import { AiPage } from './pages/AiPage';
+import { PasswordsPage } from './pages/PasswordsPage';
 import { TerminalPage } from './pages/TerminalPage';
 import { AuditPage } from './pages/AuditPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -36,6 +38,8 @@ import { HostImportModal } from './components/HostImportModal';
 import { DeployKeyModal } from './components/DeployKeyModal';
 import { McpApprovalGate } from './components/McpApprovalGate';
 import { HostMergeGate } from './components/HostMergeGate';
+import { SshTakeoverGate } from './components/SshTakeoverGate';
+import { SshHostKeyGate } from './components/SshHostKeyGate';
 import { SshKeyImportModal } from './components/SshKeyImportModal';
 import {
   CreateKeyModal,
@@ -53,11 +57,12 @@ const NAV: { id: Page; label: string; eyebrow: string; title: string; icon: Luci
   { id: 'dashboard', label: '总览', eyebrow: 'OVERVIEW', title: '工作台', icon: LayoutDashboard },
   { id: 'keys', label: '密钥', eyebrow: 'KEY VAULT', title: '密钥', icon: KeyRound },
   { id: 'hosts', label: '远程主机', eyebrow: 'REMOTE HOSTS', title: '远程主机', icon: Server },
+  { id: 'passwords', label: '密码箱', eyebrow: 'PASSWORD VAULT', title: '账号密码保管箱', icon: LockKeyhole },
+  { id: 'proxies', label: '代理设置', eyebrow: 'PROXY SERVERS', title: '代理设置', icon: Globe },
   { id: 'kubernetes', label: 'Kubernetes', eyebrow: 'KUBERNETES CLUSTERS', title: 'Kubernetes 集群', icon: Boxes },
   { id: 'forwards', label: '端口映射', eyebrow: 'SSH PORT FORWARDING', title: 'SSH 端口映射', icon: Network },
   { id: 'terminal', label: 'SSH 终端', eyebrow: 'BUILT-IN SSH', title: 'SSH 终端', icon: SquareTerminal },
   { id: 'mcp', label: 'MCP 接口', eyebrow: 'AGENT ACCESS', title: 'MCP 接口', icon: Plug },
-  { id: 'ai', label: '大模型', eyebrow: 'AI SETTINGS', title: '大模型配置', icon: Bot },
   { id: 'audit', label: '活动日志', eyebrow: 'ACTIVITY', title: '活动日志', icon: ScrollText },
   { id: 'settings', label: '设置', eyebrow: 'SETTINGS', title: '设置', icon: Settings },
 ];
@@ -69,7 +74,7 @@ function BootScreen({ error, onRetry }: { error: string; onRetry: () => void }) 
         <span className="brand-mark brand-mark-lg">
           <KeyRound size={22} strokeWidth={2.2} />
         </span>
-        <div className="boot-title">Keymaker</div>
+        <div className="boot-title">Keybox</div>
         {error ? (
           <>
             <div className="boot-error">{error}</div>
@@ -96,7 +101,7 @@ function TokenMissing() {
         </span>
         <div className="boot-title">需要访问令牌</div>
         <div className="boot-error">
-          请通过 Keymaker 启动的桌面窗口访问，或使用启动日志中带 <code>?token=…</code> 的完整地址打开页面。
+          请通过 Keybox 启动的桌面窗口访问，或使用启动日志中带 <code>?token=…</code> 的完整地址打开页面。
         </div>
       </div>
     </div>
@@ -276,7 +281,7 @@ function AutoLockModal({
         title: st.auto_lock_seconds > 0 ? '自动锁定设置已保存' : '自动锁定已关闭',
         message:
           st.auto_lock_seconds > 0
-            ? `无操作 ${Math.round(st.auto_lock_seconds / 60) || 1} 分钟后自动锁定主界面（已授权的 MCP 调用不受影响）`
+            ? `无操作 ${Math.round(st.auto_lock_seconds / 60) || 1} 分钟后自动锁定主界面（已授权与自动审批的 MCP 调用保持运行；需人工确认的新授权解锁后处理）`
             : '主界面不会自动锁定',
       });
       onClose();
@@ -291,7 +296,7 @@ function AutoLockModal({
     <Modal
       open={open}
       title="自动锁定与解锁"
-      subtitle="无操作达到设定时间后自动锁定主界面；已授权的 MCP 调用不受界面锁定影响，会继续在后台运行。"
+      subtitle="无操作达到设定时间后自动锁定主界面；已授权的 MCP 调用继续在后台运行，但新的 MCP 授权请求需解锁后才能处理。"
       icon={<Timer size={20} />}
       onClose={onClose}
       width={500}
@@ -313,7 +318,7 @@ function AutoLockModal({
       }
     >
       <div className="form-sections">
-        <Field label="无操作后自动锁定主界面" hint="锁定主界面会隐藏全部界面内容，但保险库保持解锁、已授权的 MCP 客户端调用继续有效。">
+        <Field label="无操作后自动锁定主界面" hint="锁定主界面会隐藏全部界面内容，但保险库保持解锁、已授权的 MCP 客户端调用与命中安全策略/自动授权规则的自动审批继续有效；锁定期间不弹人工授权窗口，需人工确认的请求保留在待处理队列，解锁后处理。">
           <select className="input" value={mode} onChange={(e) => { setMode(e.target.value); if (error) setError(''); }} disabled={busy !== null} aria-label="自动锁定时间">
             <option value="0">关闭自动锁定</option>
             {PRESETS.map((p) => (
@@ -340,7 +345,7 @@ function AutoLockModal({
           </Field>
         )}
         <Alert kind="info">
-          锁定主界面后，可以使用主密码解锁；在支持 Touch ID 的 macOS 设备上也可以直接使用指纹解锁。若需要清除密钥并撤销 MCP 授权，请在锁屏上选择「完全锁定保险库」。
+          锁定主界面后，可以使用主密码解锁；在支持 Touch ID 的 macOS 设备上也可以直接使用指纹解锁。锁屏期间自动审批（安全策略「允许」与请求者指纹自动授权规则）继续生效；需要人工确认的 MCP 授权请求只显示待处理提示，不弹出授权窗口，解锁后再处理。若需要清除密钥并撤销 MCP 授权，请在锁屏上选择「完全锁定保险库」。
         </Alert>
         {error && <Alert kind="error">{error}</Alert>}
       </div>
@@ -356,6 +361,7 @@ export function App() {
   const [keys, setKeys] = useState<KeyInfo[]>([]);
   const [hosts, setHosts] = useState<HostInfo[]>([]);
   const [hostGroups, setHostGroups] = useState<HostGroup[]>([]);
+  const [proxies, setProxies] = useState<ProxyInfo[]>([]);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [scan, setScan] = useState<ScanResult | null>(null);
   const [hostScan, setHostScan] = useState<SshHostScan | null>(null);
@@ -376,7 +382,8 @@ export function App() {
   const [deployTarget, setDeployTarget] = useState<{ keyId?: number; hostId?: number } | null>(null);
   const [forwardPresetHostId, setForwardPresetHostId] = useState<number | null>(null);
   const [mcpPending, setMcpPending] = useState(0);
-  const [terminalOpenRequest, setTerminalOpenRequest] = useState<{ hostId: number; nonce: number } | null>(null);
+  const [sshTakeoverPending, setSshTakeoverPending] = useState(0);
+  const [terminalOpenRequest, setTerminalOpenRequest] = useState<{ hostId: number; address?: string; nonce: number } | null>(null);
   const [podOpenRequest, setPodOpenRequest] = useState<{ clusterId: number; namespace: string; pod: string; container: string; nonce: number } | null>(null);
 
   const offsetRef = useRef(0);
@@ -391,6 +398,7 @@ export function App() {
     setKeys([]);
     setHosts([]);
     setHostGroups([]);
+    setProxies([]);
     setAudit([]);
     setScan(null);
     setHostScan(null);
@@ -410,6 +418,7 @@ export function App() {
     setTerminalOpenRequest(null);
     setPodOpenRequest(null);
     setMcpPending(0);
+    setSshTakeoverPending(0);
   }, []);
 
   const refresh = useCallback((): Promise<void> => {
@@ -419,16 +428,18 @@ export function App() {
         setStatus(st);
         applyServerNow(st.now);
         if (st.unlocked && !st.ui_locked) {
-          const [k, h, a, s, hs] = await Promise.all([
+          const [k, h, a, s, hs, px] = await Promise.all([
             api.listKeys(),
             api.listHosts(),
             api.listAudit(150),
             api.scanSsh(),
             api.scanSshHosts(),
+            api.listProxies(),
           ]);
           setKeys(k.keys);
           setHosts(h.hosts);
           setHostGroups(h.groups ?? []);
+          setProxies(px.proxies);
           setAudit(a.entries);
           setScan(s);
           setHostScan(hs);
@@ -467,12 +478,17 @@ export function App() {
     return () => window.clearInterval(id);
   }, []);
 
+  const visibleMcpPending = status?.ui_locked ? (status.mcp_pending_requests ?? 0) : mcpPending;
+  const visibleSshTakeoverPending = status?.ui_locked ? 0 : sshTakeoverPending;
+
   useEffect(() => {
-    document.title = mcpPending > 0 ? `(${mcpPending}) MCP 授权待处理 - Keymaker` : 'Keymaker';
+    if (visibleMcpPending > 0) document.title = `(${visibleMcpPending}) MCP 授权待处理 - Keybox`;
+    else if (visibleSshTakeoverPending > 0) document.title = `(${visibleSshTakeoverPending}) 系统 ssh 接管待确认 - Keybox`;
+    else document.title = 'Keybox';
     return () => {
-      document.title = 'Keymaker';
+      document.title = 'Keybox';
     };
-  }, [mcpPending]);
+  }, [visibleMcpPending, visibleSshTakeoverPending]);
 
   const handleLock = async () => {
     try {
@@ -548,15 +564,17 @@ export function App() {
   if (!status.unlocked) return <LockScreen status={status} onAuthed={(st) => void handleAuthed(st)} />;
   if (status.ui_locked) {
     return (
-      <UiLockScreen
-        status={status}
-        onUnlocked={(st) => void handleAuthed(st)}
-        onVaultLocked={(st) => {
-          setStatus(st);
-          clearSensitiveView();
-          toast({ kind: 'info', title: '保险库已锁定', message: '密钥与口令已从内存中清除，MCP 授权已全部撤销' });
-        }}
-      />
+      <>
+        <UiLockScreen
+          status={status}
+          onUnlocked={(st) => void handleAuthed(st)}
+          onVaultLocked={(st) => {
+            setStatus(st);
+            clearSensitiveView();
+            toast({ kind: 'info', title: '保险库已锁定', message: '密钥与口令已从内存中清除，MCP 授权已全部撤销' });
+          }}
+        />
+      </>
     );
   }
 
@@ -579,7 +597,7 @@ export function App() {
             <KeyRound size={20} strokeWidth={2.2} />
           </span>
           <div>
-            <div className="brand-name">KEYMAKER</div>
+            <div className="brand-name">KEYBOX</div>
             <div className="brand-sub">SSH KEY WORKBENCH</div>
           </div>
         </div>
@@ -647,13 +665,13 @@ export function App() {
             </button>
           </div>
         </div>
-        <div className="sidebar-foot">Keymaker v{status.version}</div>
+        <div className="sidebar-foot">Keybox v{status.version}</div>
       </aside>
 
       <main className="main">
         <header className="topbar">
           <div className="topbar-title">
-            <div className="topbar-eyebrow">KEYMAKER / {nav.eyebrow}</div>
+            <div className="topbar-eyebrow">KEYBOX / {nav.eyebrow}</div>
             <h1>{nav.title}</h1>
           </div>
           <div className="topbar-right">
@@ -665,6 +683,16 @@ export function App() {
                 onClick={() => setPage('mcp')}
               >
                 <Plug size={13} /> MCP 授权待处理 {mcpPending}
+              </button>
+            )}
+            {visibleSshTakeoverPending > 0 && (
+              <button
+                type="button"
+                className="vault-chip mcp-pending-chip"
+                title="系统 ssh 正在请求接管主机，请在弹窗中允许或拒绝"
+                onClick={() => setPage('settings')}
+              >
+                <SquareTerminal size={13} /> 系统 ssh 接管待确认 {visibleSshTakeoverPending}
               </button>
             )}
             <span className="vault-chip">
@@ -695,6 +723,7 @@ export function App() {
             <HostsPage
               hosts={hosts}
               groups={hostGroups}
+              proxies={proxies}
               keys={keys}
               now={now}
               onRefresh={refresh}
@@ -708,8 +737,12 @@ export function App() {
                 setCreateMode('standard');
               }}
               onDeployKey={(host) => setDeployTarget({ hostId: host.id })}
-              onConnectInTerminal={(host) => {
-                setTerminalOpenRequest((prev) => ({ hostId: host.id, nonce: (prev?.nonce ?? 0) + 1 }));
+              onConnectInTerminal={(host, address) => {
+                setTerminalOpenRequest((prev) => ({
+                  hostId: host.id,
+                  ...(address ? { address } : {}),
+                  nonce: (prev?.nonce ?? 0) + 1,
+                }));
                 setPage('terminal');
               }}
               onPortForward={(host) => {
@@ -718,6 +751,7 @@ export function App() {
               }}
             />
           )}
+          {page === 'proxies' && <ProxiesPage proxies={proxies} onRefresh={refresh} />}
           {page === 'kubernetes' && (
             <KubernetesPage
               hosts={hosts}
@@ -737,6 +771,7 @@ export function App() {
               }}
             />
           )}
+          {page === 'passwords' && <PasswordsPage />}
           {page === 'forwards' && (
             <PortForwardsPage
               hosts={hosts}
@@ -747,7 +782,6 @@ export function App() {
             />
           )}
           {page === 'mcp' && <McpPage now={now} onRefresh={refresh} />}
-          {page === 'ai' && <AiPage />}
           {page === 'audit' && <AuditPage entries={audit} now={now} />}
           {page === 'settings' && (
             <SettingsPage
@@ -755,6 +789,7 @@ export function App() {
               kubeDir={status.kube_dir}
               keyCount={keys.length}
               hostCount={hosts.length}
+              hosts={hosts}
               onOpenHostImport={() => {
                 setHostImportGroupId(null);
                 setHostImportOpen(true);
@@ -766,12 +801,12 @@ export function App() {
               }}
               onOpenAutoLock={() => setAutoLockOpen(true)}
               onOpenMasterPassword={() => setMasterOpen(true)}
-              onGoAi={() => setPage('ai')}
+              onRefresh={refresh}
             />
           )}
         </div>
         <div className="terminal-page-host" style={{ display: page === 'terminal' ? 'flex' : 'none' }}>
-          <TerminalPage hosts={hosts} onGoHosts={() => setPage('hosts')} onGoAi={() => setPage('ai')} openRequest={terminalOpenRequest} openPodRequest={podOpenRequest} />
+          <TerminalPage hosts={hosts} onGoHosts={() => setPage('hosts')} onOpenSettings={() => setPage('settings')} openRequest={terminalOpenRequest} openPodRequest={podOpenRequest} />
         </div>
       </main>
 
@@ -839,6 +874,8 @@ export function App() {
       />
 
       <McpApprovalGate unlocked={status.unlocked && !status.ui_locked} onChanged={() => void refresh()} onPendingChange={setMcpPending} />
+      <SshHostKeyGate unlocked={status.unlocked && !status.ui_locked} onChanged={() => void refresh()} />
+      <SshTakeoverGate unlocked={status.unlocked && !status.ui_locked} onChanged={() => void refresh()} onPendingChange={setSshTakeoverPending} />
       <HostMergeGate unlocked={status.unlocked && !status.ui_locked} onChanged={() => void refresh()} />
 
       <SshKeyImportModal

@@ -1,5 +1,5 @@
-export const REMOTE_MIME = 'application/x-keymaker-remote';
-export const LOCAL_MIME = 'application/x-keymaker-local';
+export const REMOTE_MIME = 'application/x-keybox-remote';
+export const LOCAL_MIME = 'application/x-keybox-local';
 
 export interface DroppedFile {
   file: File;

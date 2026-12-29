@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Clock, Plug, ShieldAlert, ShieldCheck, TriangleAlert } from 'lucide-react';
 import { api, ApiError } from '../api';
 import type { McpAuthRequest } from '../types';
-import { Alert, Modal, Segmented, Spinner, useToast } from './ui';
+import { HelpTip, Modal, Segmented, Spinner, useToast } from './ui';
 import { McpCommandList, McpRiskPanel, McpRiskTag, mcpTtlOptions } from './McpCommands';
 import { AiReviewPanel, AiReviewTag } from './AiReviewPanel';
 import { formatTtl } from '../lib/format';
@@ -75,8 +75,8 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
     const onExternalChange = () => {
       void poll();
     };
-    window.addEventListener('keymaker:mcp-changed', onExternalChange);
-    return () => window.removeEventListener('keymaker:mcp-changed', onExternalChange);
+    window.addEventListener('keybox:mcp-changed', onExternalChange);
+    return () => window.removeEventListener('keybox:mcp-changed', onExternalChange);
   }, [poll]);
 
   useEffect(() => {
@@ -126,7 +126,7 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
       for (const id of ids) next.add(id);
       return next;
     });
-    window.dispatchEvent(new Event('keymaker:mcp-changed'));
+    window.dispatchEvent(new Event('keybox:mcp-changed'));
     toast({
       kind: 'info',
       title: '已收起授权窗口，请求仍待处理',
@@ -157,7 +157,7 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
       });
       const count = res.grant.commands?.length ?? target.commands.length;
       const autoNote = res.auto_rule
-        ? `；已在 ${formatTtl(res.auto_rule.expires_at - res.auto_rule.created_at)} 内按过滤器自动授权同一请求者指纹的后续申请（低风险=${autoLowRisk ? '允许' : '拒绝'}，高风险=${autoHighRisk ? '允许' : '拒绝'}）`
+        ? `；已在 ${formatTtl(res.auto_rule.expires_at - res.auto_rule.created_at)} 内按审批等级自动授权同一请求者同设备的后续申请（无风险只读=始终自动批准，低风险=${autoLowRisk ? '自动批准' : '人工'}，高风险=${autoHighRisk ? '自动批准' : '人工'}）`
         : '';
       const queuedNote = res.auto_approved_queued ? `；同指纹排队请求按最新规则自动批准 ${res.auto_approved_queued} 条` : '';
       toast({
@@ -166,12 +166,12 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
         message: `${res.grant.client_name} 获批 ${count} 条命令，令牌有效期 ${formatTtl(ttlSeconds)}${autoNote}${queuedNote}`,
       });
       onChanged?.();
-      window.dispatchEvent(new Event('keymaker:mcp-changed'));
+      window.dispatchEvent(new Event('keybox:mcp-changed'));
       await poll(true);
     } catch (e) {
       handledRef.current.delete(target.id);
       toast({ kind: 'error', title: '授权失败', message: errorText(e, '请重试') });
-      window.dispatchEvent(new Event('keymaker:mcp-changed'));
+      window.dispatchEvent(new Event('keybox:mcp-changed'));
       await poll(true);
     } finally {
       busyRef.current = null;
@@ -191,12 +191,12 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
       await api.denyMcpRequest(target.id);
       toast({ kind: 'info', title: '已拒绝 MCP 授权请求', message: `${target.client_name} 未获得任何访问权限` });
       onChanged?.();
-      window.dispatchEvent(new Event('keymaker:mcp-changed'));
+      window.dispatchEvent(new Event('keybox:mcp-changed'));
       await poll(true);
     } catch (e) {
       handledRef.current.delete(target.id);
       toast({ kind: 'error', title: '拒绝失败', message: errorText(e, '请重试') });
-      window.dispatchEvent(new Event('keymaker:mcp-changed'));
+      window.dispatchEvent(new Event('keybox:mcp-changed'));
       await poll(true);
     } finally {
       busyRef.current = null;
@@ -213,13 +213,31 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
   const extraPending = visibleRequests.length - 1;
   const ttlOptions = mcpTtlOptions(current.duration_seconds);
   const risk = current.risk;
-  const hasRisk = risk?.level === 'high' || risk?.level === 'medium';
+  const hasRisk = risk?.level === 'high' || risk?.level === 'low';
+  const passwordSensitive = commands.some((c) => c.tool === 'get_password');
+  const riskLabel = risk?.level === 'high' ? '高风险' : '低风险';
+  const riskSwitchOn = risk?.level === 'high' ? autoHighRisk : autoLowRisk;
+  const deviceScopeLabels = Array.from(
+    new Set(
+      commands
+        .map((c) => {
+          if (c.tool === 'ssh_exec' && c.host_id != null) {
+            return `SSH 主机 #${c.host_id}${c.host_name ? `（${c.host_name}）` : ''}`;
+          }
+          if (c.tool === 'kubectl' && c.config_id != null) {
+            return `Kube #${c.config_id}${c.config_name ? `（${c.config_name}）` : ''}`;
+          }
+          return '';
+        })
+        .filter(Boolean),
+    ),
+  );
 
   return (
     <Modal
       open
       title="MCP 客户端请求访问"
-      subtitle="有外部 Agent 正在请求通过 Keymaker 执行下列命令，请逐项核对命令列表与授权时长后决定是否允许。"
+      subtitle="有外部 Agent 正在请求通过 Keybox 执行下列命令，请逐项核对命令列表与授权时长后决定是否允许。"
       icon={<Plug size={20} />}
       width={620}
       dismissible={!busy}
@@ -271,22 +289,38 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
         <div className="mcp-approval-section-label">批准后的授权有效期（客户端请求 {formatTtl(current.duration_seconds)}）</div>
         <Segmented ariaLabel="授权有效期" value={ttl} onChange={setTtl} options={ttlOptions} />
 
-        <label className="mcp-auto-rule-option">
-          <input
-            type="checkbox"
-            className="check-input"
-            checked={autoApprove}
-            onChange={(e) => setAutoApprove(e.target.checked)}
-            disabled={busy !== null}
-          />
-          <span className="mcp-auto-rule-text">
-            <strong>按请求者指纹自动授权后续申请（最长 24 小时）</strong>
-            <span>
-              同指纹后续申请在有效期内按风险过滤器自动批准；仅保存不可逆指纹摘要，可在「MCP 接口」页面撤销。
+        {passwordSensitive ? (
+          <div className="mcp-auto-rule-option">
+            <ShieldAlert size={15} />
+            <span className="mcp-auto-rule-text">
+              <strong>密码箱获取需人工确认</strong>
+              <span>默认禁止访问；当前条目授权策略为「审批」（或界面锁定时的「允许」）。审批模式不能开启自动授权，请求者身份不落盘、不记录，获取成功后对应授权命令立即失效。</span>
             </span>
-          </span>
-        </label>
-        {autoApprove && (
+          </div>
+        ) : (
+          <label className="mcp-auto-rule-option">
+            <input
+              type="checkbox"
+              className="check-input"
+              checked={autoApprove}
+              onChange={(e) => setAutoApprove(e.target.checked)}
+              disabled={busy !== null}
+            />
+            <span className="mcp-auto-rule-text">
+              <strong>
+                自动授权后续申请（最长 24 小时）
+                <HelpTip label="自动授权规则说明">
+                  仅对同一指纹且携带同一 <code>auto_approval_key</code> 证明密钥的请求生效，不跨设备。
+                  <br />
+                  审批等级：无风险（只读）在授权周期内全部自动批准；低风险（非破坏性写入）与高风险（数据破坏、服务中断、启动进程注入、后台长期任务等）分别受下方开关控制。
+                  <br />
+                  AI 预审核参与风险定级，审核失败暂停自动授权；仅保存不可逆指纹与证明密钥摘要。
+                </HelpTip>
+              </strong>
+            </span>
+          </label>
+        )}
+        {autoApprove && !passwordSensitive && (
           <div className="mcp-auto-rule-window">
             <div className="mcp-approval-section-label">请求者指纹自动授权有效期</div>
             <Segmented
@@ -311,7 +345,7 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
                 />
                 <span>
                   <strong>允许低风险请求自动授权</strong>
-                  <em>有效风险为低风险时自动批准。</em>
+                  <em>会写入数据但不破坏系统启动、服务环境或文件状态（如临时目录写入、删除）。</em>
                 </span>
               </label>
               <label className="mcp-auto-filter-option">
@@ -323,8 +357,8 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
                   disabled={busy !== null}
                 />
                 <span>
-                  <strong>允许高风险请求自动授权（含中风险 / 需注意）</strong>
-                  <em>允许中 / 高风险自动批准；AI 结论参与风险定级，审核失败仍暂停。</em>
+                  <strong>允许高风险请求自动授权</strong>
+                  <em>数据完整性破坏、服务中断、启动进程注入、后台长期任务等；AI 结论参与定级，审核失败仍暂停。</em>
                 </span>
               </label>
             </div>
@@ -332,24 +366,37 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
               <div className="mcp-auto-risk-note" role="alert">
                 <TriangleAlert size={13} />
                 <span>
-                  {autoHighRisk
-                    ? `当前请求包含${risk?.level === 'high' ? '高风险' : '中风险（需注意）'}操作，且已开启高风险自动授权开关；同一指纹在有效期内的类似风险申请会跳过弹窗自动获批，建议谨慎开启或缩短有效窗口。`
-                    : `当前请求包含${risk?.level === 'high' ? '高风险' : '中风险（需注意）'}操作；高风险自动授权开关未开启，同一指纹在有效期内的中 / 高风险申请将继续弹出授权窗口，由你人工确认。`}
+                  {riskSwitchOn
+                    ? `当前请求包含${riskLabel}操作，且已开启${riskLabel}自动授权开关；同一请求者同设备在有效期内的类似风险申请会自动获批，建议谨慎开启或缩短有效窗口。`
+                    : `当前请求包含${riskLabel}操作；${riskLabel}自动授权开关未开启，同一请求者同设备的此类申请将继续弹出授权窗口，由你人工确认。`}
                 </span>
               </div>
             )}
             <div className="mcp-auto-filter-summary">
-              当前过滤器：低风险 {autoLowRisk ? '允许自动授权' : '需人工确认'} · 高风险（含需注意）{autoHighRisk ? '允许自动授权' : '需人工确认'}
-              {current.ai_review?.status === 'ok' ? ' · AI 预审核参与决策' : ''}
+              无风险只读：自动批准 · 低风险：{autoLowRisk ? '自动批准' : '人工'} · 高风险：{autoHighRisk ? '自动批准' : '人工'}
+              <HelpTip>
+                自动授权仅覆盖同一请求者同设备，设备范围为：{deviceScopeLabels.length > 0 ? deviceScopeLabels.join('、') : '仅元数据工具'}。
+                {current.ai_review?.status === 'ok' ? ' AI 预审核参与风险定级。' : ''}
+              </HelpTip>
             </div>
           </div>
         )}
 
-        <Alert kind="info">
-          允许后，该 Agent 只能执行上列命令列表中的具体命令（SSH 命令需主机与命令文本一致，kubectl 需配置与参数一致），列表之外的命令会被拒绝；命令列表不可在弹窗中修改。授权记录与令牌使用保险库密钥加密保存在本机数据库，可跨重启复用；锁定保险库或撤销后失效，可随时在「MCP 接口」页面撤销授权。关闭弹窗不会拒绝请求：请求会保留在待处理授权列表，可在「MCP 接口」页面继续允许或拒绝。
-        </Alert>
-        <div className="mcp-approval-safety">
-          <ShieldCheck size={13} /> 全程不向 Agent 暴露 SSH 私钥、密钥口令、主机密码或 kubeconfig 正文；请求者指纹仅以不可逆摘要用于服务端匹配，原始指纹不显示、不公开、不落盘。
+        <div className="mcp-approval-safety mcp-approval-safety-compact">
+          <span>
+            <ShieldCheck size={13} /> 仅可执行上列精确命令
+            <HelpTip>
+              允许后，Agent 只能执行上列命令列表中的具体命令：SSH 需主机与命令文本一致，kubectl 需配置与参数一致，列表外命令会被拒绝且命令列表不可修改。
+              <br />
+              授权记录与令牌加密保存并可跨重启复用；锁定保险库或撤销后失效，可在「MCP 接口」页面随时撤销。
+              <br />
+              关闭弹窗不会拒绝请求，请求会保留在待处理列表。
+            </HelpTip>
+          </span>
+          <span>
+            <ShieldCheck size={13} /> 凭据不暴露给 Agent
+            <HelpTip>全程不向 Agent 暴露 SSH 私钥、密钥口令、主机密码或 kubeconfig 正文；请求者指纹仅以不可逆摘要用于服务端匹配，原始值不显示、不公开、不落盘。</HelpTip>
+          </span>
         </div>
       </div>
     </Modal>

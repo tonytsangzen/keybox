@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package build/keymaker into a macOS app bundle (build/Keymaker.app).
+# Package build/keybox into a macOS app bundle (build/Keybox.app).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -8,19 +8,19 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-BIN="build/keymaker"
-APP="build/Keymaker.app"
+BIN="build/keybox"
+APP="build/Keybox.app"
 if [[ ! -x "$BIN" ]]; then
   echo "missing $BIN; run scripts/build.sh first" >&2
   exit 1
 fi
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/keymaker-package.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/keybox-package.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/keymaker"
+cp "$BIN" "$APP/Contents/MacOS/keybox"
 
 # Extract the embedded 1024px icon from the C++ header and build a full .icns set.
 python3 - "$TMP_DIR/icon-1024.png" <<'PY'
@@ -33,13 +33,13 @@ header = Path("src/app/app_icon_data.h").read_text()
 b64 = "".join(re.findall(r'"([^"]*)"', header))
 Path(sys.argv[1]).write_bytes(base64.b64decode(b64))
 PY
-ICONSET="$TMP_DIR/Keymaker.iconset"
+ICONSET="$TMP_DIR/Keybox.iconset"
 mkdir -p "$ICONSET"
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" "$TMP_DIR/icon-1024.png" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
   sips -z "$((size * 2))" "$((size * 2))" "$TMP_DIR/icon-1024.png" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
 done
-iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Keymaker.icns"
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Keybox.icns"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -49,17 +49,17 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
-  <string>Keymaker</string>
+  <string>Keybox</string>
   <key>CFBundleExecutable</key>
-  <string>keymaker</string>
+  <string>keybox</string>
   <key>CFBundleIconFile</key>
-  <string>Keymaker.icns</string>
+  <string>Keybox.icns</string>
   <key>CFBundleIdentifier</key>
-  <string>com.keymaker.app</string>
+  <string>com.keybox.app</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>Keymaker</string>
+  <string>Keybox</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -79,6 +79,12 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
-codesign --force --deep --sign - --timestamp=none "$APP" >/dev/null
+SIGN_DIR="${KEYBOX_SIGN_DIR:-$HOME/Library/Application Support/Keybox/signing}"
+SIGN_TOOL="$SIGN_DIR/rcodesign"
+if [[ -x "$SIGN_TOOL" && -f "$SIGN_DIR/cert.pem" && -f "$SIGN_DIR/key.pem" ]]; then
+  "$SIGN_TOOL" sign --timestamp-url none --pem-source "$SIGN_DIR/cert.pem" --pem-source "$SIGN_DIR/key.pem" "$APP" >/dev/null
+else
+  codesign --force --deep --sign - --timestamp=none "$APP" >/dev/null
+fi
 codesign --verify --deep --strict "$APP"
 echo "Packaged: $(cd "$APP" && pwd)"

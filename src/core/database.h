@@ -8,7 +8,7 @@
 struct sqlite3;
 struct sqlite3_stmt;
 
-namespace km {
+namespace keybox {
 
 class Statement {
 public:
@@ -71,4 +71,4 @@ private:
     bool active_ = true;
 };
 
-} // namespace km
+} // namespace keybox

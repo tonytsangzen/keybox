@@ -5,6 +5,7 @@ import type { AuditEntry, RequestLogEntry } from '../types';
 import { EmptyState, Spinner, cx } from '../components/ui';
 import { ActivityIcon, actionMeta, type ActivityCategory } from '../components/ActivityItem';
 import { formatClock, formatDateTime, relativeTime } from '../lib/format';
+import { usePersistedState } from '../lib/usePersistedState';
 
 interface Props {
   entries: AuditEntry[];
@@ -31,8 +32,12 @@ function statusTone(status: number): string {
 }
 
 export function AuditPage({ entries, now }: Props) {
-  const [mode, setMode] = useState<Mode>('operations');
-  const [filter, setFilter] = useState<Filter>('all');
+  const [mode, setMode] = usePersistedState<Mode>('audit.mode', 'operations', (raw) =>
+    raw === 'operations' || raw === 'requests' ? raw : 'operations',
+  );
+  const [filter, setFilter] = usePersistedState<Filter>('audit.filter', 'all', (raw) =>
+    raw === 'all' || raw === 'key' || raw === 'host' || raw === 'vault' || raw === 'other' ? raw : 'all',
+  );
   const [requests, setRequests] = useState<RequestLogEntry[]>([]);
   const [reqLoading, setReqLoading] = useState(false);
   const [reqError, setReqError] = useState('');

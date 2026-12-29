@@ -9,6 +9,7 @@
 #include <libssh2.h>
 #include <libssh2_sftp.h>
 #include <nlohmann/json.hpp>
+#include <openssl/hmac.h>
 
 #include <algorithm>
 #include <atomic>
@@ -26,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -48,7 +50,7 @@
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
-namespace km::sshclient {
+namespace keybox::sshclient {
 
 namespace {
 
@@ -61,7 +63,7 @@ int64_t now_s() {
 
 #ifdef _WIN32
 using SocketFd = SOCKET;
-using KmSockLen = int;
+using KeyboxSockLen = int;
 constexpr SocketFd kInvalidSocket = INVALID_SOCKET;
 void close_socket(SocketFd fd) {
     if (fd != kInvalidSocket) ::closesocket(fd);
@@ -87,7 +89,7 @@ int wait_socket(SocketFd fd, short events, int timeout_ms) {
 }
 #else
 using SocketFd = int;
-using KmSockLen = socklen_t;
+using KeyboxSockLen = socklen_t;
 constexpr SocketFd kInvalidSocket = -1;
 void close_socket(SocketFd fd) {
     if (fd >= 0) ::close(fd);
@@ -232,7 +234,7 @@ SocketFd tcp_connect(const std::string& host, int port, int timeout_ms, std::str
         if (fd == kInvalidSocket) continue;
         if (cancel) cancel->register_socket(fd);
         set_nonblocking(fd, true);
-        int rc = ::connect(fd, ai->ai_addr, static_cast<KmSockLen>(ai->ai_addrlen));
+        int rc = ::connect(fd, ai->ai_addr, static_cast<KeyboxSockLen>(ai->ai_addrlen));
         bool connected = rc == 0;
 #ifdef _WIN32
         const bool in_progress = !connected && WSAGetLastError() == WSAEWOULDBLOCK;
@@ -251,7 +253,7 @@ SocketFd tcp_connect(const std::string& host, int port, int timeout_ms, std::str
                 const int pr = wait_socket(fd, kPollOut, slice);
                 if (pr > 0) {
                     int soerr = 0;
-                    KmSockLen slen = sizeof(soerr);
+                    KeyboxSockLen slen = sizeof(soerr);
                     ::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soerr), &slen);
                     connected = soerr == 0;
                     break;
@@ -518,119 +520,158 @@ std::string hostkey_type_name(int type) {
     }
 }
 
-int hostkey_knownhost_mask(int type) {
-    switch (type) {
-        case LIBSSH2_HOSTKEY_TYPE_RSA: return LIBSSH2_KNOWNHOST_KEY_SSHRSA;
-        case LIBSSH2_HOSTKEY_TYPE_DSS: return LIBSSH2_KNOWNHOST_KEY_SSHDSS;
-        case LIBSSH2_HOSTKEY_TYPE_ECDSA_256: return LIBSSH2_KNOWNHOST_KEY_ECDSA_256;
-        case LIBSSH2_HOSTKEY_TYPE_ECDSA_384: return LIBSSH2_KNOWNHOST_KEY_ECDSA_384;
-        case LIBSSH2_HOSTKEY_TYPE_ECDSA_521: return LIBSSH2_KNOWNHOST_KEY_ECDSA_521;
-        case LIBSSH2_HOSTKEY_TYPE_ED25519: return LIBSSH2_KNOWNHOST_KEY_ED25519;
-        default: return LIBSSH2_KNOWNHOST_KEY_UNKNOWN;
-    }
-}
-
 std::string hostkey_fingerprint(LIBSSH2_SESSION* session) {
     const char* hash = libssh2_hostkey_hash(session, LIBSSH2_HOSTKEY_HASH_SHA256);
     if (!hash) return "";
     return "SHA256:" + crypto::b64_encode_nopad(std::string_view(hash, 32));
 }
 
-// Returns a known_hosts line to append (TOFU) when the host is unknown, or "" when already trusted.
-std::string verify_host_key(Conn& c, const std::string& hostname, int port, const std::string& ssh_dir) {
+struct PendingHostKey {
+    std::string id;
+    int64_t host_id = 0;
+    std::string host_name;
+    std::string username;
+    std::string hostname;
+    int port = 0;
+    std::string key_type;
+    std::string key_blob;
+    std::string fingerprint;
+    std::string stored_fingerprint;
+    bool mismatch = false;
+    int64_t created_at = 0;
+    int64_t expires_at = 0;
+    std::string status = "pending"; // pending | approved | denied | timeout | cancelled
+    std::condition_variable cv;
+};
+
+std::mutex pending_host_keys_mu;
+std::map<std::string, std::shared_ptr<PendingHostKey>> pending_host_keys;
+
+void prune_pending_host_keys_locked() {
+    const int64_t now = now_s();
+    for (auto it = pending_host_keys.begin(); it != pending_host_keys.end();) {
+        auto p = it->second;
+        if (p && p->status == "pending" && p->expires_at <= now) {
+            p->status = "timeout";
+            p->cv.notify_all();
+            it = pending_host_keys.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+std::shared_ptr<PendingHostKey> register_pending_host_key(const HostRow& host, const std::string& key_type,
+                                                          const std::string& key_blob, const std::string& fingerprint,
+                                                          const std::string& stored_fingerprint, bool mismatch) {
+    std::lock_guard<std::mutex> lk(pending_host_keys_mu);
+    prune_pending_host_keys_locked();
+    while (pending_host_keys.size() >= 32) {
+        auto oldest = pending_host_keys.begin();
+        for (auto it = pending_host_keys.begin(); it != pending_host_keys.end(); ++it) {
+            if (it->second->expires_at < oldest->second->expires_at) oldest = it;
+        }
+        if (oldest->second) {
+            oldest->second->status = "cancelled";
+            oldest->second->cv.notify_all();
+        }
+        pending_host_keys.erase(oldest);
+    }
+    auto p = std::make_shared<PendingHostKey>();
+    p->id = "kh_" + crypto::random_hex(12);
+    p->host_id = host.id;
+    p->host_name = host.name;
+    p->username = host.username;
+    p->hostname = host.hostname;
+    p->port = host.port;
+    p->key_type = key_type;
+    p->key_blob = key_blob;
+    p->fingerprint = fingerprint;
+    p->stored_fingerprint = stored_fingerprint;
+    p->mismatch = mismatch;
+    p->created_at = now_s();
+    p->expires_at = p->created_at + 120;
+    pending_host_keys[p->id] = p;
+    return p;
+}
+
+void verify_host_key(Conn& c, const HostCredentials& creds, Service& service) {
+    const HostRow& host = creds.host;
+    if (host.ignore_known_hosts) return;
     size_t key_len = 0;
     int key_type = 0;
     const char* raw = libssh2_session_hostkey(c.session, &key_len, &key_type);
     if (!raw || key_len == 0) throw Error("ssh_error", "无法获取远程主机密钥", 502);
-    LIBSSH2_KNOWNHOSTS* known = libssh2_knownhost_init(c.session);
-    if (!known) throw Error("ssh_error", "无法初始化 known_hosts 校验", 502);
-    std::string kh_path = fsutil::join_path(ssh_dir, "known_hosts");
-    if (fsutil::is_regular_file(kh_path)) {
-        // Feed lines one by one so hashed/marker entries libssh2 does not understand
-        // cannot abort parsing of the remaining (plain) entries.
-        auto content = fsutil::read_text_file(kh_path, 16u << 20);
-        if (content) {
-            size_t pos = 0;
-            while (pos < content->size()) {
-                size_t nl = content->find('\n', pos);
-                if (nl == std::string::npos) nl = content->size();
-                std::string line = content->substr(pos, nl - pos);
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                if (!line.empty() && line[0] != '#') {
-                    libssh2_knownhost_readline(known, line.c_str(), line.size(), LIBSSH2_KNOWNHOST_FILE_OPENSSH);
-                }
-                pos = nl + 1;
-            }
-        }
-    }
-    const int mask = LIBSSH2_KNOWNHOST_TYPE_PLAIN | LIBSSH2_KNOWNHOST_KEYENC_RAW | hostkey_knownhost_mask(key_type);
-    int rc = libssh2_knownhost_checkp(known, hostname.c_str(), port, raw, key_len, mask, nullptr);
-    libssh2_knownhost_free(known);
-    if (rc == LIBSSH2_KNOWNHOST_CHECK_MATCH) return "";
-    if (rc == LIBSSH2_KNOWNHOST_CHECK_NOTFOUND) {
-        std::string hostspec;
-        if (port == 22 && hostname.find(':') == std::string::npos) hostspec = hostname;
-        else hostspec = "[" + hostname + "]:" + std::to_string(port);
-        return hostspec + " " + hostkey_type_name(key_type) + " " +
-               crypto::b64_encode(std::string_view(raw, key_len)) + "\n";
-    }
-    if (rc == LIBSSH2_KNOWNHOST_CHECK_MISMATCH) {
-        throw Error("host_key_mismatch",
-                    "主机密钥与 known_hosts 中记录的不一致，已中止连接（" + hostname + " " +
-                        hostkey_fingerprint(c.session) + "）",
-                    409);
-    }
-    throw Error("host_key_error", "校验远程主机密钥失败", 502);
-}
+    const std::string key_name = hostkey_type_name(key_type);
+    const std::string fingerprint = hostkey_fingerprint(c.session);
+    if (fingerprint.empty()) throw Error("host_key_error", "无法计算远程主机密钥指纹", 502);
+    const std::string key_blob = crypto::b64_encode(std::string_view(raw, key_len));
+    const json check = service.known_host_verify(host.hostname, host.port, key_name, key_blob);
+    const std::string status = check.value("status", "");
+    if (status == "match") return;
+    if (status != "unknown" && status != "mismatch") throw Error("host_key_error", "校验远程主机密钥失败", 502);
 
-void append_known_host(const std::string& ssh_dir, const std::string& line) {
-    if (line.empty()) return;
-    std::string ignored;
-    fsutil::ensure_private_dir(ssh_dir, ignored);
-    std::string path = fsutil::join_path(ssh_dir, "known_hosts");
-    static std::mutex known_hosts_write_mu;
-    std::lock_guard<std::mutex> lk(known_hosts_write_mu);
-    std::error_code ec;
-    auto st = fs::symlink_status(path, ec);
-    if (!ec) {
-        // Never write through symlinks and never replace non-regular files.
-        if (fs::is_symlink(st) || !fs::is_regular_file(st)) return;
-        // Another concurrent session may have added the same host key meanwhile.
-        if (auto existing = fsutil::read_text_file(path, 16u << 20)) {
-            if (existing->find(line) != std::string::npos) return;
+    const bool mismatch = status == "mismatch";
+    const std::string stored_fp = mismatch ? check.value("stored_fingerprint", "") : "";
+    auto pending = register_pending_host_key(host, key_name, key_blob, fingerprint, stored_fp, mismatch);
+    std::string final_status;
+    {
+        std::unique_lock<std::mutex> lk(pending_host_keys_mu);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        pending->cv.wait_until(lk, deadline, [&] { return pending->status != "pending"; });
+        if (pending->status == "pending") pending->status = "timeout";
+        final_status = pending->status;
+        auto it = pending_host_keys.find(pending->id);
+        if (it != pending_host_keys.end() && it->second == pending) pending_host_keys.erase(it);
+    }
+    if (final_status == "approved") {
+        try {
+            service.known_host_trust(host.hostname, host.port, key_name, key_blob, fingerprint);
+        } catch (const Error& e) {
+            throw Error("host_key_trust_failed", std::string("无法保存主机密钥到 Keybox known_hosts 数据库：") + e.what(), 500);
         }
+        return;
     }
-#ifdef _WIN32
-    std::ofstream out(path, std::ios::binary | std::ios::app);
-    if (out) out.write(line.data(), static_cast<std::streamsize>(line.size()));
-#else
-    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    size_t off = 0;
-    while (off < line.size()) {
-        ssize_t n = ::write(fd, line.data() + off, line.size() - off);
-        if (n <= 0) break;
-        off += static_cast<size_t>(n);
+    if (final_status == "denied") {
+        throw Error("host_key_denied", "用户拒绝信任该 SSH 主机密钥，已中止连接", 403);
     }
-    ::close(fd);
-#endif
+    if (final_status == "timeout") {
+        throw Error("host_key_timeout", "等待用户确认主机密钥超时，已中止连接", 408);
+    }
+    throw Error("host_key_cancelled", "主机密钥确认已取消，已中止连接", 503);
 }
 
 struct KbdintCtx {
+    const std::string* username = nullptr;
     const std::string* password = nullptr;
 };
 
 LIBSSH2_USERAUTH_KBDINT_RESPONSE_FUNC(kbdint_callback) {
     auto* ctx = (abstract && *abstract) ? static_cast<KbdintCtx*>(*abstract) : nullptr;
     for (int i = 0; i < num_prompts; ++i) {
-        std::string answer = (ctx && ctx->password) ? *ctx->password : std::string();
+        std::string prompt;
+        if (prompts && prompts[i].text && prompts[i].length > 0) {
+            prompt.assign(reinterpret_cast<const char*>(prompts[i].text), prompts[i].length);
+        }
+        std::string lower_prompt;
+        lower_prompt.reserve(prompt.size());
+        for (char c : prompt) lower_prompt.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        const bool asks_username = lower_prompt.find("password") == std::string::npos &&
+                                   (lower_prompt.find("user") != std::string::npos ||
+                                    lower_prompt.find("login") != std::string::npos ||
+                                    lower_prompt.find("account") != std::string::npos);
+        std::string answer;
+        if (ctx) {
+            if (asks_username && ctx->username) answer = *ctx->username;
+            else if (ctx->password) answer = *ctx->password;
+        }
         responses[i].text = static_cast<char*>(std::malloc(std::max<size_t>(1, answer.size())));
         if (responses[i].text && !answer.empty()) std::memcpy(responses[i].text, answer.data(), answer.size());
         responses[i].length = static_cast<unsigned int>(answer.size());
     }
 }
 
-void setup_hop_session(Conn& c, const HostCredentials& creds, const std::string& ssh_dir, int timeout_ms,
+void setup_hop_session(Conn& c, const HostCredentials& creds, Service& service, int timeout_ms,
                        ConnectCancel* cancel = nullptr) {
     auto cancelled = [&]() { return cancel && cancel->is_cancelled(); };
     auto throw_cancelled = [&]() -> void { throw Error("cancelled", "SSH 连接已取消", 409); };
@@ -647,7 +688,7 @@ void setup_hop_session(Conn& c, const HostCredentials& creds, const std::string&
     }
     if (cancelled()) throw_cancelled();
 
-    std::string new_known_line = verify_host_key(c, creds.host.hostname, creds.host.port, ssh_dir);
+    verify_host_key(c, creds, service);
     if (cancelled()) throw_cancelled();
 
     const std::string& user = creds.host.username;
@@ -658,16 +699,37 @@ void setup_hop_session(Conn& c, const HostCredentials& creds, const std::string&
             creds.private_key.data(), creds.private_key.size(), creds.passphrase.empty() ? nullptr : creds.passphrase.c_str());
         if (rc != 0) auth_err = ssh_error_text(c.session);
     } else {
-        rc = libssh2_userauth_password_ex(c.session, user.c_str(), static_cast<unsigned int>(user.size()),
-                                          creds.password.c_str(), static_cast<unsigned int>(creds.password.size()), nullptr);
-        if (rc != 0) {
-            if (cancelled()) throw_cancelled();
-            KbdintCtx ctx{&creds.password};
+        // Ask the server which password-based methods are actually offered. Many PAM servers
+        // disable "password" and only allow "keyboard-interactive"; trying password first can
+        // consume an authentication attempt and make the subsequent keyboard-interactive fail.
+        std::string offered_methods;
+        if (const char* methods = libssh2_userauth_list(c.session, user.c_str(),
+                                                        static_cast<unsigned int>(user.size()))) {
+            offered_methods = methods;
+        }
+        const bool offers_keyboard_interactive =
+            offered_methods.empty() || offered_methods.find("keyboard-interactive") != std::string::npos;
+        const bool offers_password =
+            offered_methods.empty() || offered_methods.find("password") != std::string::npos;
+        auto try_keyboard_interactive = [&]() {
+            if (!offers_keyboard_interactive || cancelled()) return;
+            KbdintCtx ctx{&user, &creds.password};
             *libssh2_session_abstract(c.session) = &ctx;
             rc = libssh2_userauth_keyboard_interactive_ex(c.session, user.c_str(),
                                                           static_cast<unsigned int>(user.size()), kbdint_callback);
             *libssh2_session_abstract(c.session) = nullptr;
             if (rc != 0) auth_err = ssh_error_text(c.session);
+        };
+        if (offers_keyboard_interactive && !offers_password) {
+            try_keyboard_interactive();
+        } else {
+            if (offers_password) {
+                rc = libssh2_userauth_password_ex(c.session, user.c_str(), static_cast<unsigned int>(user.size()),
+                                                  creds.password.c_str(),
+                                                  static_cast<unsigned int>(creds.password.size()), nullptr);
+                if (rc != 0) auth_err = ssh_error_text(c.session);
+            }
+            if (rc != 0 && offers_keyboard_interactive) try_keyboard_interactive();
         }
     }
     if (rc != 0 && cancelled()) throw_cancelled();
@@ -680,11 +742,10 @@ void setup_hop_session(Conn& c, const HostCredentials& creds, const std::string&
     }
     if (cancelled()) throw_cancelled();
 
-    append_known_host(ssh_dir, new_known_line);
     libssh2_session_set_timeout(c.session, 30000);
 }
 
-Conn open_connection_chain(const std::vector<const HostCredentials*>& hops, const std::string& ssh_dir, int timeout_ms,
+Conn open_connection_chain(const std::vector<const HostCredentials*>& hops, Service& service, int timeout_ms,
                            const std::shared_ptr<ConnectCancel>& cancel = nullptr) {
     ensure_libssh2();
     if (hops.empty()) throw Error("invalid_input", "缺少 SSH 连接凭据", 400);
@@ -696,11 +757,28 @@ Conn open_connection_chain(const std::vector<const HostCredentials*>& hops, cons
         next->cancel = cancel;
         try {
             if (i == 0) {
-                std::string net_err;
-                next->sock = tcp_connect(hop.host.hostname, hop.host.port, timeout_ms, net_err, cancel.get());
-                if (next->sock == kInvalidSocket) {
-                    if (cancel && cancel->is_cancelled()) throw Error("cancelled", "SSH 连接已取消", 409);
-                    throw Error("connect_failed", net_err, 502);
+                if (hop.use_proxy && hop.proxy.valid()) {
+                    ProxyError perr;
+                    const ProxySocket raw_sock =
+                        proxy_connect_target(hop.proxy, hop.host.hostname, hop.host.port, timeout_ms, perr,
+                                             cancel ? &cancel->cancelled : nullptr);
+                    if (raw_sock == kInvalidProxySocket) {
+                        if (cancel && cancel->is_cancelled()) throw Error("cancelled", "SSH 连接已取消", 409);
+                        const std::string code = perr.code.empty() ? "proxy_unavailable" : perr.code;
+                        throw Error(code, perr.message.empty() ? "经代理连接失败" : perr.message, 502);
+                    }
+                    next->sock = static_cast<SocketFd>(raw_sock);
+                    if (cancel) cancel->register_socket(next->sock);
+                    set_nonblocking(next->sock, false);
+                    int one = 1;
+                    ::setsockopt(next->sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+                } else {
+                    std::string net_err;
+                    next->sock = tcp_connect(hop.host.hostname, hop.host.port, timeout_ms, net_err, cancel.get());
+                    if (next->sock == kInvalidSocket) {
+                        if (cancel && cancel->is_cancelled()) throw Error("cancelled", "SSH 连接已取消", 409);
+                        throw Error("connect_failed", net_err, 502);
+                    }
                 }
             } else {
                 if (!current || !current->session) throw Error("ssh_error", "跳板会话不可用", 502);
@@ -729,7 +807,7 @@ Conn open_connection_chain(const std::vector<const HostCredentials*>& hops, cons
                 next->sock = pair[0];
                 next->parent = current;
             }
-            setup_hop_session(*next, hop, ssh_dir, timeout_ms, cancel.get());
+            setup_hop_session(*next, hop, service, timeout_ms, cancel.get());
         } catch (...) {
             if (next->parent || next->session || next->sock != kInvalidSocket || next->tunnel) {
                 abort_conn(*next);
@@ -744,12 +822,12 @@ Conn open_connection_chain(const std::vector<const HostCredentials*>& hops, cons
     return std::move(*current);
 }
 
-Conn open_connection(const std::vector<HostCredentials>& chain, const std::string& ssh_dir, int timeout_ms,
+Conn open_connection(const std::vector<HostCredentials>& chain, Service& service, int timeout_ms,
                      const std::shared_ptr<ConnectCancel>& cancel = nullptr) {
     std::vector<const HostCredentials*> hops;
     hops.reserve(chain.size());
     for (const auto& c : chain) hops.push_back(&c);
-    return open_connection_chain(hops, ssh_dir, timeout_ms, cancel);
+    return open_connection_chain(hops, service, timeout_ms, cancel);
 }
 
 std::string extract_first_mac_address(const std::string& text) {
@@ -1314,7 +1392,7 @@ void sftp_write_all(LIBSSH2_SESSION* session, LIBSSH2_SFTP* sftp, const std::str
 
 void sftp_write_atomic(LIBSSH2_SESSION* session, LIBSSH2_SFTP* sftp, const std::string& target,
                        const std::string& data, uint64_t mode) {
-    std::string tmp = join_remote(parent_remote(target), ".authorized_keys.km-" + crypto::random_hex(4) + ".tmp");
+    std::string tmp = join_remote(parent_remote(target), ".authorized_keys.keybox-" + crypto::random_hex(4) + ".tmp");
     try {
         sftp_write_all(session, sftp, tmp, data, mode);
     } catch (...) {
@@ -1415,6 +1493,7 @@ struct ForwardRuntime {
     int local_port = 0;
     std::string remote_host;
     int remote_port = 0;
+    bool persistent = false;
     std::atomic<bool> stop{false};
     SocketFd listen_fd = kInvalidSocket;
     std::thread accept_thread;
@@ -1423,8 +1502,10 @@ struct ForwardRuntime {
     std::vector<std::shared_ptr<ForwardClient>> clients;
     int active = 0;
     uint64_t total = 0;
+    uint64_t reconnect_count = 0;
     std::string last_error;
     int64_t started_at = 0;
+    int64_t last_recovered_at = 0;
 };
 
 struct StagedUpload {
@@ -1498,7 +1579,7 @@ std::string get_string_param(const json& obj, const char* key, const std::string
 // Authorized keys deployment
 // ---------------------------------------------------------------------------
 
-AuthorizedKeyDeployResult deploy_authorized_key(const std::string& ssh_dir, const std::vector<HostCredentials>& chain,
+AuthorizedKeyDeployResult deploy_authorized_key(Service& service, const std::vector<HostCredentials>& chain,
                                                 const std::string& public_key, const std::string& key_label) {
     const std::string pub = trim_copy(public_key);
     std::istringstream pss(pub);
@@ -1509,7 +1590,7 @@ AuthorizedKeyDeployResult deploy_authorized_key(const std::string& ssh_dir, cons
         throw Error("invalid_input", "公钥内容无效，无法部署", 400);
     }
 
-    Conn conn = open_connection(chain, ssh_dir, kConnectTimeoutMs);
+    Conn conn = open_connection(chain, service, kConnectTimeoutMs);
     LIBSSH2_SFTP* sftp = nullptr;
     try {
         sftp = libssh2_sftp_init(conn.session);
@@ -1614,10 +1695,10 @@ AuthorizedKeyDeployResult deploy_authorized_key(const std::string& ssh_dir, cons
     }
 }
 
-AuthorizedKeyDeployResult deploy_authorized_key(const std::string& ssh_dir, const HostCredentials& creds,
+AuthorizedKeyDeployResult deploy_authorized_key(Service& service, const HostCredentials& creds,
                                                 const std::string& public_key, const std::string& key_label) {
     std::vector<HostCredentials> chain{creds};
-    return deploy_authorized_key(ssh_dir, chain, public_key, key_label);
+    return deploy_authorized_key(service, chain, public_key, key_label);
 }
 
 // ---------------------------------------------------------------------------
@@ -1684,6 +1765,14 @@ struct SshClientManager::Impl {
 
     std::mutex forwards_mu;
     std::map<int64_t, std::shared_ptr<ForwardRuntime>> forwards;
+    std::map<int64_t, std::string> forward_supervisor_errors;
+    std::map<int64_t, std::chrono::steady_clock::time_point> forward_retry_after;
+    std::map<int64_t, int> forward_retry_attempts;
+    SshClientManager* manager = nullptr;
+    std::thread forward_supervisor;
+    std::atomic<bool> forward_supervisor_stop{false};
+    std::mutex forward_supervisor_mu;
+    std::condition_variable forward_supervisor_cv;
 
     std::atomic<bool> shutdown_done{false};
 
@@ -1727,10 +1816,10 @@ struct SshClientManager::Impl {
     auto with_sftp(SshSession& s, Fn&& fn) -> decltype(fn(std::declval<SftpHandle&>())) {
         std::lock_guard<std::mutex> lk(s.sftp_mu);
         if (!s.sftp) {
-            std::vector<HostCredentials> chain = service.host_connection_chain(s.host_id);
+            std::vector<HostCredentials> chain = service.host_connection_chain(s.host_id, s.hostname);
             auto* handle = new SftpHandle();
             try {
-                handle->conn = open_connection(chain, ssh_dir, kConnectTimeoutMs);
+                handle->conn = open_connection(chain, service, kConnectTimeoutMs);
                 handle->sftp = libssh2_sftp_init(handle->conn.session);
                 if (!handle->sftp) {
                     std::string msg = "无法启动 SFTP 子系统：" + ssh_error_text(handle->conn.session);
@@ -2206,7 +2295,7 @@ struct SshClientManager::Impl {
         std::string open_error;
         std::vector<HostCredentials> chain = job->chain;
         try {
-            conn = open_connection(chain, ssh_dir, kConnectTimeoutMs);
+            conn = open_connection(chain, service, kConnectTimeoutMs);
             sftp = libssh2_sftp_init(conn.session);
             if (!sftp) open_error = "无法启动 SFTP 子系统：" + ssh_error_text(conn.session);
         } catch (const Error& e) {
@@ -2410,6 +2499,7 @@ struct SshClientManager::Impl {
         json j;
         j["id"] = rt.id;
         j["running"] = !rt.stop.load();
+        j["persistent"] = rt.persistent;
         j["local_port"] = rt.local_port;
         j["remote_host"] = rt.remote_host;
         j["remote_port"] = rt.remote_port;
@@ -2417,15 +2507,18 @@ struct SshClientManager::Impl {
             std::lock_guard<std::mutex> lk(rt.mu);
             j["active_connections"] = rt.active;
             j["total_connections"] = rt.total;
+            j["reconnect_count"] = rt.reconnect_count;
             j["last_error"] = rt.last_error;
+            j["last_recovered_at"] = rt.last_recovered_at > 0 ? json(rt.last_recovered_at) : json(nullptr);
         }
         j["started_at"] = rt.started_at > 0 ? json(rt.started_at) : json(nullptr);
         return j;
     }
 
-    static json stopped_forward_json(int64_t id) {
-        return json{{"id", id},         {"running", false}, {"active_connections", 0}, {"total_connections", 0},
-                    {"last_error", ""}, {"started_at", nullptr}};
+    static json stopped_forward_json(int64_t id, const std::string& last_error = "") {
+        return json{{"id", id},         {"running", false}, {"persistent", false},
+                    {"active_connections", 0}, {"total_connections", 0}, {"reconnect_count", 0},
+                    {"last_recovered_at", nullptr}, {"last_error", last_error}, {"started_at", nullptr}};
     }
 
     void handle_forward_client(std::shared_ptr<ForwardRuntime> rt, std::shared_ptr<ForwardClient> client) {
@@ -2454,7 +2547,7 @@ struct SshClientManager::Impl {
             std::vector<HostCredentials> chain;
             try {
                 chain = service.host_connection_chain(rt->via_host_id);
-                conn = open_connection(chain, ssh_dir, kConnectTimeoutMs);
+                conn = open_connection(chain, service, kConnectTimeoutMs);
             } catch (...) {
                 for (auto& c : chain) zero_creds(c);
                 throw;
@@ -2467,6 +2560,14 @@ struct SshClientManager::Impl {
                 std::string msg = "无法通过 SSH 主机转发到 " + rt->remote_host + ":" +
                                   std::to_string(rt->remote_port) + "：" + ssh_error_text(conn.session);
                 throw Error("forward_tunnel_failed", msg, 502);
+            }
+            {
+                std::lock_guard<std::mutex> lk(rt->mu);
+                if (!rt->last_error.empty()) {
+                    rt->last_error.clear();
+                    rt->reconnect_count += 1;
+                    rt->last_recovered_at = now_s();
+                }
             }
             libssh2_session_set_blocking(conn.session, 0);
             libssh2_session_set_timeout(conn.session, 0);
@@ -2650,6 +2751,7 @@ struct SshClientManager::Impl {
             std::lock_guard<std::mutex> lk(forwards_mu);
             for (auto& kv : forwards) runtimes.push_back(kv.second);
             forwards.clear();
+            forward_supervisor_errors.clear();
         }
         for (auto& rt : runtimes) stop_forward_runtime(rt);
     }
@@ -2669,6 +2771,24 @@ struct SshClientManager::Impl {
         }
         for (auto& rt : runtimes) stop_forward_runtime(rt);
     }
+
+    void start_forward_supervisor() {
+        if (forward_supervisor.joinable()) return;
+        forward_supervisor_stop.store(false);
+        forward_supervisor = std::thread([this] { forward_supervisor_loop(); });
+    }
+
+    void stop_forward_supervisor() {
+        {
+            std::lock_guard<std::mutex> lk(forward_supervisor_mu);
+            forward_supervisor_stop.store(true);
+        }
+        forward_supervisor_cv.notify_all();
+        if (forward_supervisor.joinable()) forward_supervisor.join();
+    }
+
+    void forward_supervisor_loop();
+    void ensure_persistent_forwards();
 
     void close_sessions_and_jobs() {
         cancel_all_connects_impl();
@@ -2717,6 +2837,7 @@ struct SshClientManager::Impl {
 
     void shutdown() {
         if (shutdown_done.exchange(true)) return;
+        stop_forward_supervisor();
         stop_all_forwards_impl();
         close_sessions_and_jobs();
         {
@@ -2731,11 +2852,111 @@ struct SshClientManager::Impl {
     }
 };
 
+void SshClientManager::Impl::forward_supervisor_loop() {
+    while (!forward_supervisor_stop.load()) {
+        {
+            std::unique_lock<std::mutex> lk(forward_supervisor_mu);
+            forward_supervisor_cv.wait_for(lk, std::chrono::milliseconds(900),
+                                           [this] { return forward_supervisor_stop.load(); });
+            if (forward_supervisor_stop.load()) break;
+        }
+        try {
+            ensure_persistent_forwards();
+        } catch (...) {
+        }
+    }
+}
+
+void SshClientManager::Impl::ensure_persistent_forwards() {
+    if (forward_supervisor_stop.load()) return;
+    json listed;
+    try {
+        listed = service.list_port_forwards();
+    } catch (...) {
+        return;
+    }
+    if (!listed.is_object() || !listed.contains("forwards") || !listed["forwards"].is_array()) return;
+    std::set<int64_t> persistent_ids;
+    auto& retry_after = forward_retry_after;
+    auto& retry_attempts = forward_retry_attempts;
+    const auto now_tp = std::chrono::steady_clock::now();
+    for (const auto& rule : listed["forwards"]) {
+        if (!rule.is_object() || !rule.value("auto_start", false)) continue;
+        const int64_t id = rule.value("id", int64_t{0});
+        if (id <= 0) continue;
+        persistent_ids.insert(id);
+        auto retry_it = retry_after.find(id);
+        if (retry_it != retry_after.end() && now_tp < retry_it->second) continue;
+        bool need_start = false;
+        bool stale = false;
+        {
+            std::lock_guard<std::mutex> lk(forwards_mu);
+            auto it = forwards.find(id);
+            if (it == forwards.end()) {
+                need_start = true;
+            } else if (it->second->stop.load() || it->second->listen_fd == kInvalidSocket) {
+                need_start = true;
+                stale = true;
+            } else {
+                it->second->persistent = true;
+            }
+        }
+        if (!need_start) {
+            retry_after.erase(id);
+            retry_attempts.erase(id);
+            std::lock_guard<std::mutex> lk(forwards_mu);
+            forward_supervisor_errors.erase(id);
+            continue;
+        }
+        if (!manager) continue;
+        if (stale) {
+            try {
+                manager->stop_port_forward(id);
+            } catch (...) {
+            }
+        }
+        try {
+            manager->start_port_forward(rule);
+            retry_after.erase(id);
+            retry_attempts.erase(id);
+            std::lock_guard<std::mutex> lk(forwards_mu);
+            forward_supervisor_errors.erase(id);
+        } catch (const std::exception& e) {
+            {
+                std::lock_guard<std::mutex> lk(forwards_mu);
+                forward_supervisor_errors[id] = e.what();
+            }
+            const int attempts = ++retry_attempts[id];
+            const int shift = std::min(attempts, 4);
+            const int delay_seconds = std::min(30, 2 << shift);
+            retry_after[id] = std::chrono::steady_clock::now() + std::chrono::seconds(delay_seconds);
+        }
+    }
+    for (auto it = retry_after.begin(); it != retry_after.end();) {
+        if (!persistent_ids.count(it->first)) it = retry_after.erase(it);
+        else ++it;
+    }
+    for (auto it = retry_attempts.begin(); it != retry_attempts.end();) {
+        if (!persistent_ids.count(it->first)) it = retry_attempts.erase(it);
+        else ++it;
+    }
+    {
+        std::lock_guard<std::mutex> lk(forwards_mu);
+        for (auto it = forward_supervisor_errors.begin(); it != forward_supervisor_errors.end();) {
+            if (!persistent_ids.count(it->first)) it = forward_supervisor_errors.erase(it);
+            else ++it;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public manager methods
 // ---------------------------------------------------------------------------
 
-SshClientManager::SshClientManager(Service& service) : impl_(std::make_unique<Impl>(service)) {}
+SshClientManager::SshClientManager(Service& service) : impl_(std::make_unique<Impl>(service)) {
+    impl_->manager = this;
+    impl_->start_forward_supervisor();
+}
 
 SshClientManager::~SshClientManager() {
     if (impl_) impl_->shutdown();
@@ -2778,7 +2999,15 @@ json SshClientManager::create_session(const json& params) {
         }
     }
 
-    std::vector<HostCredentials> chain = impl.service.host_connection_chain(host_id);
+    std::optional<std::string> preferred_address;
+    if (params.contains("address") && !params["address"].is_null()) {
+        if (!params["address"].is_string()) throw Error("invalid_input", "连接地址必须为字符串", 400);
+        preferred_address = params["address"].get<std::string>();
+        if (preferred_address->empty() || preferred_address->size() > 253) {
+            throw Error("invalid_input", "连接地址无效", 400);
+        }
+    }
+    std::vector<HostCredentials> chain = impl.service.host_connection_chain(host_id, preferred_address, true);
     const HostRow host = chain.back().host;
     if (host.probe_status == "failed") {
         for (auto& c : chain) zero_creds(c);
@@ -2823,7 +3052,7 @@ json SshClientManager::create_session(const json& params) {
 
     Conn conn;
     try {
-        conn = open_connection(chain, impl.ssh_dir, kConnectTimeoutMs, cancel);
+        conn = open_connection(chain, impl.service, kConnectTimeoutMs, cancel);
     } catch (...) {
         for (auto& c : chain) zero_creds(c);
         if (is_cancelled()) throw Error("cancelled", "SSH 连接已取消", 409);
@@ -2921,6 +3150,10 @@ json SshClientManager::create_session(const json& params) {
     }
 
     try {
+        impl.service.mark_host_connected(host.id);
+    } catch (const std::exception&) {
+    }
+    try {
         impl.service.record_audit("ssh.connect", "host", host.id, host.name,
                                   "打开内建 SSH 会话（" + host.username + "@" + host.hostname + ":" +
                                       std::to_string(host.port) + "）");
@@ -2951,6 +3184,74 @@ json SshClientManager::get_session(const std::string& id) {
     auto s = impl.require_session(id);
     std::lock_guard<std::mutex> lk(s->mu);
     return impl.session_json_locked(*s);
+}
+
+json SshClientManager::list_host_key_requests() {
+    std::lock_guard<std::mutex> lk(pending_host_keys_mu);
+    prune_pending_host_keys_locked();
+    json arr = json::array();
+    for (const auto& kv : pending_host_keys) {
+        const auto& p = kv.second;
+        if (!p || p->status != "pending") continue;
+        json item = {{"id", p->id},
+                     {"host_id", p->host_id},
+                     {"host_name", p->host_name},
+                     {"username", p->username},
+                     {"hostname", p->hostname},
+                     {"port", p->port},
+                     {"key_type", p->key_type},
+                     {"fingerprint", p->fingerprint},
+                     {"mismatch", p->mismatch},
+                     {"created_at", p->created_at},
+                     {"expires_at", p->expires_at}};
+        if (p->mismatch) item["stored_fingerprint"] = p->stored_fingerprint;
+        arr.push_back(std::move(item));
+    }
+    return {{"requests", arr}, {"now", now_s()}};
+}
+
+json SshClientManager::approve_host_key_request(const std::string& id) {
+    std::shared_ptr<PendingHostKey> p;
+    {
+        std::lock_guard<std::mutex> lk(pending_host_keys_mu);
+        prune_pending_host_keys_locked();
+        auto it = pending_host_keys.find(id);
+        if (it == pending_host_keys.end() || !it->second || it->second->status != "pending") {
+            throw Error("not_found", "主机密钥确认请求不存在、已处理或已过期", 404);
+        }
+        p = it->second;
+        p->status = "approved";
+        p->cv.notify_all();
+    }
+    return {{"id", id}, {"decision", "approved"}, {"hostname", p->hostname}, {"port", p->port},
+            {"fingerprint", p->fingerprint}};
+}
+
+json SshClientManager::deny_host_key_request(const std::string& id) {
+    std::shared_ptr<PendingHostKey> p;
+    {
+        std::lock_guard<std::mutex> lk(pending_host_keys_mu);
+        prune_pending_host_keys_locked();
+        auto it = pending_host_keys.find(id);
+        if (it == pending_host_keys.end() || !it->second || it->second->status != "pending") {
+            throw Error("not_found", "主机密钥确认请求不存在、已处理或已过期", 404);
+        }
+        p = it->second;
+        p->status = "denied";
+        p->cv.notify_all();
+    }
+    return {{"id", id}, {"decision", "denied"}};
+}
+
+void SshClientManager::cancel_pending_host_keys() {
+    std::lock_guard<std::mutex> lk(pending_host_keys_mu);
+    for (auto& kv : pending_host_keys) {
+        if (kv.second && kv.second->status == "pending") {
+            kv.second->status = "cancelled";
+            kv.second->cv.notify_all();
+        }
+    }
+    pending_host_keys.clear();
 }
 
 void SshClientManager::close_session(const std::string& id) {
@@ -3255,7 +3556,7 @@ json SshClientManager::deploy_public_key(int64_t host_id, int64_t key_id, const 
 
     std::vector<HostCredentials> chain;
     try {
-        chain = impl.service.host_jump_credentials(host_id);
+        chain = impl.service.host_jump_credentials(host_id, host.hostname);
     } catch (...) {
         crypto::secure_zero(pw);
         crypto::secure_zero(target.stored_password);
@@ -3265,10 +3566,12 @@ json SshClientManager::deploy_public_key(int64_t host_id, int64_t key_id, const 
     creds.host = host;
     creds.use_key = false;
     creds.password = pw;
+    creds.proxy = impl.service.proxy_endpoint_for_host(host.hostname);
+    creds.use_proxy = creds.proxy.valid();
     chain.push_back(std::move(creds));
     AuthorizedKeyDeployResult result;
     try {
-        result = deploy_authorized_key(impl.ssh_dir, chain, target.public_key, target.key_name);
+        result = deploy_authorized_key(impl.service, chain, target.public_key, target.key_name);
     } catch (...) {
         for (auto& c : chain) zero_creds(c);
         crypto::secure_zero(pw);
@@ -3354,7 +3657,7 @@ json SshClientManager::start_upload(const std::string& id, const json& params) {
     }
     if (items.empty()) throw Error("invalid_input", "没有可上传的文件", 400);
 
-    std::vector<HostCredentials> chain = impl.service.host_connection_chain(s->host_id);
+    std::vector<HostCredentials> chain = impl.service.host_connection_chain(s->host_id, s->hostname);
     auto job = std::make_shared<TransferJob>();
     job->id = "j" + crypto::random_hex(8);
     job->session_id = id;
@@ -3443,7 +3746,7 @@ json SshClientManager::start_download(const std::string& id, const json& params)
     });
     if (items.empty()) throw Error("invalid_input", "没有可下载的文件", 400);
 
-    std::vector<HostCredentials> chain = impl.service.host_connection_chain(s->host_id);
+    std::vector<HostCredentials> chain = impl.service.host_connection_chain(s->host_id, s->hostname);
     auto job = std::make_shared<TransferJob>();
     job->id = "j" + crypto::random_hex(8);
     job->session_id = id;
@@ -3527,9 +3830,9 @@ json SshClientManager::exec_command(int64_t host_id, const std::string& command,
                                      size_t max_output_bytes, bool use_sudo) {
     Impl& impl = *impl_;
     if (command.empty()) throw Error("invalid_input", "命令不能为空", 400);
-    if (command.size() > 64 * 1024) throw Error("invalid_input", "命令过长（最多 64KB）", 400);
+    if (command.size() > 256 * 1024) throw Error("invalid_input", "命令过长（最多 256KB）", 400);
     if (command.find('\0') != std::string::npos) throw Error("invalid_input", "命令包含非法字符", 400);
-    timeout_ms = std::clamp(timeout_ms, 500, 300000);
+    timeout_ms = std::clamp(timeout_ms, 500, 600000);
     max_output_bytes = std::clamp<size_t>(max_output_bytes, 1024, 4u << 20);
     const int64_t started = now_s();
     auto start_tp = std::chrono::steady_clock::now();
@@ -3538,7 +3841,7 @@ json SshClientManager::exec_command(int64_t host_id, const std::string& command,
     HostRow host = chain.back().host;
     Conn conn;
     try {
-        conn = open_connection(chain, impl.ssh_dir, kConnectTimeoutMs);
+        conn = open_connection(chain, impl.service, kConnectTimeoutMs);
     } catch (...) {
         for (auto& c : chain) zero_creds(c);
         throw;
@@ -3763,7 +4066,7 @@ json SshClientManager::start_port_forward(const json& rule) {
         std::vector<HostCredentials> chain = impl.service.host_connection_chain(via_host_id);
         Conn test_conn;
         try {
-            test_conn = open_connection(chain, impl.ssh_dir, kConnectTimeoutMs);
+            test_conn = open_connection(chain, impl.service, kConnectTimeoutMs);
         } catch (...) {
             for (auto& c : chain) zero_creds(c);
             throw;
@@ -3804,6 +4107,7 @@ json SshClientManager::start_port_forward(const json& rule) {
     rt->local_port = local_port;
     rt->remote_host = remote_host;
     rt->remote_port = remote_port;
+    rt->persistent = rule.value("auto_start", false);
     rt->listen_fd = lfd;
     rt->started_at = now_s();
     {
@@ -3835,9 +4139,16 @@ json SshClientManager::stop_port_forward(int64_t id) {
     {
         std::lock_guard<std::mutex> lk(impl.forwards_mu);
         auto it = impl.forwards.find(id);
-        if (it == impl.forwards.end()) return Impl::stopped_forward_json(id);
+        if (it == impl.forwards.end()) {
+            std::string err;
+            auto eit = impl.forward_supervisor_errors.find(id);
+            if (eit != impl.forward_supervisor_errors.end()) err = eit->second;
+            impl.forward_supervisor_errors.erase(id);
+            return Impl::stopped_forward_json(id, err);
+        }
         rt = it->second;
         impl.forwards.erase(it);
+        impl.forward_supervisor_errors.erase(id);
     }
     impl.stop_forward_runtime(rt);
     json out = impl.forward_status_json(*rt);
@@ -3849,7 +4160,12 @@ json SshClientManager::forward_status(int64_t id) {
     Impl& impl = *impl_;
     std::lock_guard<std::mutex> lk(impl.forwards_mu);
     auto it = impl.forwards.find(id);
-    if (it == impl.forwards.end()) return Impl::stopped_forward_json(id);
+    if (it == impl.forwards.end()) {
+        std::string err;
+        auto eit = impl.forward_supervisor_errors.find(id);
+        if (eit != impl.forward_supervisor_errors.end()) err = eit->second;
+        return Impl::stopped_forward_json(id, err);
+    }
     return impl.forward_status_json(*it->second);
 }
 
@@ -3877,7 +4193,7 @@ json SshClientManager::ensure_ephemeral_tunnel(int64_t key, int64_t via_host_id,
         std::vector<HostCredentials> chain = impl.service.host_connection_chain(via_host_id);
         Conn test_conn;
         try {
-            test_conn = open_connection(chain, impl.ssh_dir, kConnectTimeoutMs);
+            test_conn = open_connection(chain, impl.service, kConnectTimeoutMs);
         } catch (...) {
             for (auto& c : chain) zero_creds(c);
             throw;
@@ -3966,4 +4282,4 @@ void SshClientManager::stop_forwards_for_host(int64_t via_host_id) {
     if (impl_) impl_->stop_forwards_for_host_impl(via_host_id);
 }
 
-} // namespace km::sshclient
+} // namespace keybox::sshclient

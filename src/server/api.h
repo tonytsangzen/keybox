@@ -5,9 +5,9 @@
 #include <memory>
 #include <string>
 
-namespace km {
+namespace keybox {
 
-// Default fixed loopback port for the dedicated MCP endpoint (overridable by --mcp-port / KEYMAKER_MCP_PORT).
+// Default fixed loopback port for the dedicated MCP endpoint (overridable by --mcp-port / KEYBOX_MCP_PORT).
 constexpr int kDefaultMcpPort = 17321;
 
 class ApiServer {
@@ -30,4 +30,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace km
+} // namespace keybox

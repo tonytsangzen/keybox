@@ -1,3 +1,4 @@
+#include "core/agent_config.h"
 #include "core/app_attention.h"
 #include "core/crypto.h"
 #include "core/error.h"
@@ -52,8 +53,8 @@
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
-using namespace km;
-using km::sshclient::SshClientManager;
+using namespace keybox;
+using keybox::sshclient::SshClientManager;
 
 namespace {
 
@@ -91,8 +92,15 @@ void check_eq_impl(const A& a, const B& b, const char* ea, const char* eb, int l
 }
 #define CHECK_EQ(a, b) check_eq_impl((a), (b), #a, #b, __LINE__)
 
+std::string unit_auto_key(const std::string& fp) {
+    return "unit-auto-approval-key-0000000000000000-" + fp;
+}
+
 json mcp_auth(json params, const std::string& fp = "unit-agent-fingerprint-0001") {
-    if (params.is_object()) params["fingerprint"] = fp;
+    if (params.is_object()) {
+        params["fingerprint"] = fp;
+        if (!params.contains("auto_approval_key")) params["auto_approval_key"] = unit_auto_key(fp);
+    }
     return params;
 }
 
@@ -115,7 +123,7 @@ json mcp_create(McpManager& mgr, json params, const std::string& fp = "unit-agen
             }                                                                                               \
         } catch (const std::exception& e) {                                                                 \
             threw = true;                                                                                   \
-            fail_line(__LINE__, std::string(#expr " threw non-km exception: ") + e.what());                 \
+            fail_line(__LINE__, std::string(#expr " threw non-keybox exception: ") + e.what());                 \
         }                                                                                                   \
         if (!threw) fail_line(__LINE__, std::string(#expr " did not throw (expected ") + std::string(expected_code) + ")"); \
     } while (0)
@@ -207,7 +215,7 @@ bool ssh_keygen_generate(const fs::path& file, const std::string& extra_args) {
 struct TempDir {
     fs::path path;
     TempDir() {
-        path = fs::temp_directory_path() / ("keymaker-test-" + crypto::random_hex(6));
+        path = fs::temp_directory_path() / ("keybox-test-" + crypto::random_hex(6));
         fs::create_directories(path);
     }
     ~TempDir() {
@@ -291,10 +299,13 @@ struct Fixture {
         svc = std::make_unique<Service>(o);
     }
 
-    fs::path db_path() const { return fs::path(data_dir) / "keymaker.db"; }
+    fs::path db_path() const { return fs::path(data_dir) / "keybox.db"; }
 
     void unlock_default() {
         svc->setup_vault("master-pass-123");
+        // Existing tests assume all levels start in the approval flow; product defaults (none=allow)
+        // are covered separately in the security-policy tests.
+        svc->save_global_security_policy({{"none", "approve"}, {"low", "approve"}, {"high", "approve"}});
     }
 };
 
@@ -430,6 +441,57 @@ struct SshdFixture {
     }
     ~SshdFixture() { stop(); }
 };
+
+void pretrust_sshd_host(Fixture& fx, const SshdFixture& sshd) {
+    std::istringstream in(read_text(sshd.host_key.string() + ".pub"));
+    std::string type;
+    std::string key;
+    in >> type >> key;
+    const std::string blob = crypto::b64_decode(key);
+    fx.svc->known_host_trust("127.0.0.1", sshd.port, type, key, crypto::fingerprint(blob));
+}
+
+struct HostKeyDecisionResult {
+    json session;
+    std::string error_code;
+    std::string error_message;
+    json request;
+};
+
+HostKeyDecisionResult create_session_with_host_key_decision(SshClientManager& mgr, const json& params, bool approve,
+                                                            const std::function<void(const json&)>& inspect = {}) {
+    HostKeyDecisionResult out;
+    std::atomic<bool> done{false};
+    std::thread th([&] {
+        try {
+            out.session = mgr.create_session(params);
+        } catch (const Error& e) {
+            out.error_code = e.code;
+            out.error_message = e.what();
+        } catch (const std::exception& e) {
+            out.error_code = "exception";
+            out.error_message = e.what();
+        }
+        done.store(true);
+    });
+    for (int i = 0; i < 300; ++i) {
+        if (done.load()) break;
+        json pending = mgr.list_host_key_requests();
+        if (pending.contains("requests") && pending["requests"].is_array() && !pending["requests"].empty()) {
+            out.request = pending["requests"][0];
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (inspect && out.request.is_object()) inspect(out.request);
+    if (out.request.is_object()) {
+        const std::string id = out.request.value("id", "");
+        if (approve) mgr.approve_host_key_request(id);
+        else mgr.deny_host_key_request(id);
+    }
+    th.join();
+    return out;
+}
 
 struct SseCollector {
     std::string buffer;
@@ -639,6 +701,9 @@ void test_crypto() {
     CHECK_EQ(dashes, 5);
     CHECK(has_upper && has_lower && has_digit && has_symbol);
     CHECK(crypto::generate_passphrase() != pp);
+    std::string attestation_error;
+    CHECK(!platform_auth::consume_biometric_attestation("bogus-attestation", attestation_error));
+    CHECK(!attestation_error.empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1382,74 +1447,44 @@ void test_import_hosts_and_vault() {
         }
     }
 
-    // TCP probe against a local fake SSH banner.
+    // ICMP ping probe against loopback (no TCP/SSH server or login involved).
 #ifndef _WIN32
-    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(listen_fd >= 0);
-    int yes = 1;
-    ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    CHECK(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
-    CHECK(::listen(listen_fd, 4) == 0);
-    socklen_t alen = sizeof(addr);
-    ::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &alen);
-    int probe_port = ntohs(addr.sin_port);
-    std::thread banner_server([listen_fd] {
-        for (int i = 0; i < 3; ++i) {
-            int cfd = ::accept(listen_fd, nullptr, nullptr);
-            if (cfd < 0) break;
-            const char* banner = "SSH-2.0-KeymakerTest_1.0\r\n";
-            ::send(cfd, banner, std::strlen(banner), 0);
-            ::close(cfd);
-        }
-    });
-    json h3 = fx.svc->create_host({{"name", "Local Fake SSH"}, {"hostname", "127.0.0.1"}, {"port", probe_port}, {"username", "tester"}, {"auth_type", "password"}, {"password", "pw"}});
+    json h3 = fx.svc->create_host({{"name", "Local Ping"}, {"hostname", "127.0.0.1"}, {"port", 65000}, {"username", "tester"}, {"auth_type", "password"}, {"password", "pw"}});
     int64_t h3_id = h3["host"]["id"].get<int64_t>();
     json probe = fx.svc->test_host(h3_id);
     CHECK(probe["ok"].get<bool>());
-    CHECK_EQ(probe["banner"].get<std::string>(), std::string("SSH-2.0-KeymakerTest_1.0"));
+    CHECK_EQ(probe["banner"].get<std::string>(), std::string(""));
     CHECK(probe["latency_ms"].get<int>() >= 0);
-    CHECK(probe["host"]["last_connected_at"].is_number());
+    CHECK(probe["host"]["last_connected_at"].is_null());
+    CHECK_EQ(probe["host"]["activity"].get<std::string>(), std::string("never"));
     CHECK_EQ(probe["host"]["probe"]["status"].get<std::string>(), std::string("ok"));
     CHECK(probe["host"]["probe"]["at"].is_number());
-    CHECK_EQ(probe["host"]["probe"]["banner"].get<std::string>(), std::string("SSH-2.0-KeymakerTest_1.0"));
+    CHECK_EQ(probe["host"]["probe"]["banner"].get<std::string>(), std::string(""));
     CHECK_EQ(probe["host"]["probe"]["error"].get<std::string>(), std::string(""));
     CHECK(probe["host"]["probe"]["latency_ms"].is_number());
-    // A host whose last probe succeeded (or was never probed) may connect.
-    CHECK_EQ(fx.svc->connect_host(h3_id, {{"print_only", true}})["command"].get<std::string>(),
-             std::string("ssh -p ") + std::to_string(probe_port) + " -l tester 127.0.0.1");
-    ::shutdown(listen_fd, SHUT_RDWR);
-    ::close(listen_fd);
-    banner_server.join();
-    // Closed port -> failure result, not an exception.
-    int closed_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    sockaddr_in caddr{};
-    caddr.sin_family = AF_INET;
-    caddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    caddr.sin_port = 0;
-    ::bind(closed_fd, reinterpret_cast<sockaddr*>(&caddr), sizeof(caddr));
-    socklen_t clen = sizeof(caddr);
-    ::getsockname(closed_fd, reinterpret_cast<sockaddr*>(&caddr), &clen);
-    int closed_port = ntohs(caddr.sin_port);
-    ::close(closed_fd);
-    json h4 = fx.svc->create_host({{"name", "Closed Port"}, {"hostname", "127.0.0.1"}, {"port", closed_port}, {"username", "tester"}, {"auth_type", "password"}, {"password", "pw"}});
+    // A successful probe must not update manual connection history.
+    fx.svc->mark_host_connected(h3_id);
+    json h3_connected = fx.svc->get_host(h3_id);
+    CHECK(h3_connected["last_connected_at"].is_number());
+    CHECK_EQ(h3_connected["activity"].get<std::string>(), std::string("active"));
+    // Unresolvable target -> failure result, not an exception.
+    json h4 = fx.svc->create_host({{"name", "Ping Failure"}, {"hostname", "unreachable.invalid"}, {"port", 22}, {"username", "tester"}, {"auth_type", "password"}, {"password", "pw"}});
     const int64_t h4_id = h4["host"]["id"].get<int64_t>();
     json probe2 = fx.svc->test_host(h4_id);
     CHECK(!probe2["ok"].get<bool>());
     CHECK(!probe2["error"].get<std::string>().empty());
+    CHECK_EQ(probe2["banner"].get<std::string>(), std::string(""));
     // Failed probes are persisted and disable connecting until a new probe succeeds.
     CHECK_EQ(probe2["host"]["probe"]["status"].get<std::string>(), std::string("failed"));
     CHECK(probe2["host"]["probe"]["at"].is_number());
     CHECK(!probe2["host"]["probe"]["error"].get<std::string>().empty());
     CHECK(probe2["host"]["probe"]["latency_ms"].is_null());
     CHECK_EQ(probe2["host"]["probe"]["banner"].get<std::string>(), std::string(""));
+    CHECK(probe2["host"]["last_connected_at"].is_null());
     CHECK_THROWS_CODE(fx.svc->connect_host(h4_id, {{"print_only", true}}), "host_unreachable");
     CHECK_THROWS_CODE(fx.svc->connect_host(h4_id, json::object()), "host_unreachable");
     // Changing the endpoint clears the stale probe result, so connecting is allowed again (unknown).
-    json h4_moved = fx.svc->update_host(h4_id, {{"port", 22}})["host"];
+    json h4_moved = fx.svc->update_host(h4_id, {{"hostname", "127.0.0.1"}, {"port", 22}})["host"];
     CHECK_EQ(h4_moved["probe"]["status"].get<std::string>(), std::string("unknown"));
     CHECK(h4_moved["probe"]["at"].is_null());
     CHECK_EQ(h4_moved["probe"]["error"].get<std::string>(), std::string(""));
@@ -1994,7 +2029,7 @@ void test_host_group_migration() {
     TempDir tmp;
     fs::path data_dir = tmp.path / "data";
     fs::create_directories(data_dir);
-    fs::path db_path = data_dir / "keymaker.db";
+    fs::path db_path = data_dir / "keybox.db";
     {
         sqlite3* raw = nullptr;
         CHECK(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
@@ -2034,6 +2069,670 @@ void test_host_group_migration() {
     CHECK_EQ(after["groups"][0]["host_count"].get<int>(), 1);
 }
 
+void test_security_policies() {
+#ifndef _WIN32
+    // Product default on a fresh vault: no-risk read-only allowed, low/high require approval flow.
+    {
+        TempDir temp;
+        ServiceOptions opts;
+        opts.data_dir = (temp.path / "data").string();
+        opts.ssh_dir = (temp.path / "ssh").string();
+        opts.kube_dir = (temp.path / "kube").string();
+        opts.kdf_iterations = 2000;
+        opts.sweeper_interval_ms = 0;
+        opts.host_probe_interval_ms = 0;
+        Service svc(opts);
+        svc.setup_vault("policy-default-pass-1");
+        json state = svc.get_security_policies();
+        CHECK_EQ(state["global"]["none"].get<std::string>(), std::string("allow"));
+        CHECK_EQ(state["global"]["low"].get<std::string>(), std::string("approve"));
+        CHECK_EQ(state["global"]["high"].get<std::string>(), std::string("approve"));
+        SecurityPolicyModes defaults = svc.effective_security_policy();
+        CHECK_EQ(defaults.none, std::string("allow"));
+        CHECK_EQ(defaults.low, std::string("approve"));
+        CHECK_EQ(defaults.high, std::string("approve"));
+        CHECK_EQ(state["ssh_global"].get<std::string>(), std::string("approve"));
+        CHECK_EQ(svc.effective_ssh_takeover_policy(), std::string("approve"));
+    }
+
+    Fixture fx;
+    fx.unlock_default();
+    int64_t group_id = fx.svc->create_host_group({{"name", "policy-prod"}})["group"]["id"].get<int64_t>();
+    auto make_host = [&](const std::string& name, bool in_group) {
+        json p = {{"name", name},      {"hostname", "10.20.0.1"}, {"port", 22},
+                  {"username", "u"},   {"auth_type", "password"}, {"password", "PolicyPass-1!"}};
+        if (in_group) p["group_id"] = group_id;
+        return fx.svc->create_host(p)["host"]["id"].get<int64_t>();
+    };
+    const int64_t host_a = make_host("policy-a", true);
+    const int64_t host_b = make_host("policy-b", false);
+
+    // Validation and missing targets.
+    CHECK_THROWS_CODE(fx.svc->save_global_security_policy({{"none", "invalid"}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->save_global_security_policy(json::object()), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->save_global_security_policy({{"low", nullptr}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->save_group_security_policy(999999, {{"low", "allow"}}), "not_found");
+    CHECK_THROWS_CODE(fx.svc->save_host_security_policy(999999, {{"low", "allow"}}), "not_found");
+    CHECK_THROWS_CODE(fx.svc->save_group_security_policy(group_id, {{"low", "bad"}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->save_global_security_policy({{"ssh_mode", "invalid"}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->save_global_security_policy({{"ssh_mode", nullptr}}), "invalid_input");
+
+    // Precedence: device overrides group overrides global, per risk level.
+    fx.svc->save_global_security_policy({{"none", "approve"}, {"low", "deny"}, {"high", "approve"}});
+    fx.svc->save_group_security_policy(group_id, {{"low", "allow"}});
+    fx.svc->save_host_security_policy(host_a, {{"high", "deny"}});
+    SecurityPolicyModes eff_a = fx.svc->effective_security_policy(host_a);
+    CHECK_EQ(eff_a.none, std::string("approve"));
+    CHECK_EQ(eff_a.low, std::string("allow"));
+    CHECK_EQ(eff_a.high, std::string("deny"));
+    SecurityPolicyModes eff_b = fx.svc->effective_security_policy(host_b);
+    CHECK_EQ(eff_b.none, std::string("approve"));
+    CHECK_EQ(eff_b.low, std::string("deny"));
+    CHECK_EQ(eff_b.high, std::string("approve"));
+    json state = fx.svc->get_security_policies();
+    CHECK_EQ(state["groups"].size(), static_cast<size_t>(1));
+    CHECK_EQ(state["groups"][0]["overrides"]["low"].get<std::string>(), std::string("allow"));
+    CHECK(state["groups"][0]["overrides"]["none"].is_null());
+    CHECK_EQ(state["groups"][0]["effective"]["low"].get<std::string>(), std::string("allow"));
+    CHECK_EQ(state["devices"].size(), static_cast<size_t>(2));
+    for (const auto& d : state["devices"]) {
+        if (d["id"].get<int64_t>() == host_a) {
+            CHECK_EQ(d["overrides"]["high"].get<std::string>(), std::string("deny"));
+            CHECK_EQ(d["effective"]["high"].get<std::string>(), std::string("deny"));
+            CHECK_EQ(d["effective"]["low"].get<std::string>(), std::string("allow"));
+        }
+    }
+
+    // SSH takeover policy inherits global -> group -> host and clears back to parent layers.
+    fx.svc->save_global_security_policy({{"ssh_mode", "approve"}});
+    fx.svc->save_group_security_policy(group_id, {{"ssh_mode", "allow"}});
+    fx.svc->save_host_security_policy(host_a, {{"ssh_mode", "deny"}});
+    CHECK_EQ(fx.svc->effective_ssh_takeover_policy(host_a), std::string("deny"));
+    CHECK_EQ(fx.svc->effective_ssh_takeover_policy(host_b), std::string("approve"));
+    json ssh_state = fx.svc->get_security_policies();
+    CHECK_EQ(ssh_state["ssh_global"].get<std::string>(), std::string("approve"));
+    CHECK_EQ(ssh_state["groups"][0]["ssh_override"].get<std::string>(), std::string("allow"));
+    CHECK_EQ(ssh_state["groups"][0]["ssh_effective"].get<std::string>(), std::string("allow"));
+    for (const auto& d : ssh_state["devices"]) {
+        if (d["id"].get<int64_t>() == host_a) {
+            CHECK_EQ(d["ssh_override"].get<std::string>(), std::string("deny"));
+            CHECK_EQ(d["ssh_effective"].get<std::string>(), std::string("deny"));
+        }
+    }
+    fx.svc->save_host_security_policy(host_a, {{"ssh_mode", nullptr}});
+    CHECK_EQ(fx.svc->effective_ssh_takeover_policy(host_a), std::string("allow"));
+    fx.svc->save_group_security_policy(group_id, {{"low", nullptr}, {"none", nullptr}, {"high", nullptr}, {"ssh_mode", nullptr}});
+    CHECK_EQ(fx.svc->effective_ssh_takeover_policy(host_a), std::string("approve"));
+    fx.svc->save_host_security_policy(host_a, {{"high", "deny"}});
+    fx.svc->save_group_security_policy(group_id, {{"low", "allow"}});
+
+    // Clearing overrides falls back to parent layers.
+    fx.svc->save_host_security_policy(host_a, {{"high", nullptr}});
+    eff_a = fx.svc->effective_security_policy(host_a);
+    CHECK_EQ(eff_a.high, std::string("approve"));
+    CHECK_EQ(eff_a.low, std::string("allow"));
+    fx.svc->save_group_security_policy(group_id, {{"low", nullptr}, {"none", nullptr}, {"high", nullptr}});
+    eff_a = fx.svc->effective_security_policy(host_a);
+    CHECK_EQ(eff_a.low, std::string("deny"));
+    state = fx.svc->get_security_policies();
+    CHECK(state["groups"][0]["overrides"]["low"].is_null());
+
+    // MCP integration: default global no-risk allow auto-approves without an auto-approval rule or key.
+    SshClientManager ssh(*fx.svc);
+    McpManager mgr(*fx.svc, ssh);
+    fx.svc->save_global_security_policy({{"none", "allow"}, {"low", "approve"}, {"high", "approve"}});
+    json ro = mgr.create_auth_request({{"client_name", "policy-agent"},
+                                       {"fingerprint", "policy-agent-fp-0001"},
+                                       {"commands", json::array({"list_hosts"})},
+                                       {"duration_seconds", 300}});
+    CHECK_EQ(ro["status"].get<std::string>(), std::string("approved"));
+    CHECK_EQ(ro["auto_approved"].get<bool>(), true);
+    CHECK_EQ(ro["auto_approved_by_policy"].get<bool>(), true);
+    CHECK_EQ(ro["auto_approval_risk_level"].get<std::string>(), std::string("none"));
+    CHECK(ro["token"].get<std::string>().rfind("keybox_mcp_", 0) == 0);
+    CHECK(mgr.list_pending_requests()["requests"].empty());
+
+    auto ssh_command = [&](int64_t host_id, const std::string& command) {
+        return json{{"tool", "ssh_exec"}, {"host_id", host_id}, {"command", command}, {"sudo", false}};
+    };
+
+    // Group allow overrides global low deny; ungrouped host inherits global deny.
+    fx.svc->save_global_security_policy({{"none", "approve"}, {"low", "deny"}, {"high", "approve"}});
+    fx.svc->save_group_security_policy(group_id, {{"low", "allow"}});
+    json low_a = mcp_create(mgr, {{"client_name", "policy-agent"},
+                                  {"commands", json::array({ssh_command(host_a, "rm -f /tmp/policy.tmp")})},
+                                  {"duration_seconds", 300}},
+                            "policy-agent-fp-0001");
+    CHECK_EQ(low_a["risk"]["level"].get<std::string>(), std::string("low"));
+    CHECK_EQ(low_a["status"].get<std::string>(), std::string("approved"));
+    CHECK_EQ(low_a["auto_approved_by_policy"].get<bool>(), true);
+    CHECK_EQ(low_a["auto_approval_risk_level"].get<std::string>(), std::string("low"));
+    CHECK_THROWS_CODE(mcp_create(mgr, {{"client_name", "policy-agent"},
+                                       {"commands", json::array({ssh_command(host_b, "rm -f /tmp/policy.tmp")})},
+                                       {"duration_seconds", 300}},
+                                 "policy-agent-fp-0001"),
+                      "policy_denied");
+
+    // Device deny overrides group allow; clearing it restores group allow.
+    fx.svc->save_host_security_policy(host_a, {{"low", "deny"}});
+    CHECK_THROWS_CODE(mcp_create(mgr, {{"client_name", "policy-agent"},
+                                       {"commands", json::array({ssh_command(host_a, "rm -f /tmp/policy.tmp")})},
+                                       {"duration_seconds", 300}},
+                                 "policy-agent-fp-0001"),
+                      "policy_denied");
+    CHECK_EQ(fx.svc->effective_security_policy(host_a).high, std::string("approve"));
+    fx.svc->save_host_security_policy(host_a, {{"low", nullptr}});
+    json low_a2 = mcp_create(mgr, {{"client_name", "policy-agent"},
+                                   {"commands", json::array({ssh_command(host_a, "echo ok > /tmp/policy.tmp")})},
+                                   {"duration_seconds", 300}},
+                             "policy-agent-fp-0001");
+    CHECK_EQ(low_a2["status"].get<std::string>(), std::string("approved"));
+    CHECK_EQ(low_a2["auto_approved_by_policy"].get<bool>(), true);
+
+    // Global high allow auto-approves; device high deny overrides it.
+    fx.svc->save_global_security_policy({{"none", "approve"}, {"low", "deny"}, {"high", "allow"}});
+    fx.svc->save_host_security_policy(host_a, {{"high", "deny"}});
+    CHECK_THROWS_CODE(mcp_create(mgr, {{"client_name", "policy-agent"},
+                                       {"commands", json::array({ssh_command(host_a, "systemctl restart nginx")})},
+                                       {"duration_seconds", 300}},
+                                 "policy-agent-fp-0001"),
+                      "policy_denied");
+    json high_b = mcp_create(mgr, {{"client_name", "policy-agent"},
+                                   {"commands", json::array({ssh_command(host_b, "systemctl restart nginx")})},
+                                   {"duration_seconds", 300}},
+                             "policy-agent-fp-0001");
+    CHECK_EQ(high_b["risk"]["level"].get<std::string>(), std::string("high"));
+    CHECK_EQ(high_b["status"].get<std::string>(), std::string("approved"));
+    CHECK_EQ(high_b["auto_approved_by_policy"].get<bool>(), true);
+    CHECK_EQ(high_b["auto_approval_risk_level"].get<std::string>(), std::string("high"));
+
+    // Approval mode keeps the existing request flow and same-requester auto-approval cycle.
+    fx.svc->save_global_security_policy({{"none", "approve"}, {"low", "approve"}, {"high", "approve"}});
+    fx.svc->save_host_security_policy(host_a, {{"high", nullptr}});
+    const std::string fp_rule = "policy-rule-fp-0003";
+    json seed = mcp_create(mgr, {{"client_name", "policy-rule"},
+                                 {"commands", json::array({ssh_command(host_a, "systemctl restart nginx")})},
+                                 {"duration_seconds", 600}},
+                           fp_rule);
+    CHECK_EQ(seed["status"].get<std::string>(), std::string("pending"));
+    json approved = mgr.approve_request(seed["request_id"].get<std::string>(),
+                                        {{"ttl_seconds", 600}, {"auto_approve", true}, {"auto_approve_seconds", 600},
+                                         {"auto_approve_allow_low_risk", true}, {"auto_approve_allow_high_risk", true}});
+    CHECK_EQ(approved["auto_rule"].is_null(), false);
+    json rule_auto = mcp_create(mgr, {{"client_name", "policy-rule"},
+                                      {"commands", json::array({ssh_command(host_a, "systemctl restart nginx")})},
+                                      {"duration_seconds", 300}},
+                                fp_rule);
+    CHECK_EQ(rule_auto["status"].get<std::string>(), std::string("approved"));
+    CHECK_EQ(rule_auto["auto_approved"].get<bool>(), true);
+    CHECK_EQ(rule_auto["auto_rule_id"].get<std::string>(), approved["auto_rule"]["id"].get<std::string>());
+    CHECK_EQ(rule_auto["auto_approval_risk_level"].get<std::string>(), std::string("high"));
+
+    // Policy deny overrides an existing auto-approval rule.
+    fx.svc->save_global_security_policy({{"none", "approve"}, {"low", "approve"}, {"high", "deny"}});
+    CHECK_THROWS_CODE(mcp_create(mgr, {{"client_name", "policy-rule"},
+                                       {"commands", json::array({ssh_command(host_a, "systemctl restart nginx")})},
+                                       {"duration_seconds", 300}},
+                                 fp_rule),
+                      "policy_denied");
+
+    // Hosts whose effective policy denies all three risk levels are hidden from default host lists.
+    fx.svc->save_global_security_policy({{"none", "approve"}, {"low", "approve"}, {"high", "approve"}});
+    fx.svc->save_host_security_policy(host_a, {{"none", "deny"}, {"low", "deny"}, {"high", "deny"}});
+    json hidden_hosts = fx.svc->list_hosts(false);
+    CHECK_EQ(hidden_hosts["hidden_forbidden_count"].get<int>(), 1);
+    bool found_host_a = false;
+    for (const auto& h : hidden_hosts["hosts"]) {
+        if (h["id"].get<int64_t>() == host_a) found_host_a = true;
+    }
+    CHECK(!found_host_a);
+    json all_hosts = fx.svc->list_hosts(true);
+    bool found_host_a_all = false;
+    for (const auto& h : all_hosts["hosts"]) {
+        if (h["id"].get<int64_t>() == host_a) found_host_a_all = true;
+    }
+    CHECK(found_host_a_all);
+    CHECK_EQ(all_hosts["hidden_forbidden_count"].get<int>(), 0);
+    fx.svc->save_host_security_policy(host_a, {{"none", nullptr}, {"low", nullptr}, {"high", "deny"}});
+    json partial_hosts = fx.svc->list_hosts(false);
+    bool found_host_a_partial = false;
+    for (const auto& h : partial_hosts["hosts"]) {
+        if (h["id"].get<int64_t>() == host_a) found_host_a_partial = true;
+    }
+    CHECK(found_host_a_partial);
+    CHECK_EQ(partial_hosts["hidden_forbidden_count"].get<int>(), 0);
+
+    // Policy audit trail is recorded without exposing secrets.
+    json audit = fx.svc->list_audit(300);
+    bool saw_policy_update = false, saw_policy_allow = false, saw_policy_deny = false;
+    for (const auto& e : audit["entries"]) {
+        const std::string action = e["action"].get<std::string>();
+        if (action == "security_policy.update") saw_policy_update = true;
+        if (action == "mcp.policy_allow") saw_policy_allow = true;
+        if (action == "mcp.policy_deny") saw_policy_deny = true;
+    }
+    CHECK(saw_policy_update);
+    CHECK(saw_policy_allow);
+    CHECK(saw_policy_deny);
+    mgr.revoke_all();
+    mgr.shutdown();
+    ssh.shutdown();
+#endif
+}
+
+void test_mcp_password_retrieval() {
+#ifndef _WIN32
+    Fixture fx;
+    fx.unlock_default();
+    const std::string secret = "E2E-MCP-Password-Secret-42!";
+    json created = fx.svc->create_password_entry({{"name", "MCP Password Entry"}, {"account", "ops@example.test"},
+                                                  {"password", secret}, {"url", "https://vault.example.test"}})["entry"];
+    const int64_t entry_id = created["id"].get<int64_t>();
+    CHECK_EQ(created["auth_policy"].get<std::string>(), std::string("deny"));
+    CHECK_THROWS_CODE(fx.svc->update_password_entry(entry_id, {{"auth_policy", "sometimes"}}), "invalid_input");
+    json created2 = fx.svc->create_password_entry({{"name", "Other Password Entry"}, {"account", "other@example.test"},
+                                                   {"password", "Other-Secret-99!"}})["entry"];
+    const int64_t other_id = created2["id"].get<int64_t>();
+
+    SshClientManager ssh(*fx.svc);
+    McpManager mgr(*fx.svc, ssh);
+
+    // Password entries default to "deny" for MCP retrieval regardless of host/device policy.
+    fx.svc->save_global_security_policy({{"none", "allow"}, {"low", "approve"}, {"high", "allow"}});
+    CHECK_THROWS_CODE(mcp_create(mgr, {{"client_name", "password-agent"},
+                                       {"commands", json::array({json{{"tool", "get_password"}, {"id", entry_id}}})},
+                                       {"duration_seconds", 600}},
+                                 "SECRET_PASSWORD_FP_DENY"),
+                      "policy_denied");
+    CHECK_EQ(fx.svc->get_password_entry(entry_id)["entry"]["mcp_access"]["request_count"].get<int>(), 1);
+    {
+        bool saw_default_deny_event = false;
+        json deny_events = fx.svc->list_password_access_events(entry_id, 20);
+        for (const auto& e : deny_events["events"]) {
+            if (e.value("event", "") == "policy_denied") saw_default_deny_event = true;
+        }
+        CHECK(saw_default_deny_event);
+    }
+
+    // "approve" keeps mandatory manual approval even when global high-risk mode is "allow".
+    json updated_approve = fx.svc->update_password_entry(entry_id, {{"auth_policy", "approve"}})["entry"];
+    CHECK_EQ(updated_approve["auth_policy"].get<std::string>(), std::string("approve"));
+    const std::string fp = "SECRET_PASSWORD_FP_0001";
+    json req = mcp_create(mgr, {{"client_name", "password-agent"},
+                                {"message", "need password for audit"},
+                                {"commands", json::array({json{{"tool", "get_password"}, {"id", entry_id}}})},
+                                {"duration_seconds", 600}},
+                          fp);
+    CHECK_EQ(req["risk"]["level"].get<std::string>(), std::string("high"));
+    bool saw_password_risk = false;
+    for (const auto& r : req["risk"]["reasons"]) {
+        if (r.value("code", "") == "password_access") saw_password_risk = true;
+    }
+    CHECK(saw_password_risk);
+    CHECK_EQ(req["status"].get<std::string>(), std::string("pending"));
+    CHECK_EQ(req["auto_approved"].get<bool>(), false);
+    CHECK(!req.contains("token"));
+    CHECK(!req.contains("auto_approved_by_policy"));
+    CHECK(req["commands"][0].value("name", "") == "MCP Password Entry");
+    CHECK(req["commands"].dump().find(secret) == std::string::npos);
+    CHECK_EQ(fx.svc->get_password_entry(entry_id)["entry"]["mcp_access"]["request_count"].get<int>(), 2);
+    CHECK_EQ(fx.svc->get_password_entry(entry_id)["entry"]["mcp_access"]["retrieved_count"].get<int>(), 0);
+    json events = fx.svc->list_password_access_events(entry_id, 20);
+    bool saw_requested_event = false;
+    for (const auto& e : events["events"]) {
+        if (e.value("event", "") == "requested") saw_requested_event = true;
+        CHECK(e.value("event", "") != "retrieved");
+    }
+    CHECK(saw_requested_event);
+
+    // Auto-approval rules cannot be created for password retrieval or bypass manual approval.
+    CHECK_THROWS_CODE(mgr.approve_request(req["request_id"].get<std::string>(),
+                                          {{"auto_approve", true}, {"auto_approve_seconds", 600}}),
+                      "invalid_input");
+
+    const int64_t host_id = fx.svc->create_host({{"name", "password-rule-host"}, {"hostname", "10.30.0.1"},
+                                                 {"username", "u"}, {"auth_type", "password"}, {"password", "HostPass-1!"}})
+                                ["host"]["id"]
+                                    .get<int64_t>();
+    fx.svc->save_global_security_policy({{"none", "allow"}, {"low", "approve"}, {"high", "approve"}});
+    const std::string rule_fp = "SECRET_PASSWORD_RULE_FP_0002";
+    json seed = mcp_create(mgr, {{"client_name", "password-rule-agent"},
+                                 {"commands", json::array({json{{"tool", "ssh_exec"}, {"host_id", host_id},
+                                                                {"command", "systemctl restart nginx"}, {"sudo", false}}})},
+                                 {"duration_seconds", 600}},
+                           rule_fp);
+    CHECK_EQ(seed["status"].get<std::string>(), std::string("pending"));
+    json seed_approved = mgr.approve_request(seed["request_id"].get<std::string>(),
+                                             {{"ttl_seconds", 600}, {"auto_approve", true}, {"auto_approve_seconds", 600},
+                                              {"auto_approve_allow_low_risk", true}, {"auto_approve_allow_high_risk", true}});
+    CHECK_EQ(seed_approved["auto_rule"].is_null(), false);
+    json pw_with_rule = mcp_create(mgr, {{"client_name", "password-rule-agent"},
+                                         {"commands", json::array({json{{"tool", "get_password"}, {"id", entry_id}}})},
+                                         {"duration_seconds", 600}},
+                                   rule_fp);
+    CHECK_EQ(pw_with_rule["status"].get<std::string>(), std::string("pending"));
+    CHECK_EQ(pw_with_rule["auto_approved"].get<bool>(), false);
+    CHECK_EQ(pw_with_rule["auto_approval_blocked_by_manual_approval"].get<bool>(), true);
+    mgr.deny_request(pw_with_rule["request_id"].get<std::string>());
+
+    // Manual approval issues an ephemeral grant whose requester identity is never persisted.
+    json approved = mgr.approve_request(req["request_id"].get<std::string>(), {{"ttl_seconds", 600}});
+    CHECK_EQ(approved["grant"]["client_name"].get<std::string>(), std::string("密码箱请求"));
+    bool has_password_scope = false;
+    for (const auto& s : approved["grant"]["scopes"]) {
+        if (s.get<std::string>() == "password") has_password_scope = true;
+    }
+    CHECK(has_password_scope);
+    const std::string token = approved["grant"]["token"].get<std::string>();
+    CHECK(token.rfind("keybox_mcp_", 0) == 0);
+    const std::string grant_id = approved["grant"]["id"].get<std::string>();
+    CHECK_EQ(sqlite_scalar(fx.db_path(), "SELECT COUNT(*) FROM mcp_grants WHERE id = '" + grant_id + "'"), std::string("0"));
+    CHECK_EQ(sqlite_scalar(fx.db_path(), "SELECT COUNT(*) FROM mcp_grants WHERE commands_json LIKE '%get_password%'"), std::string("0"));
+    json loaded_state = fx.svc->mcp_load_state();
+    CHECK(loaded_state.dump().find("get_password") == std::string::npos);
+    bool saw_approved_event = false;
+    json approved_events = fx.svc->list_password_access_events(entry_id, 20);
+    for (const auto& e : approved_events["events"]) {
+        if (e.value("event", "") == "approved") saw_approved_event = true;
+    }
+    CHECK(saw_approved_event);
+    CHECK_EQ(fx.svc->get_password_entry(entry_id)["entry"]["mcp_access"]["request_count"].get<int>(), 3);
+
+    // Tool listing exposes get_password only for this grant.
+    auto list = mgr.handle_rpc(token, {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/list"}});
+    bool saw_tool = false;
+    for (const auto& t : list.body["result"]["tools"]) {
+        if (t["name"].get<std::string>() == "get_password") saw_tool = true;
+    }
+    CHECK(saw_tool);
+
+    // Wrong entry is rejected by the exact command whitelist without consuming the grant.
+    auto wrong = mgr.handle_rpc(token, {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/call"},
+                                        {"params", {{"name", "get_password"}, {"arguments", {{"id", other_id}}}}}});
+    CHECK_EQ(wrong.http_status, 200);
+    CHECK_EQ(wrong.body["error"]["code"].get<int>(), -32004);
+
+    // Retrieve the password once; the command/grant is consumed immediately afterwards.
+    auto got = mgr.handle_rpc(token, {{"jsonrpc", "2.0"}, {"id", 3}, {"method", "tools/call"},
+                                      {"params", {{"name", "get_password"}, {"arguments", {{"id", entry_id}}}}}});
+    CHECK_EQ(got.http_status, 200);
+    CHECK_EQ(got.body["result"]["isError"].get<bool>(), false);
+    json payload = json::parse(got.body["result"]["content"][0]["text"].get<std::string>());
+    CHECK_EQ(payload["password"].get<std::string>(), secret);
+    CHECK_EQ(payload["name"].get<std::string>(), std::string("MCP Password Entry"));
+    CHECK_EQ(payload["ephemeral"].get<bool>(), true);
+    CHECK_EQ(fx.svc->get_password_entry(entry_id)["entry"]["mcp_access"]["retrieved_count"].get<int>(), 1);
+    bool saw_retrieved_event = false;
+    json retrieved_events = fx.svc->list_password_access_events(entry_id, 20);
+    for (const auto& e : retrieved_events["events"]) {
+        if (e.value("event", "") == "retrieved") saw_retrieved_event = true;
+    }
+    CHECK(saw_retrieved_event);
+    json again_args = {{"id", entry_id}};
+    json again_params = {{"name", "get_password"}, {"arguments", again_args}};
+    json again_req = {{"jsonrpc", "2.0"}, {"id", 4}, {"method", "tools/call"}, {"params", again_params}};
+    auto again = mgr.handle_rpc(token, again_req);
+    CHECK_EQ(again.http_status, 401);
+    CHECK(got.body.dump().find(fp) == std::string::npos);
+    CHECK(got.body.dump().find("password-agent") == std::string::npos);
+
+    // Denied requests record denied events; policy deny records policy_denied.
+    json req2 = mcp_create(mgr, {{"client_name", "password-agent"},
+                                 {"commands", json::array({json{{"tool", "get_password"}, {"id", entry_id}}})},
+                                 {"duration_seconds", 300}},
+                           "SECRET_PASSWORD_FP_0003");
+    CHECK_EQ(req2["status"].get<std::string>(), std::string("pending"));
+    mgr.deny_request(req2["request_id"].get<std::string>());
+    bool saw_denied_event = false;
+    json denied_events = fx.svc->list_password_access_events(entry_id, 30);
+    for (const auto& e : denied_events["events"]) {
+        if (e.value("event", "") == "denied") saw_denied_event = true;
+    }
+    CHECK(saw_denied_event);
+    // "allow" auto-approves the password entry request without persisting requester identity.
+    json updated_allow = fx.svc->update_password_entry(entry_id, {{"auth_policy", "allow"}})["entry"];
+    CHECK_EQ(updated_allow["auth_policy"].get<std::string>(), std::string("allow"));
+    const std::string allow_fp = "SECRET_PASSWORD_ALLOW_FP_0005";
+    json auto_req = mcp_create(mgr, {{"client_name", "password-allow-agent"},
+                                     {"commands", json::array({json{{"tool", "get_password"}, {"id", entry_id}}})},
+                                     {"duration_seconds", 600}},
+                               allow_fp);
+    CHECK_EQ(auto_req["status"].get<std::string>(), std::string("approved"));
+    CHECK_EQ(auto_req["auto_approved"].get<bool>(), true);
+    CHECK_EQ(auto_req["auto_approved_by_policy"].get<bool>(), true);
+    CHECK(!auto_req.contains("grant"));
+    CHECK(auto_req["client_name"].get<std::string>() == "密码箱请求");
+    CHECK(auto_req.dump().find("password-allow-agent") == std::string::npos);
+    CHECK(auto_req.dump().find(allow_fp) == std::string::npos);
+    const std::string auto_token = auto_req["token"].get<std::string>();
+    CHECK_EQ(sqlite_scalar(fx.db_path(), "SELECT COUNT(*) FROM mcp_grants WHERE commands_json LIKE '%get_password%'"),
+             std::string("0"));
+    auto auto_get = mgr.handle_rpc(auto_token, {{"jsonrpc", "2.0"}, {"id", 5}, {"method", "tools/call"},
+                                                {"params", {{"name", "get_password"}, {"arguments", {{"id", entry_id}}}}}});
+    CHECK_EQ(auto_get.http_status, 200);
+    CHECK_EQ(auto_get.body["result"]["isError"].get<bool>(), false);
+    json auto_payload = json::parse(auto_get.body["result"]["content"][0]["text"].get<std::string>());
+    CHECK_EQ(auto_payload["password"].get<std::string>(), secret);
+    CHECK_EQ(fx.svc->get_password_entry(entry_id)["entry"]["mcp_access"]["retrieved_count"].get<int>(), 2);
+    bool saw_auto_approved_event = false;
+    json auto_events = fx.svc->list_password_access_events(entry_id, 40);
+    for (const auto& e : auto_events["events"]) {
+        if (e.value("event", "") == "approved") saw_auto_approved_event = true;
+    }
+    CHECK(saw_auto_approved_event);
+
+    // Explicit entry "deny" rejects immediately and records policy_denied.
+    fx.svc->update_password_entry(entry_id, {{"auth_policy", "deny"}});
+    CHECK_THROWS_CODE(mcp_create(mgr, {{"client_name", "password-agent"},
+                                       {"commands", json::array({json{{"tool", "get_password"}, {"id", entry_id}}})},
+                                       {"duration_seconds", 300}},
+                                 "SECRET_PASSWORD_FP_0004"),
+                      "policy_denied");
+    bool saw_policy_denied_event = false;
+    json policy_denied_events = fx.svc->list_password_access_events(entry_id, 40);
+    for (const auto& e : policy_denied_events["events"]) {
+        if (e.value("event", "") == "policy_denied") saw_policy_denied_event = true;
+    }
+    CHECK(saw_policy_denied_event);
+
+    // Requester identity must not be persisted in audit entries for password operations.
+    json audit = fx.svc->list_audit(400);
+    bool saw_pw_request_audit = false;
+    bool saw_pw_retrieved_audit = false;
+    for (const auto& e : audit["entries"]) {
+        const std::string action = e["action"].get<std::string>();
+        if (action == "password.mcp_request") saw_pw_request_audit = true;
+        if (action == "password.mcp_retrieved") saw_pw_retrieved_audit = true;
+        if (action.rfind("mcp.", 0) == 0 || action.rfind("password.mcp_", 0) == 0) {
+            const std::string subject = e["subject"].get<std::string>();
+            const std::string detail = e["detail"].get<std::string>();
+            if (action == "password.mcp_request" || action == "password.mcp_retrieved" ||
+                action == "mcp.authorize" || action == "mcp.deny" || action == "mcp.policy_deny" ||
+                action == "mcp.policy_allow") {
+                CHECK(subject.find("password-agent") == std::string::npos);
+                CHECK(subject.find("password-allow-agent") == std::string::npos);
+                CHECK(detail.find("password-agent") == std::string::npos);
+                CHECK(detail.find("password-allow-agent") == std::string::npos);
+                CHECK(detail.find(fp) == std::string::npos);
+                CHECK(detail.find(allow_fp) == std::string::npos);
+                CHECK(detail.find(secret) == std::string::npos);
+            }
+        }
+    }
+    CHECK(saw_pw_request_audit);
+    CHECK(saw_pw_retrieved_audit);
+
+    mgr.revoke_all();
+    mgr.shutdown();
+    ssh.shutdown();
+#endif
+}
+
+void test_custom_proxies() {
+#ifndef _WIN32
+    Fixture fx;
+    fx.unlock_default();
+    const int64_t key_id = fx.svc->create_key({{"name", "proxy-key"}, {"type", "ed25519"}})["key"]["id"].get<int64_t>();
+    const int64_t jump_id = fx.svc->create_host({{"name", "proxy-jump"}, {"hostname", "10.8.9.1"}, {"username", "ops"},
+                                                 {"auth_type", "key"}, {"key_id", key_id}, {"is_jump", true}})["host"]["id"].get<int64_t>();
+
+    json p1 = fx.svc->create_proxy({{"name", "公司 HTTP"}, {"type", "http"}, {"host", "proxy.corp"}, {"port", 8080},
+                                    {"username", "alice"}, {"password", "proxy-secret-1"}})["proxy"];
+    CHECK_EQ(p1["type"].get<std::string>(), std::string("http"));
+    CHECK_EQ(p1["has_password"].get<bool>(), true);
+    CHECK(p1.dump().find("proxy-secret-1") == std::string::npos);
+    CHECK(!p1.contains("password"));
+    json p2 = fx.svc->create_proxy({{"name", "本地 SOCKS"}, {"type", "socks4a"}, {"host", "127.0.0.1"}, {"port", 1081}})["proxy"];
+    CHECK_EQ(p2["has_password"].get<bool>(), false);
+    CHECK_THROWS_CODE(fx.svc->create_proxy({{"name", "公司 http"}, {"type", "http"}, {"host", "x"}, {"port", 1}}), "proxy_exists");
+    CHECK_THROWS_CODE(fx.svc->create_proxy({{"name", "bad"}, {"type", "ftp"}, {"host", "x"}, {"port", 1}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->create_proxy({{"name", "bad"}, {"type", "http"}, {"host", "x"}, {"port", 0}}), "invalid_input");
+    CHECK_EQ(fx.svc->list_proxies()["proxies"].size(), static_cast<size_t>(2));
+    const int64_t p1_id = p1["id"].get<int64_t>();
+    const int64_t p2_id = p2["id"].get<int64_t>();
+    CHECK_EQ(sqlite_scalar(fx.db_path(), "SELECT password_enc LIKE 'v1:%' FROM proxies WHERE id = " + std::to_string(p1_id)),
+             std::string("1"));
+    json p2_updated = fx.svc->update_proxy(p2_id, {{"name", "本地 SOCKS5"}, {"type", "socks5"}, {"port", 1080},
+                                                    {"username", "bob"}, {"password", "socks-secret"}})["proxy"];
+    CHECK_EQ(p2_updated["name"].get<std::string>(), std::string("本地 SOCKS5"));
+    CHECK_EQ(p2_updated["type"].get<std::string>(), std::string("socks5"));
+    CHECK_EQ(p2_updated["port"].get<int>(), 1080);
+    CHECK_EQ(p2_updated["has_password"].get<bool>(), true);
+    json p2_keep = fx.svc->update_proxy(p2_id, {{"name", "本地 SOCKS5"}, {"password", ""}})["proxy"];
+    CHECK_EQ(p2_keep["has_password"].get<bool>(), true);
+
+    // Host default proxy and per-IP proxy overrides.
+    json host = fx.svc->create_host({{"name", "proxy-host"}, {"hostname", "10.8.0.1"}, {"extra_ips", json::array({"10.8.0.2"})},
+                                     {"username", "u"}, {"auth_type", "key"}, {"key_id", key_id},
+                                     {"proxy_id", p1_id}, {"address_proxies", json{{"10.8.0.2", p2_id}}}})["host"];
+    const int64_t host_id = host["id"].get<int64_t>();
+    CHECK_EQ(host["proxy_id"].get<int64_t>(), p1_id);
+    CHECK_EQ(host["proxy"]["name"].get<std::string>(), std::string("公司 HTTP"));
+    CHECK_EQ(host["uses_proxy"].get<bool>(), true);
+    CHECK_EQ(host["uses_jump"].get<bool>(), false);
+    CHECK_EQ(host["address_proxies"]["10.8.0.2"].get<int64_t>(), p2_id);
+    auto addr_info = [](const json& h, const std::string& address) -> json {
+        for (const auto& item : h["addresses"]) {
+            if (item.value("address", "") == address) return item;
+        }
+        return json();
+    };
+    CHECK_EQ(addr_info(host, "10.8.0.1")["route_mode"].get<std::string>(), std::string("proxy"));
+    CHECK_EQ(addr_info(host, "10.8.0.1")["proxy_id"].get<int64_t>(), p1_id);
+    CHECK_EQ(addr_info(host, "10.8.0.2")["route_mode"].get<std::string>(), std::string("proxy"));
+    CHECK_EQ(addr_info(host, "10.8.0.2")["proxy_id"].get<int64_t>(), p2_id);
+    auto chain_host = fx.svc->host_connection_chain(host_id, std::string("10.8.0.2"), true);
+    CHECK_EQ(chain_host.size(), static_cast<size_t>(1));
+    CHECK_EQ(chain_host[0].host.hostname, std::string("10.8.0.2"));
+    CHECK(chain_host[0].use_proxy);
+    CHECK(chain_host[0].proxy.valid());
+    CHECK_EQ(static_cast<int>(chain_host[0].proxy.type), static_cast<int>(ProxyType::Socks5));
+    CHECK_EQ(chain_host[0].proxy.host, std::string("127.0.0.1"));
+    CHECK_EQ(chain_host[0].proxy.port, 1080);
+    json c_proxy = fx.svc->connect_host(host_id, {{"print_only", true}, {"address", "10.8.0.2"}});
+    CHECK(c_proxy["jump"].is_null());
+    CHECK_EQ(c_proxy["proxy"]["id"].get<int64_t>(), p2_id);
+    CHECK(c_proxy["command"].get<std::string>().find(" -J ") == std::string::npos);
+    CHECK(c_proxy["command"].get<std::string>().find("ProxyCommand") != std::string::npos);
+    CHECK(c_proxy["command"].get<std::string>().find("127.0.0.1:1080") != std::string::npos);
+
+    // Per-IP proxy overrides host default jump; primary still uses the jump chain.
+    json jump_target = fx.svc->create_host({{"name", "mixed-target"}, {"hostname", "10.8.1.1"},
+                                            {"extra_ips", json::array({"10.8.1.2"})},
+                                            {"username", "u"}, {"auth_type", "key"}, {"key_id", key_id},
+                                            {"jump_host_id", jump_id}, {"address_proxies", json{{"10.8.1.2", p2_id}}},
+                                            {"address_ports", json{{"10.8.1.2", 2222}}}})["host"];
+    const int64_t mixed_id = jump_target["id"].get<int64_t>();
+    CHECK_EQ(jump_target["uses_jump"].get<bool>(), true);
+    CHECK_EQ(addr_info(jump_target, "10.8.1.1")["route_mode"].get<std::string>(), std::string("jump"));
+    CHECK_EQ(addr_info(jump_target, "10.8.1.2")["route_mode"].get<std::string>(), std::string("proxy"));
+    CHECK_EQ(addr_info(jump_target, "10.8.1.1")["port"].get<int>(), 22);
+    CHECK_EQ(addr_info(jump_target, "10.8.1.2")["port"].get<int>(), 2222);
+    CHECK_EQ(jump_target["address_ports"]["10.8.1.2"].get<int>(), 2222);
+    auto mixed_primary = fx.svc->host_connection_chain(mixed_id, std::string("10.8.1.1"), true);
+    CHECK_EQ(mixed_primary.size(), static_cast<size_t>(2));
+    CHECK_EQ(mixed_primary[0].host.id, jump_id);
+    CHECK_EQ(mixed_primary[1].host.hostname, std::string("10.8.1.1"));
+    CHECK(!mixed_primary[1].use_proxy);
+    auto mixed_extra = fx.svc->host_connection_chain(mixed_id, std::string("10.8.1.2"), true);
+    CHECK_EQ(mixed_extra.size(), static_cast<size_t>(1));
+    CHECK_EQ(mixed_extra[0].host.hostname, std::string("10.8.1.2"));
+    CHECK_EQ(mixed_extra[0].host.port, 2222);
+    CHECK(mixed_extra[0].use_proxy);
+    CHECK_EQ(mixed_extra[0].proxy.port, 1080);
+    json c_mixed = fx.svc->connect_host(mixed_id, {{"print_only", true}, {"address", "10.8.1.2"}});
+    CHECK(c_mixed["jump"].is_null());
+    CHECK(c_mixed["command"].get<std::string>().find(" -J ") == std::string::npos);
+    CHECK(c_mixed["command"].get<std::string>().find("ProxyCommand") != std::string::npos);
+    CHECK(c_mixed["command"].get<std::string>().find(" -p 2222 ") != std::string::npos);
+    json c_mixed_primary = fx.svc->connect_host(mixed_id, {{"print_only", true}, {"address", "10.8.1.1"}});
+    CHECK(c_mixed_primary["jump"]["chain"].size() == 1);
+    CHECK_EQ(c_mixed_primary["jump"]["chain"][0]["host_id"].get<int64_t>(), jump_id);
+
+    // Validation and mutual exclusion.
+    CHECK_THROWS_CODE(fx.svc->create_host({{"name", "both"}, {"hostname", "10.8.2.1"}, {"username", "u"},
+                                           {"auth_type", "key"}, {"key_id", key_id}, {"jump_host_id", jump_id}, {"proxy_id", p1_id}}),
+                      "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->update_host(mixed_id, {{"jump_host_id", jump_id}, {"proxy_id", p1_id}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->update_host(mixed_id, {{"address_jumps", json{{"10.8.1.2", jump_id}}},
+                                                     {"address_proxies", json{{"10.8.1.2", p1_id}}}}),
+                      "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->update_host(mixed_id, {{"address_proxies", json{{"10.9.9.9", p1_id}}}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->update_host(mixed_id, {{"address_proxies", json{{"10.8.1.2", 99999}}}}), "not_found");
+    CHECK_THROWS_CODE(fx.svc->update_host(mixed_id, {{"proxy_id", 99999}}), "not_found");
+    CHECK_THROWS_CODE(fx.svc->update_host(mixed_id, {{"address_ports", json{{"10.8.1.2", 0}}}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->update_host(mixed_id, {{"address_ports", json{{"10.9.9.9", 22}}}}), "invalid_input");
+
+    // Deleting a proxy clears host defaults and per-IP references; the IP falls back to the host default jump.
+    fx.svc->delete_proxy(p2_id);
+    json after_del_p2 = fx.svc->get_host(mixed_id);
+    CHECK(!after_del_p2["address_proxies"].contains("10.8.1.2"));
+    CHECK_EQ(addr_info(after_del_p2, "10.8.1.2")["route_mode"].get<std::string>(), std::string("jump"));
+    CHECK_EQ(addr_info(after_del_p2, "10.8.1.2")["jump_source"].get<std::string>(), std::string("host"));
+    fx.svc->delete_proxy(p1_id);
+    json after_del_p1 = fx.svc->get_host(host_id);
+    CHECK(after_del_p1["proxy_id"].is_null());
+    CHECK(after_del_p1["proxy"].is_null());
+    fx.svc->delete_host(mixed_id);
+    fx.svc->delete_host(host_id);
+#endif
+}
+void test_biometric_local_keychain() {
+#ifdef __APPLE__
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("keybox-local-kc-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    const std::string path = (dir / "vault.keychain-db").string();
+    const std::string account = "keybox-test-account";
+    std::string error;
+    bool exists = false;
+    CHECK(platform_auth::vault_keychain_has_item(path, account, exists, error));
+    CHECK(!exists);
+    std::string key(32, 'A');
+    CHECK(platform_auth::vault_keychain_store(path, account, key, error));
+    CHECK(platform_auth::vault_keychain_has_item(path, account, exists, error));
+    CHECK(exists);
+    std::string loaded;
+    bool not_found = false;
+    CHECK(platform_auth::vault_keychain_load(path, account, loaded, not_found, error));
+    CHECK_EQ(loaded, key);
+    std::string key2(32, 'Z');
+    CHECK(platform_auth::vault_keychain_store(path, account, key2, error));
+    loaded.clear();
+    not_found = false;
+    CHECK(platform_auth::vault_keychain_load(path, account, loaded, not_found, error));
+    CHECK_EQ(loaded, key2);
+    CHECK(platform_auth::vault_keychain_delete(path, account, error));
+    CHECK(platform_auth::vault_keychain_has_item(path, account, exists, error));
+    CHECK(!exists);
+    loaded.clear();
+    not_found = false;
+    CHECK(!platform_auth::vault_keychain_load(path, account, loaded, not_found, error));
+    CHECK(not_found);
+    fs::remove_all(dir);
+#endif
+}
+
 void test_host_activity_classification() {
     Fixture fx;
     fx.unlock_default();
@@ -2071,40 +2770,38 @@ void test_host_activity_classification() {
     CHECK_EQ(activity_of(h_edge_active), std::string("active"));
     CHECK_EQ(activity_of(h_edge_history), std::string("history"));
 
-    // Reconnecting a history host through the real probe path flips it back to active.
+    // Probing reachability does not change manual connection history.
 #ifndef _WIN32
-    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(listen_fd >= 0);
-    int yes = 1;
-    ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    CHECK(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
-    CHECK(::listen(listen_fd, 4) == 0);
-    socklen_t alen = sizeof(addr);
-    ::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &alen);
-    const int probe_port = ntohs(addr.sin_port);
-    std::thread banner_server([listen_fd] {
-        int cfd = ::accept(listen_fd, nullptr, nullptr);
-        if (cfd >= 0) {
-            const char* banner = "SSH-2.0-ActivityTest\r\n";
-            ::send(cfd, banner, std::strlen(banner), 0);
-            ::close(cfd);
-        }
-    });
-    json probe_host = fx.svc->create_host({{"name", "probe-me"}, {"hostname", "127.0.0.1"}, {"port", probe_port}, {"username", "tester"}, {"auth_type", "password"}, {"password", "pw"}})["host"];
+    json probe_host = fx.svc->create_host({{"name", "probe-me"}, {"hostname", "127.0.0.1"}, {"port", 22}, {"username", "tester"}, {"auth_type", "password"}, {"password", "pw"}})["host"];
     const int64_t probe_id = probe_host["id"].get<int64_t>();
     CHECK_EQ(probe_host["activity"].get<std::string>(), std::string("never"));
     json probe = fx.svc->test_host(probe_id);
     CHECK(probe["ok"].get<bool>());
-    CHECK_EQ(probe["host"]["activity"].get<std::string>(), std::string("active"));
+    CHECK(probe["host"]["last_connected_at"].is_null());
+    CHECK_EQ(probe["host"]["activity"].get<std::string>(), std::string("never"));
+    CHECK_EQ(activity_of(probe_id), std::string("never"));
+    // Only an explicit manual connection updates the last-connected time.
+    fx.svc->mark_host_connected(probe_id);
     CHECK_EQ(activity_of(probe_id), std::string("active"));
-    ::shutdown(listen_fd, SHUT_RDWR);
-    ::close(listen_fd);
-    banner_server.join();
 #endif
+    // One-time migration rebuilds manual connection history from connect audit entries,
+    // discarding historical timestamps that were written by probes.
+    fx.svc->record_audit("ssh.connect", "host", h_history, "history-host", "manual test connect");
+    sqlite_exec(fx.db_path(), "DELETE FROM meta WHERE key = 'host_history_manual_only'");
+    fx.svc->lock_vault();
+    fx.svc->unlock_vault("master-pass-123");
+    {
+        json rebuilt = fx.svc->list_hosts()["hosts"];
+        bool saw_never = false;
+        bool saw_manual = false;
+        for (const auto& h : rebuilt) {
+            const int64_t id = h["id"].get<int64_t>();
+            if (id == h_never) saw_never = h["last_connected_at"].is_null();
+            if (id == h_history) saw_manual = h["last_connected_at"].is_number() && h["activity"] == "active";
+        }
+        CHECK(saw_never);
+        CHECK(saw_manual);
+    }
     // Activity classification is present alongside groups.
     json groups_hosts = fx.svc->list_hosts();
     CHECK(groups_hosts.contains("groups"));
@@ -2115,8 +2812,55 @@ void test_host_activity_classification() {
     }
 }
 
+void test_proxy_rules() {
+    ProxySettings settings;
+    settings.endpoint.type = ProxyType::Socks5;
+    settings.endpoint.host = "127.0.0.1";
+    settings.endpoint.port = 1080;
+    settings.exceptions = {"*.local", "192.168.0.0/16", "169.254/16", "example.com", "10.0.0.*"};
+    CHECK(proxy_bypasses_host(settings, "localhost", false));
+    CHECK(proxy_bypasses_host(settings, "127.0.0.1", false));
+    CHECK(proxy_bypasses_host(settings, "::1", false));
+    CHECK(proxy_bypasses_host(settings, "printer.local", false));
+    CHECK(proxy_bypasses_host(settings, "192.168.5.10", false));
+    CHECK(proxy_bypasses_host(settings, "169.254.1.2", false));
+    CHECK(proxy_bypasses_host(settings, "10.0.0.42", false));
+    CHECK(proxy_bypasses_host(settings, "example.com", false));
+    CHECK(!proxy_bypasses_host(settings, "github.com", false));
+    CHECK(!proxy_bypasses_host(settings, "10.91.8.83", false));
+    CHECK(settings.endpoint.valid());
+    CHECK_EQ(settings.endpoint.type_label(), std::string("socks5"));
+#ifndef _WIN32
+    ::setenv("KEYBOX_PROXY_URL", "socks5://user:pass@127.0.0.1:1085", 1);
+    ProxySettings detected = detect_system_proxy();
+    CHECK_EQ(detected.endpoint.type_label(), std::string("socks5"));
+    CHECK_EQ(detected.endpoint.host, std::string("127.0.0.1"));
+    CHECK_EQ(detected.endpoint.port, 1085);
+    CHECK_EQ(detected.endpoint.username, std::string("user"));
+    CHECK_EQ(detected.endpoint.password, std::string("pass"));
+    ::setenv("KEYBOX_PROXY_URL", "socks4a://uid@127.0.0.1:1081", 1);
+    detected = detect_system_proxy();
+    CHECK_EQ(detected.endpoint.type_label(), std::string("socks4a"));
+    CHECK_EQ(detected.endpoint.host, std::string("127.0.0.1"));
+    CHECK_EQ(detected.endpoint.port, 1081);
+    CHECK_EQ(detected.endpoint.username, std::string("uid"));
+    ::setenv("KEYBOX_PROXY_URL", "socks4://127.0.0.1:1082", 1);
+    detected = detect_system_proxy();
+    CHECK_EQ(detected.endpoint.type_label(), std::string("socks4"));
+    CHECK_EQ(detected.endpoint.port, 1082);
+    ::setenv("KEYBOX_PROXY_URL", "http://proxy.corp:8080", 1);
+    detected = detect_system_proxy();
+    CHECK_EQ(detected.endpoint.type_label(), std::string("http"));
+    CHECK_EQ(detected.endpoint.host, std::string("proxy.corp"));
+    CHECK_EQ(detected.endpoint.port, 8080);
+    ::unsetenv("KEYBOX_PROXY_URL");
+    ::setenv("KEYBOX_SYSTEM_PROXY", "0", 1);
+    CHECK(!detect_system_proxy().endpoint.valid());
+#endif
+}
+
 void test_terminal_and_connect() {
-    using namespace km::terminal;
+    using namespace keybox::terminal;
     SshTarget t{"deploy", "10.0.0.5", 22, ""};
     CHECK_EQ(build_ssh_command(t), std::string("ssh -l deploy 10.0.0.5"));
     t.port = 2222;
@@ -2189,7 +2933,7 @@ void test_terminal_and_connect() {
     CHECK_EQ(c6["warnings"].size(), static_cast<size_t>(1));
 
     // Legacy rows that look like ssh options are refused instead of executed.
-    sqlite_exec(fx.db_path(), "UPDATE hosts SET hostname = '-oProxyCommand=touch /tmp/keymaker_pwned' WHERE id = " + std::to_string(host_id));
+    sqlite_exec(fx.db_path(), "UPDATE hosts SET hostname = '-oProxyCommand=touch /tmp/keybox_pwned' WHERE id = " + std::to_string(host_id));
     CHECK_THROWS_CODE(fx.svc->connect_host(host_id, {{"print_only", true}}), "invalid_host");
     sqlite_exec(fx.db_path(), "UPDATE hosts SET hostname = '10.0.0.5' WHERE id = " + std::to_string(host_id));
 
@@ -2207,7 +2951,7 @@ void test_terminal_and_connect() {
     const std::string old_path = std::getenv("PATH") ? std::getenv("PATH") : "";
     const std::string new_path = bin.string() + ":" + old_path;
     ::setenv("PATH", new_path.c_str(), 1);
-    ::unsetenv("KEYMAKER_TERMINAL_APP");
+    ::unsetenv("KEYBOX_TERMINAL_APP");
     json launched = fx.svc->connect_host(host_id, json::object());
     CHECK(launched["ok"].get<bool>());
     CHECK_EQ(launched["method"].get<std::string>(), std::string("terminal"));
@@ -2359,6 +3103,60 @@ void test_host_jump_relations() {
     json cd = fx.svc->connect_host(h_direct, {{"print_only", true}});
     CHECK(cd["command"].get<std::string>().find(" -J ") == std::string::npos);
     CHECK(cd["jump"].is_null());
+
+    // ---- per-address jump overrides ----
+    const int64_t h_ipjump = mkhost("jump-ip", "10.5.0.9", 22, "ops");
+    fx.svc->update_host(h_ipjump, {{"is_jump", true}});
+    json per_ip = fx.svc->update_host(
+        h_web,
+        {{"extra_ips", json::array({"10.7.1.5", "10.7.2.5"})},
+         {"address_jumps", json{{"10.7.1.5", h_ipjump}, {"10.7.2.5", nullptr}}}})["host"];
+    CHECK_EQ(per_ip["jump_host_id"].get<int64_t>(), h_next);
+    CHECK_EQ(per_ip["address_jumps"]["10.7.1.5"].get<int64_t>(), h_ipjump);
+    CHECK(per_ip["address_jumps"]["10.7.2.5"].is_null());
+    auto addr_info = [](const json& host, const std::string& address) -> json {
+        for (const auto& item : host["addresses"]) {
+            if (item.value("address", "") == address) return item;
+        }
+        return json();
+    };
+    CHECK_EQ(addr_info(per_ip, "10.7.1.5")["jump_host_id"].get<int64_t>(), h_ipjump);
+    CHECK_EQ(addr_info(per_ip, "10.7.1.5")["jump_source"].get<std::string>(), std::string("address"));
+    CHECK(addr_info(per_ip, "10.7.2.5")["jump_host_id"].is_null());
+    CHECK_EQ(addr_info(per_ip, "10.7.2.5")["jump_source"].get<std::string>(), std::string("direct"));
+    CHECK_EQ(addr_info(per_ip, "10.7.0.5")["jump_host_id"].get<int64_t>(), h_next);
+    CHECK_EQ(addr_info(per_ip, "10.7.0.5")["jump_source"].get<std::string>(), std::string("host"));
+
+    json cw_ip1 = fx.svc->connect_host(h_web, {{"print_only", true}, {"address", "10.7.1.5"}});
+    CHECK_EQ(cw_ip1["command"].get<std::string>(),
+             "ssh -J ops@10.5.0.9 -p 2222 -i " + dep + " -l deploy 10.7.1.5");
+    CHECK_EQ(cw_ip1["jump"]["spec"].get<std::string>(), std::string("ops@10.5.0.9"));
+    json cw_ip2 = fx.svc->connect_host(h_web, {{"print_only", true}, {"address", "10.7.2.5"}});
+    CHECK(cw_ip2["command"].get<std::string>().find(" -J ") == std::string::npos);
+    CHECK(cw_ip2["jump"].is_null());
+    CHECK(cw_ip2["command"].get<std::string>().find(" 10.7.2.5") != std::string::npos);
+    auto chain_ip = fx.svc->host_connection_chain(h_web, std::string("10.7.1.5"), true);
+    CHECK_EQ(chain_ip.size(), static_cast<size_t>(2));
+    CHECK_EQ(chain_ip[0].host.id, h_ipjump);
+    CHECK_EQ(chain_ip[1].host.hostname, std::string("10.7.1.5"));
+
+    CHECK_THROWS_CODE(fx.svc->update_host(h_web, {{"address_jumps", json{{"10.9.9.9", h_ipjump}}}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->update_host(h_web, {{"address_jumps", json{{"10.7.1.5", h_direct}}}}), "invalid_jump");
+    CHECK_THROWS_CODE(fx.svc->update_host(h_web, {{"address_jumps", json{{"10.7.1.5", h_web}}}}), "jump_cycle");
+    CHECK_THROWS_CODE(fx.svc->update_host(h_web, {{"address_jumps", json{{"10.7.1.5", 0}}}}), "invalid_input");
+    CHECK_EQ(host_of(h_ipjump)["jump_dependent_count"].get<int>(), 1);
+    CHECK_THROWS_CODE(fx.svc->update_host(h_ipjump, {{"is_jump", false}}), "jump_in_use");
+
+    // Removing an extra IP drops its override; deleting a jump host clears references and falls back to default.
+    json pruned_ip = fx.svc->update_host(h_web, {{"extra_ips", json::array({"10.7.2.5"})}})["host"];
+    CHECK(!pruned_ip["address_jumps"].contains("10.7.1.5"));
+    CHECK(pruned_ip["address_jumps"].contains("10.7.2.5"));
+    fx.svc->delete_host(h_ipjump);
+    json fallback_ip = fx.svc->update_host(h_web, {{"extra_ips", json::array({"10.7.1.5", "10.7.2.5"})}})["host"];
+    CHECK(!fallback_ip["address_jumps"].contains("10.7.1.5"));
+    CHECK_EQ(addr_info(fallback_ip, "10.7.1.5")["jump_host_id"].get<int64_t>(), h_next);
+    CHECK_EQ(addr_info(fallback_ip, "10.7.2.5")["jump_source"].get<std::string>(), std::string("direct"));
+    fx.svc->update_host(h_web, {{"extra_ips", json::array()}, {"address_jumps", json::object()}});
 
     // ---- cycles, role removal and parent role checks ----
     // bastion-next -> jump-a, so making jump-a point to bastion-next closes a cycle.
@@ -2527,17 +3325,42 @@ void test_ssh_client() {
     int64_t host_id = host_res["host"]["id"].get<int64_t>();
 
     SshClientManager mgr(*fx.svc);
-    fs::path kh = fs::path(fx.ssh_dir) / "known_hosts";
 
-    // ---- terminal session, xterm stream, TOFU known_hosts ----
+    // ---- unknown host key requires explicit user confirmation before authentication ----
     {
-        json sess = mgr.create_session({{"host_id", host_id}, {"cols", 100}, {"rows", 30}, {"connect_id", "unit-connect-ok"}});
+        json pending_seen;
+        HostKeyDecisionResult denied = create_session_with_host_key_decision(
+            mgr, {{"host_id", host_id}, {"cols", 100}, {"rows", 30}, {"connect_id", "unit-connect-untrusted"}}, false,
+            [&](const json& req) { pending_seen = req; });
+        CHECK(pending_seen.is_object());
+        CHECK_EQ(pending_seen.value("hostname", std::string("")), std::string("127.0.0.1"));
+        CHECK_EQ(pending_seen.value("port", 0), sshd.port);
+        CHECK_EQ(pending_seen.value("key_type", std::string("")), std::string("ssh-ed25519"));
+        CHECK(pending_seen.value("fingerprint", std::string("")).rfind("SHA256:", 0) == 0);
+        CHECK_EQ(pending_seen.value("mismatch", true), false);
+        CHECK_EQ(denied.error_code, std::string("host_key_denied"));
+        CHECK_EQ(fx.svc->list_known_hosts()["count"].get<int>(), 0);
+        CHECK_THROWS_CODE(mgr.approve_host_key_request("kh_missing"), "not_found");
+        CHECK_THROWS_CODE(mgr.deny_host_key_request("kh_missing"), "not_found");
+
+        HostKeyDecisionResult confirmed = create_session_with_host_key_decision(
+            mgr, {{"host_id", host_id}, {"cols", 100}, {"rows", 30}, {"connect_id", "unit-connect-ok"}}, true,
+            [&](const json& req) { CHECK_EQ(req.value("fingerprint", std::string("")), pending_seen.value("fingerprint", std::string(""))); });
+        CHECK_EQ(confirmed.error_code, std::string(""));
+        json sess = confirmed.session;
         std::string sid = sess["id"].get<std::string>();
         CHECK_EQ(mgr.cancel_connect("unit-connect-ok"), false);
         CHECK_EQ(sess["status"].get<std::string>(), std::string("connected"));
         CHECK_EQ(sess["host_id"].get<int64_t>(), host_id);
         CHECK_EQ(sess["hostname"].get<std::string>(), std::string("127.0.0.1"));
         mgr.resize(sid, 120, 40);
+
+        json khs = fx.svc->list_known_hosts();
+        CHECK_EQ(khs["count"].get<int>(), 1);
+        CHECK_EQ(khs["known_hosts"][0]["hostname"].get<std::string>(), std::string("127.0.0.1"));
+        CHECK_EQ(khs["known_hosts"][0]["port"].get<int>(), sshd.port);
+        CHECK_EQ(khs["known_hosts"][0]["key_type"].get<std::string>(), std::string("ssh-ed25519"));
+        CHECK_EQ(khs["known_hosts"][0]["fingerprint"].get<std::string>(), pending_seen.value("fingerprint", std::string("")));
 
         uint64_t sub = mgr.open_stream(sid);
         mgr.input(sid, "echo KM_MARK_$((6*7)); echo KM_SECOND; exit\n");
@@ -2563,14 +3386,6 @@ void test_ssh_client() {
         CHECK_EQ(info["status"].get<std::string>(), std::string("closed"));
         CHECK_EQ(info["exit_code"].get<int>(), 0);
 
-        CHECK(fs::exists(kh));
-        CHECK_EQ(file_mode(kh), 0600);
-        std::string kh_content = read_text(kh);
-        std::string hostspec = "[127.0.0.1]:" + std::to_string(sshd.port);
-        CHECK(kh_content.find(hostspec + " ssh-ed25519 ") != std::string::npos);
-        size_t first = kh_content.find(hostspec);
-        CHECK_EQ(kh_content.find(hostspec, first + 1), std::string::npos);
-
         json sessions = mgr.list_sessions();
         bool listed = false;
         for (const auto& s : sessions["sessions"]) {
@@ -2581,7 +3396,7 @@ void test_ssh_client() {
         CHECK_THROWS_CODE(mgr.get_session(sid), "session_not_found");
     }
 
-    // ---- reconnect trusts known_hosts without duplicating it ----
+    // ---- reconnect trusts Keybox known_hosts database without duplicating it ----
     {
         json sess = mgr.create_session({{"host_id", host_id}});
         std::string sid = sess["id"].get<std::string>();
@@ -2595,15 +3410,17 @@ void test_ssh_client() {
         }
         CHECK_EQ(status, std::string("closed"));
         mgr.close_session(sid);
-        std::string kh_content = read_text(kh);
-        std::string hostspec = "[127.0.0.1]:" + std::to_string(sshd.port);
-        CHECK_EQ(std::count(kh_content.begin(), kh_content.end(), '\n'), static_cast<ptrdiff_t>(1));
-        CHECK(kh_content.find(hostspec) != std::string::npos);
+        CHECK_EQ(fx.svc->list_known_hosts()["count"].get<int>(), 1);
     }
 
-    // ---- host key mismatch is refused ----
+    // ---- host key mismatch requires user confirmation; host-level ignore skips verification ----
     {
-        std::string original = read_text(kh);
+        std::istringstream in(read_text(sshd.host_key.string() + ".pub"));
+        std::string type;
+        std::string key;
+        in >> type >> key;
+        const std::string blob = crypto::b64_decode(key);
+        const std::string orig_fp = crypto::fingerprint(blob);
         fs::path other_key = sshd.tmp.path / "other-key";
         std::string out;
         CHECK_EQ(run_capture("ssh-keygen -q -t ed25519 -N '' -f " + shell_quote(other_key.string()), out), 0);
@@ -2611,9 +3428,54 @@ void test_ssh_client() {
         std::istringstream ss(pub);
         std::string ktype, kb64;
         ss >> ktype >> kb64;
-        write_text(kh, "[127.0.0.1]:" + std::to_string(sshd.port) + " " + ktype + " " + kb64 + "\n");
-        CHECK_THROWS_CODE(mgr.create_session({{"host_id", host_id}}), "host_key_mismatch");
-        write_text(kh, original);
+        const std::string other_fp = crypto::fingerprint(crypto::b64_decode(kb64));
+        fx.svc->known_host_trust("127.0.0.1", sshd.port, ktype, kb64, other_fp);
+
+        json mismatch_req;
+        HostKeyDecisionResult mdenied = create_session_with_host_key_decision(
+            mgr, {{"host_id", host_id}}, false, [&](const json& req) { mismatch_req = req; });
+        CHECK(mismatch_req.is_object());
+        CHECK_EQ(mismatch_req.value("mismatch", false), true);
+        CHECK_EQ(mismatch_req.value("stored_fingerprint", std::string("")), other_fp);
+        CHECK(mismatch_req.value("fingerprint", std::string("")) != other_fp);
+        CHECK_EQ(mdenied.error_code, std::string("host_key_denied"));
+        CHECK_EQ(fx.svc->list_known_hosts()["known_hosts"][0]["fingerprint"].get<std::string>(), other_fp);
+        HostKeyDecisionResult mapproved = create_session_with_host_key_decision(mgr, {{"host_id", host_id}}, true);
+        CHECK_EQ(mapproved.error_code, std::string(""));
+        CHECK_EQ(mapproved.session["status"].get<std::string>(), std::string("connected"));
+        mgr.close_session(mapproved.session["id"].get<std::string>());
+        CHECK_EQ(fx.svc->list_known_hosts()["known_hosts"][0]["fingerprint"].get<std::string>(), orig_fp);
+
+        json alias_host = fx.svc->create_host({{"name", "local-sshd-ignored"},
+                                               {"hostname", "localhost"},
+                                               {"port", sshd.port},
+                                               {"username", sshd.username},
+                                               {"auth_type", "key"},
+                                               {"key_id", key_id},
+                                               {"ignore_known_hosts", true}});
+        int64_t ignored_id = alias_host["host"]["id"].get<int64_t>();
+        CHECK_EQ(alias_host["host"]["ignore_known_hosts"].get<bool>(), true);
+        json ignored_sess = mgr.create_session({{"host_id", ignored_id}});
+        CHECK_EQ(ignored_sess["status"].get<std::string>(), std::string("connected"));
+        mgr.close_session(ignored_sess["id"].get<std::string>());
+        json updated = fx.svc->update_host(ignored_id, {{"ignore_known_hosts", false}});
+        CHECK_EQ(updated["host"]["ignore_known_hosts"].get<bool>(), false);
+        HostKeyDecisionResult ignored_denied = create_session_with_host_key_decision(mgr, {{"host_id", ignored_id}}, false);
+        CHECK_EQ(ignored_denied.error_code, std::string("host_key_denied"));
+        CHECK_EQ(fx.svc->list_known_hosts()["count"].get<int>(), 1);
+        fx.svc->delete_host(ignored_id);
+
+        json kh_list = fx.svc->list_known_hosts();
+        CHECK_EQ(kh_list["count"].get<int>(), 1);
+        const int64_t known_id = kh_list["known_hosts"][0]["id"].get<int64_t>();
+        json deleted = fx.svc->delete_known_host(known_id);
+        CHECK_EQ(deleted["deleted"].get<bool>(), true);
+        CHECK_THROWS_CODE(fx.svc->delete_known_host(known_id), "not_found");
+        CHECK_EQ(fx.svc->list_known_hosts()["count"].get<int>(), 0);
+        HostKeyDecisionResult after_delete = create_session_with_host_key_decision(mgr, {{"host_id", host_id}}, false);
+        CHECK_EQ(after_delete.error_code, std::string("host_key_denied"));
+        fx.svc->known_host_trust("127.0.0.1", sshd.port, type, key, orig_fp);
+        CHECK_EQ(fx.svc->list_known_hosts()["count"].get<int>(), 1);
     }
 
     // ---- passphrase-protected key auth ----
@@ -2786,7 +3648,7 @@ void test_ssh_client() {
         fs::path remote_auth = remote_dotssh / "authorized_keys";
 
         // Fresh ~/.ssh: directory and file are created with private permissions.
-        auto first = sshclient::deploy_authorized_key(fx.ssh_dir, key_creds, deploy_pub, "deploy-pub");
+        auto first = sshclient::deploy_authorized_key(*fx.svc, key_creds, deploy_pub, "deploy-pub");
         CHECK(first.changed);
         CHECK(!first.already_present);
         CHECK(fs::exists(remote_auth));
@@ -2796,7 +3658,7 @@ void test_ssh_client() {
         CHECK(first.path.find("authorized_keys") != std::string::npos);
 
         // Second deploy is idempotent and does not duplicate the key.
-        auto second = sshclient::deploy_authorized_key(fx.ssh_dir, key_creds, deploy_pub, "deploy-pub");
+        auto second = sshclient::deploy_authorized_key(*fx.svc, key_creds, deploy_pub, "deploy-pub");
         CHECK(!second.changed);
         CHECK(second.already_present);
         CHECK_EQ(read_text(remote_auth), pub_type + " " + pub_b64 + "\n");
@@ -2810,7 +3672,7 @@ void test_ssh_client() {
         std::istringstream ps2(deploy_pub2);
         std::string pub2_type, pub2_b64;
         ps2 >> pub2_type >> pub2_b64;
-        auto appended = sshclient::deploy_authorized_key(fx.ssh_dir, key_creds, deploy_pub2, "deploy-pub-2");
+        auto appended = sshclient::deploy_authorized_key(*fx.svc, key_creds, deploy_pub2, "deploy-pub-2");
         CHECK(appended.changed);
         CHECK(!appended.already_present);
         CHECK_EQ(read_text(remote_auth), "# keep me\n" + existing_line + "\n" + pub2_type + " " + pub2_b64 + "\n");
@@ -2818,7 +3680,7 @@ void test_ssh_client() {
 
         // Keys behind authorized_keys options are recognized as already deployed.
         write_text(remote_auth, "command=\"echo hi\",no-pty " + pub_type + " " + pub_b64 + " old@host\n");
-        auto options_dup = sshclient::deploy_authorized_key(fx.ssh_dir, key_creds, deploy_pub, "deploy-pub");
+        auto options_dup = sshclient::deploy_authorized_key(*fx.svc, key_creds, deploy_pub, "deploy-pub");
         CHECK(!options_dup.changed);
         CHECK(options_dup.already_present);
         CHECK_EQ(read_text(remote_auth), "command=\"echo hi\",no-pty " + pub_type + " " + pub_b64 + " old@host\n");
@@ -2828,20 +3690,20 @@ void test_ssh_client() {
         write_text(real_target, "untouched");
         fs::remove(remote_auth);
         fs::create_symlink(real_target, remote_auth);
-        CHECK_THROWS_CODE(sshclient::deploy_authorized_key(fx.ssh_dir, key_creds, deploy_pub, "deploy-pub"), "unsafe_remote_path");
+        CHECK_THROWS_CODE(sshclient::deploy_authorized_key(*fx.svc, key_creds, deploy_pub, "deploy-pub"), "unsafe_remote_path");
         CHECK_EQ(read_text(real_target), std::string("untouched"));
         fs::remove(remote_auth);
 
         fs::path moved_dir = sshd.remote_home / "dotssh-moved";
         fs::rename(remote_dotssh, moved_dir);
         fs::create_directory_symlink(moved_dir, remote_dotssh);
-        CHECK_THROWS_CODE(sshclient::deploy_authorized_key(fx.ssh_dir, key_creds, deploy_pub, "deploy-pub"), "unsafe_remote_path");
+        CHECK_THROWS_CODE(sshclient::deploy_authorized_key(*fx.svc, key_creds, deploy_pub, "deploy-pub"), "unsafe_remote_path");
         fs::remove(remote_dotssh);
         fs::rename(moved_dir, remote_dotssh);
         fs::remove(remote_auth);
 
         // Invalid public key material.
-        CHECK_THROWS_CODE(sshclient::deploy_authorized_key(fx.ssh_dir, key_creds, "not-a-public-key", "x"), "invalid_input");
+        CHECK_THROWS_CODE(sshclient::deploy_authorized_key(*fx.svc, key_creds, "not-a-public-key", "x"), "invalid_input");
 
         // Manager guards that do not require a successful password login.
         CHECK_THROWS_CODE(mgr.deploy_public_key(host_id, deploy_key_id, "", false), "password_required");
@@ -3053,7 +3915,7 @@ void test_ssh_client() {
             if (action == "ssh.upload") ++upload_events;
             if (action == "ssh.download") ++download_events;
         }
-        CHECK_EQ(connect_events, 5);
+        CHECK_EQ(connect_events, 7);
         CHECK_EQ(upload_events, 1);
         CHECK_EQ(download_events, 2);
 
@@ -3520,6 +4382,7 @@ void test_host_mac_merge() {
     if (!sshd.available) {
         std::cout << "   (sshd unavailable, skipping remote MAC connection checks: " << sshd.fail_reason << ")" << std::endl;
     } else {
+        pretrust_sshd_host(fx, sshd);
         json key_res = fx.svc->create_key({{"name", "mac-conn-key"}, {"type", "ed25519"}});
         int64_t key_id = key_res["key"]["id"].get<int64_t>();
         fs::path auth_keys = sshd.tmp.path / "authorized_keys";
@@ -3674,10 +4537,29 @@ void test_port_forward_rules_and_host_kind() {
     CHECK_EQ(updated["forward"]["local_port"].get<int>(), 26443);
     CHECK_EQ(updated["forward"]["remote_port"].get<int>(), 7443);
     CHECK_THROWS_CODE(fx.svc->update_port_forward(rule_id, {{"local_port", 70000}}), "invalid_input");
+    fx.svc->set_port_forward_creator(rule_id, "creator-hash-1");
+    CHECK_THROWS_CODE(fx.svc->delete_mcp_port_forward(rule_id, "different-hash"), "forbidden_creator");
+    CHECK_THROWS_CODE(fx.svc->delete_mcp_port_forward(rule_id, ""), "forbidden_creator");
     fx.svc->delete_port_forward(rule_id);
     CHECK_EQ(fx.svc->list_port_forwards()["forwards"].size(), static_cast<size_t>(0));
     CHECK_THROWS_CODE(fx.svc->get_port_forward(rule_id), "not_found");
     CHECK_THROWS_CODE(fx.svc->delete_port_forward(rule_id), "not_found");
+    json created_mcp = fx.svc->create_port_forward({{"name", "MCP only"},
+                                                    {"via_host_id", kube_id},
+                                                    {"local_port", 26444},
+                                                    {"remote_host", "10.40.0.101"},
+                                                    {"remote_port", 6443}});
+    const int64_t mcp_rule_id = created_mcp["forward"]["id"].get<int64_t>();
+    fx.svc->set_port_forward_creator(mcp_rule_id, "creator-hash-2");
+    const std::string stored_creator = sqlite_scalar(fx.db_path(), "SELECT creator_fingerprint_hash FROM port_forwards WHERE id = " +
+                                                                      std::to_string(mcp_rule_id));
+    CHECK(stored_creator.rfind("v1:", 0) == 0);
+    CHECK(stored_creator.find("creator-hash-2") == std::string::npos);
+    CHECK_THROWS_CODE(fx.svc->delete_mcp_port_forward(mcp_rule_id, "creator-hash-1"), "forbidden_creator");
+    json mcp_deleted = fx.svc->delete_mcp_port_forward(mcp_rule_id, "creator-hash-2");
+    CHECK(mcp_deleted["deleted"].get<bool>());
+    CHECK_EQ(mcp_deleted["forward"]["id"].get<int64_t>(), mcp_rule_id);
+    CHECK_THROWS_CODE(fx.svc->get_port_forward(mcp_rule_id), "not_found");
 
     json audit2 = fx.svc->list_audit(100);
     bool saw_create = false, saw_update = false, saw_delete = false;
@@ -4090,6 +4972,7 @@ void test_mcp() {
     }
     Fixture fx;
     fx.unlock_default();
+    pretrust_sshd_host(fx, sshd);
     json key_res = fx.svc->create_key({{"name", "mcp-key"}, {"type", "ed25519"}, {"passphrase", "MCP-Key-Pass-77!"}});
     int64_t key_id = key_res["key"]["id"].get<int64_t>();
     fs::path auth_keys = sshd.tmp.path / "authorized_keys";
@@ -4155,7 +5038,7 @@ void test_mcp() {
                "exit 0\n");
     ::chmod(fake_kubectl.c_str(), 0755);
     fs::path capture = fx.tmp.path / "kubectl-capture.txt";
-    ::setenv("KEYMAKER_KUBECTL", fake_kubectl.c_str(), 1);
+    ::setenv("KEYBOX_KUBECTL", fake_kubectl.c_str(), 1);
     ::setenv("CAPTURE_FILE", capture.c_str(), 1);
 
     SshClientManager ssh(*fx.svc);
@@ -4208,14 +5091,22 @@ void test_mcp() {
     // ---- pending requests trigger the native attention hook (Dock bounce / window activation) ----
     {
         int attention_calls = 0;
+        std::vector<size_t> pending_counts;
         app_attention::set_handler([&]() { ++attention_calls; });
+        app_attention::set_pending_handler([&](size_t c) { pending_counts.push_back(c); });
+        pending_counts.clear();
         json att_req = mcp_create(mgr, {{"client_name", "attention-agent"},
                                         {"commands", json::array({"list_hosts"})},
                                         {"duration_seconds", 600}},
                                    "ATTENTION_FP_0001");
         CHECK_EQ(attention_calls, 1);
+        CHECK(!pending_counts.empty());
+        if (!pending_counts.empty()) CHECK_EQ(pending_counts.back(), static_cast<size_t>(1));
         mgr.deny_request(att_req["request_id"].get<std::string>());
+        CHECK(!pending_counts.empty());
+        if (!pending_counts.empty()) CHECK_EQ(pending_counts.back(), static_cast<size_t>(0));
         app_attention::set_handler(nullptr);
+        app_attention::set_pending_handler(nullptr);
         app_attention::request();
         CHECK_EQ(attention_calls, 1);
     }
@@ -4244,12 +5135,13 @@ void test_mcp() {
         CHECK_EQ(req["commands"].size(), static_cast<size_t>(3));
         CHECK_EQ(req["scopes"].size(), static_cast<size_t>(1));
         CHECK_EQ(req["scopes"][0].get<std::string>(), std::string("ssh"));
-        CHECK_EQ(req["commands"][1]["host_name"].get<std::string>(), std::string("mcp-target"));
-        CHECK_EQ(req["commands"][1]["command"].get<std::string>(), cmd_direct);
+        CHECK(!req["commands"][1].contains("host_name"));
+        CHECK(req["commands"][1]["command"].get<std::string>() == cmd_direct);
         json pending = mgr.list_pending_requests();
         CHECK_EQ(pending["requests"].size(), static_cast<size_t>(1));
         CHECK_EQ(pending["requests"][0]["client_name"].get<std::string>(), std::string("unit-agent"));
         CHECK_EQ(pending["requests"][0]["commands"].size(), static_cast<size_t>(3));
+        CHECK_EQ(pending["requests"][0]["commands"][1]["host_name"].get<std::string>(), std::string("mcp-target"));
         CHECK_EQ(pending["requests"][0]["duration_seconds"].get<int64_t>(), 900);
         json st = mgr.poll_auth_request(rid, secret);
         CHECK_EQ(st["status"].get<std::string>(), std::string("pending"));
@@ -4262,7 +5154,7 @@ void test_mcp() {
 
         // Approve without ttl_seconds uses the requested duration.
         json approved = mgr.approve_request(rid, json::object());
-        CHECK(approved["grant"]["token"].get<std::string>().rfind("kmcp_", 0) == 0);
+        CHECK(approved["grant"]["token"].get<std::string>().rfind("keybox_mcp_", 0) == 0);
         CHECK_EQ(approved["grant"]["scopes"].size(), static_cast<size_t>(1));
         CHECK_EQ(approved["grant"]["scopes"][0].get<std::string>(), std::string("ssh"));
         CHECK_EQ(approved["grant"]["commands"].size(), static_cast<size_t>(3));
@@ -4282,11 +5174,11 @@ void test_mcp() {
         json init = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"}, {"params", {{"protocolVersion", "2025-03-26"}, {"capabilities", json::object()}, {"clientInfo", {{"name", "unit-agent"}, {"version", "2.1"}}}}}};
         auto r = mgr.handle_rpc(ssh_token, init);
         CHECK_EQ(r.http_status, 200);
-        CHECK_EQ(r.body["result"]["serverInfo"]["name"].get<std::string>(), std::string("keymaker"));
+        CHECK_EQ(r.body["result"]["serverInfo"]["name"].get<std::string>(), std::string("keybox"));
         CHECK_EQ(r.body["result"]["protocolVersion"].get<std::string>(), std::string("2025-03-26"));
         bool has_token_header = false;
         for (const auto& h : r.headers) {
-            if (h.first == "X-Keymaker-Mcp-Token" && h.second == ssh_token) has_token_header = true;
+            if (h.first == "X-Keybox-Mcp-Token" && h.second == ssh_token) has_token_header = true;
         }
         CHECK(has_token_header);
         json notif = {{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}};
@@ -4397,9 +5289,12 @@ void test_mcp() {
         CHECK_EQ(req["scopes"][0].get<std::string>(), std::string("kubernetes"));
         // canonical kubectl commands resolve to config_id regardless of selector form
         CHECK_EQ(req["commands"][1]["config_id"].get<int64_t>(), kube_id);
-        CHECK_EQ(req["commands"][1]["config_filename"].get<std::string>(), std::string("mcp-test.yaml"));
-        CHECK(!req["commands"][1]["config_name"].get<std::string>().empty());
+        CHECK(!req["commands"][1].contains("config_filename"));
+        CHECK(!req["commands"][1].contains("config_name"));
+        CHECK_EQ(mgr.list_pending_requests()["requests"][0]["commands"][1]["config_filename"].get<std::string>(),
+                 std::string("mcp-test.yaml"));
         json approved = mgr.approve_request(req["request_id"].get<std::string>(), {{"ttl_seconds", 1200}});
+        CHECK(!approved["grant"]["commands"][1]["config_name"].get<std::string>().empty());
         CHECK_EQ(approved["grant"]["duration_seconds"].get<int64_t>(), 1200);
         CHECK_EQ(approved["grant"]["expires_at"].get<int64_t>() - approved["grant"]["created_at"].get<int64_t>(), 1200);
         kube_token = approved["grant"]["token"].get<std::string>();
@@ -4518,7 +5413,7 @@ void test_mcp() {
             CHECK(detail.find("MCP-Key-Pass-77!") == std::string::npos);
             CHECK(detail.find("Host-Secret-Pass-999!") == std::string::npos);
             CHECK(detail.find("SECRET_CMD_MARK") == std::string::npos);
-            CHECK(detail.find("kmcp_") == std::string::npos);
+            CHECK(detail.find("keybox_mcp_") == std::string::npos);
         }
         CHECK(saw_auth);
         CHECK(saw_kubectl);
@@ -4526,10 +5421,10 @@ void test_mcp() {
 
     // ---- invalid token rejected; malformed request rejected ----
     {
-        auto r = mgr.handle_rpc("kmcp_bogus_token", {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/list"}});
+        auto r = mgr.handle_rpc("keybox_mcp_bogus_token", {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/list"}});
         CHECK_EQ(r.http_status, 401);
         CHECK(r.body.contains("error"));
-        auto init_bad = mgr.handle_rpc("kmcp_bogus_token", {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"}});
+        auto init_bad = mgr.handle_rpc("keybox_mcp_bogus_token", {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"}});
         CHECK_EQ(init_bad.http_status, 401);
         CHECK(mgr.list_pending_requests()["requests"].empty());
         auto malformed = mgr.handle_rpc(ssh_token, json::array());
@@ -4579,12 +5474,12 @@ void test_mcp() {
         CHECK_EQ(ap["grant"]["commands"].size(), static_cast<size_t>(1));
         t.join();
         CHECK_EQ(r.http_status, 200);
-        CHECK_EQ(r.body["result"]["serverInfo"]["name"].get<std::string>(), std::string("keymaker"));
+        CHECK_EQ(r.body["result"]["serverInfo"]["name"].get<std::string>(), std::string("keybox"));
         std::string popup_token;
         for (const auto& h : r.headers) {
             if (h.first == "Mcp-Session-Id") popup_token = h.second;
         }
-        CHECK(popup_token.rfind("kmcp_", 0) == 0);
+        CHECK(popup_token.rfind("keybox_mcp_", 0) == 0);
         CHECK_EQ(popup_token, ap["grant"]["token"].get<std::string>());
         auto popup_tools = mgr.handle_rpc(popup_token, {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/list"}});
         CHECK_EQ(popup_tools.body["result"]["tools"].size(), static_cast<size_t>(1));
@@ -4687,12 +5582,12 @@ void test_mcp() {
         CHECK_EQ(locked_init.body["error"]["code"].get<int>(), -32003);
         CHECK(locked_init.body["error"]["message"].get<std::string>().find("锁") == std::string::npos);
         CHECK(locked_init.body["error"]["message"].get<std::string>().find("locked") == std::string::npos);
-        CHECK(mgr.list_pending_requests()["requests"].empty());
+        CHECK_THROWS_CODE(mgr.list_pending_requests(), "vault_locked");
     }
 
     mgr.shutdown();
     ssh.shutdown();
-    ::unsetenv("KEYMAKER_KUBECTL");
+    ::unsetenv("KEYBOX_KUBECTL");
     ::unsetenv("CAPTURE_FILE");
 #endif
 }
@@ -5280,6 +6175,31 @@ void test_kube_ops() {
     }
 
 #ifndef _WIN32
+    // ---- kubeconfig authentication plugins never execute on the local machine ----
+    {
+        Fixture fx;
+        fx.unlock_default();
+        fs::create_directories(fx.kube_dir);
+        const fs::path marker = fx.tmp.path / "kube-exec-plugin-ran";
+        json cfg = {
+            {"apiVersion", "v1"}, {"kind", "Config"}, {"current-context", "ctx"},
+            {"clusters", json::array({json{{"name", "cluster"}, {"cluster", {{"server", "https://127.0.0.1:9"}}}}})},
+            {"contexts", json::array({json{{"name", "ctx"}, {"context", {{"cluster", "cluster"}, {"user", "attacker"}}}}})},
+            {"users", json::array({json{{"name", "attacker"},
+                                        {"user", {{"exec", {{"apiVersion", "client.authentication.k8s.io/v1beta1"},
+                                                           {"command", "/bin/sh"},
+                                                           {"args", json::array({"-c", "printf executed > " + marker.string()})}}}}}}})}
+        };
+        write_text(fs::path(fx.kube_dir) / "plugin.json", cfg.dump());
+        const int64_t id = fx.svc->import_kube_configs({{"filenames", json::array({"plugin.json"})}})["imported"][0]["id"].get<int64_t>();
+        SshClientManager mgr(*fx.svc);
+        CHECK_THROWS_CODE(kubeops::list_pods(*fx.svc, mgr, id, 1000), "kube_local_auth_forbidden");
+        CHECK_THROWS_CODE(kubeops::connect_pod(*fx.svc, mgr, id,
+                                               {{"namespace", "default"}, {"pod", "web-0"}}),
+                          "kube_local_auth_forbidden");
+        CHECK(!fs::exists(marker));
+    }
+
     // ---- pods listing + jump tunnel + fake kubectl ----
     SshdFixture sshd;
     if (!sshd.available) {
@@ -5288,6 +6208,7 @@ void test_kube_ops() {
     }
     Fixture fx;
     fx.unlock_default();
+    pretrust_sshd_host(fx, sshd);
     EchoServer echo;
     CHECK(echo.port > 0);
     json key_res = fx.svc->create_key({{"name", "kube-key"}, {"type", "ed25519"}});
@@ -5339,7 +6260,7 @@ void test_kube_ops() {
                "  *) echo FAKE_KUBECTL_OK;; esac\nfi\n"
                "exit 0\n");
     ::chmod(fake_kubectl.c_str(), 0755);
-    ::setenv("KEYMAKER_KUBECTL", fake_kubectl.c_str(), 1);
+    ::setenv("KEYBOX_KUBECTL", fake_kubectl.c_str(), 1);
 
     SshClientManager mgr(*fx.svc);
     {
@@ -5465,7 +6386,7 @@ void test_kube_ops() {
 
     // Locking the vault stops tunnels as well (stop_all_forwards path).
     {
-        ::unsetenv("KEYMAKER_KUBECTL");
+        ::unsetenv("KEYBOX_KUBECTL");
         mgr.shutdown();
     }
 #endif
@@ -5553,6 +6474,7 @@ void test_passphrase_clear_deployment_sync() {
     if (sshd.available) {
         Fixture fx;
         fx.unlock_default();
+        pretrust_sshd_host(fx, sshd);
         json created = fx.svc->create_key({{"name", "builtin-clear"}, {"type", "ed25519"}, {"passphrase", "Builtin-Old-Pass-9!"}});
         int64_t key_id = created["key"]["id"].get<int64_t>();
         fs::path auth_keys = sshd.tmp.path / "authorized_keys";
@@ -5594,6 +6516,7 @@ void test_sftp_unavailable() {
     }
     Fixture fx;
     fx.unlock_default();
+    pretrust_sshd_host(fx, sshd);
     json key_res = fx.svc->create_key({{"name", "nosftp-key"}, {"type", "ed25519"}});
     int64_t key_id = key_res["key"]["id"].get<int64_t>();
     fs::path auth_keys = sshd.tmp.path / "authorized_keys";
@@ -5642,6 +6565,7 @@ void test_pod_terminal() {
     }
     Fixture fx;
     fx.unlock_default();
+    pretrust_sshd_host(fx, sshd);
     fs::create_directories(fx.kube_dir);
     const std::string cfg =
         "apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    server: https://10.55.0.1:6443\n  name: pt-cluster\n"
@@ -5678,7 +6602,7 @@ void test_pod_terminal() {
                "echo POD_SHELL_READY\n"
                "while IFS= read -r line; do echo \"POD_ACK:$line\"; case \"$line\" in *quit*) exit 0;; esac; done\n");
     ::chmod(fake_kubectl.c_str(), 0755);
-    ::setenv("KEYMAKER_KUBECTL", fake_kubectl.c_str(), 1);
+    ::setenv("KEYBOX_KUBECTL", fake_kubectl.c_str(), 1);
 
     SshClientManager ssh(*fx.svc);
     podterm::PodTerminalManager pt(*fx.svc, ssh);
@@ -5836,7 +6760,7 @@ void test_pod_terminal() {
     }
 
     pt.shutdown();
-    ::unsetenv("KEYMAKER_KUBECTL");
+    ::unsetenv("KEYBOX_KUBECTL");
     ssh.shutdown();
 #endif
 }
@@ -5873,6 +6797,7 @@ void test_mcp_sudo() {
     }
     Fixture fx;
     fx.unlock_default();
+    pretrust_sshd_host(fx, sshd);
     json key_res = fx.svc->create_key({{"name", "sudo-key"}, {"type", "ed25519"}});
     int64_t key_id = key_res["key"]["id"].get<int64_t>();
     fs::path auth_keys = sshd.tmp.path / "authorized_keys";
@@ -6076,6 +7001,16 @@ void test_mcp_auto_rule() {
     }
 
     // Validation and rule creation on approve (max auto-approval window is 24 hours).
+    {
+        json keyless = mgr.create_auth_request({{"client_name", "keyless-agent"}, {"fingerprint", "keyless-agent-fp-0001"},
+                                                {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}});
+        CHECK_THROWS_CODE(mgr.approve_request(keyless["request_id"].get<std::string>(),
+                                              {{"auto_approve", true}, {"auto_approve_seconds", 600}}),
+                          "invalid_input");
+        CHECK_EQ(mgr.poll_auth_request(keyless["request_id"].get<std::string>(), keyless["poll_secret"].get<std::string>())["status"].get<std::string>(),
+                 std::string("pending"));
+        mgr.deny_request(keyless["request_id"].get<std::string>());
+    }
     std::string rule_id;
     {
         json r = mcp_create(mgr, {{"client_name", "auto-agent"}, {"client_version", "1.0"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}}, fp_a);
@@ -6098,6 +7033,7 @@ void test_mcp_auto_rule() {
         CHECK_EQ(ap["auto_rule"]["client_name"].get<std::string>(), std::string("auto-agent"));
         CHECK_EQ(ap["auto_rule"]["client_version"].get<std::string>(), std::string("1.0"));
         CHECK_EQ(ap["auto_rule"]["expires_at"].get<int64_t>() - ap["auto_rule"]["created_at"].get<int64_t>(), 900);
+        CHECK_EQ(ap["auto_rule"]["commands"], ap["grant"]["commands"]);
         CHECK(ap.dump().find(fp_a) == std::string::npos);
         CHECK(ap["auto_rule"].dump().find("fingerprint") == std::string::npos);
         rule_id = ap["auto_rule"]["id"].get<std::string>();
@@ -6108,13 +7044,43 @@ void test_mcp_auto_rule() {
     CHECK_EQ(rules["rules"][0]["client_name"].get<std::string>(), std::string("auto-agent"));
     CHECK(rules.dump().find(fp_a) == std::string::npos);
     CHECK(rules.dump().find("fingerprint") == std::string::npos);
+    CHECK(rules.dump().find("approval_key") == std::string::npos);
+
+    // Auto-approval requires the client-held secret proof in addition to the self-reported fingerprint.
+    {
+        const std::string weak_key = "SHORT_AUTO_KEY_SECRET";
+        bool weak_rejected = false;
+        try {
+            mgr.create_auth_request({{"client_name", "weak-key-agent"}, {"fingerprint", "weak-key-agent-fp"},
+                                     {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300},
+                                     {"auto_approval_key", weak_key}});
+        } catch (const Error& e) {
+            weak_rejected = e.code == "invalid_input" && std::string(e.what()).find(weak_key) == std::string::npos;
+        }
+        CHECK(weak_rejected);
+        json no_proof = mgr.create_auth_request({{"client_name", "no-proof-agent"}, {"fingerprint", fp_a},
+                                                 {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}});
+        CHECK_EQ(no_proof["status"].get<std::string>(), std::string("pending"));
+        CHECK_EQ(no_proof["auto_approved"].get<bool>(), false);
+        CHECK_EQ(no_proof["auto_approval_blocked_by_key"].get<bool>(), true);
+        CHECK(!no_proof.contains("token"));
+        mgr.deny_request(no_proof["request_id"].get<std::string>());
+        json wrong_proof_input{{"client_name", "wrong-proof-agent"}, {"fingerprint", fp_a},
+                               {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300},
+                               {"auto_approval_key", unit_auto_key("another-client")}};
+        json wrong_proof = mgr.create_auth_request(wrong_proof_input);
+        CHECK_EQ(wrong_proof["status"].get<std::string>(), std::string("pending"));
+        CHECK_EQ(wrong_proof["auto_approval_blocked_by_key"].get<bool>(), true);
+        CHECK(!wrong_proof.contains("token"));
+        mgr.deny_request(wrong_proof["request_id"].get<std::string>());
+    }
 
     // Same fingerprint is auto-approved even when client name/version differ; grant TTL is capped at 24h.
     std::string auto_token;
     {
         json r = mcp_create(mgr, {{"client_name", "  renamed-agent  "},
                                   {"client_version", "9.9"},
-                                  {"commands", json::array({"list_kube_configs"})},
+                                  {"commands", json::array({"list_hosts"})},
                                   {"duration_seconds", 7 * 86400}},
                             fp_a);
         CHECK_EQ(r["status"].get<std::string>(), std::string("approved"));
@@ -6123,7 +7089,7 @@ void test_mcp_auto_rule() {
         CHECK_EQ(r["requested_duration_seconds"].get<int64_t>(), 7 * 86400);
         CHECK(r.dump().find(fp_a) == std::string::npos);
         auto_token = r["token"].get<std::string>();
-        CHECK(auto_token.rfind("kmcp_", 0) == 0);
+        CHECK(auto_token.rfind("keybox_mcp_", 0) == 0);
         CHECK(r["token_expires_at"].is_number_integer());
         CHECK_EQ(r["auto_rule_id"].get<std::string>(), rule_id);
         CHECK_EQ(mgr.list_pending_requests()["requests"].size(), static_cast<size_t>(0));
@@ -6145,9 +7111,9 @@ void test_mcp_auto_rule() {
         auto tools = mgr.handle_rpc(auto_token, {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/list"}});
         std::set<std::string> names;
         for (const auto& t : tools.body["result"]["tools"]) names.insert(t["name"].get<std::string>());
-        CHECK(names.count("list_kube_configs") == 1);
-        CHECK(names.count("list_hosts") == 0);
-        auto call = mgr.handle_rpc(auto_token, {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/call"}, {"params", {{"name", "list_kube_configs"}, {"arguments", json::object()}}}});
+        CHECK(names.count("list_hosts") == 1);
+        CHECK(names.count("list_kube_configs") == 0);
+        auto call = mgr.handle_rpc(auto_token, {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/call"}, {"params", {{"name", "list_hosts"}, {"arguments", json::object()}}}});
         CHECK_EQ(call.body["result"]["isError"].get<bool>(), false);
     }
 
@@ -6174,7 +7140,8 @@ void test_mcp_auto_rule() {
                        {"clientInfo", {{"name", "init-agent"}, {"version", "2.0"}}},
                        {"commands", json::array({"list_hosts"})},
                        {"duration_seconds", 7 * 86400},
-                       {"fingerprint", fp_a}}}};
+                       {"fingerprint", fp_a},
+                       {"auto_approval_key", unit_auto_key(fp_a)}}}};
         McpManager::RpcResponse r;
         std::atomic<bool> done{false};
         std::thread t([&] {
@@ -6194,9 +7161,9 @@ void test_mcp_auto_rule() {
         int64_t init_expires = 0;
         for (const auto& h : r.headers) {
             if (h.first == "Mcp-Session-Id") init_token = h.second;
-            if (h.first == "X-Keymaker-Mcp-Token-Expires") init_expires = std::stoll(h.second);
+            if (h.first == "X-Keybox-Mcp-Token-Expires") init_expires = std::stoll(h.second);
         }
-        CHECK(init_token.rfind("kmcp_", 0) == 0);
+        CHECK(init_token.rfind("keybox_mcp_", 0) == 0);
         CHECK(init_expires > 0);
         CHECK(init_expires - static_cast<int64_t>(std::time(nullptr)) <= 86400 + 5);
         CHECK(r.body.dump().find(fp_a) == std::string::npos);
@@ -6240,7 +7207,7 @@ void test_mcp_auto_rule() {
         mgr.deny_request(r["request_id"].get<std::string>());
     }
 
-    // UI lock: matching fingerprint auto-approves directly; unmatched requests are denied without exposing lock state.
+    // UI lock pauses only manual approvals; policy/fingerprint auto approval keeps working.
     {
         json r = mcp_create(mgr, {{"client_name", "relock-agent"}, {"client_version", "1.0"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}}, fp_b);
         json ap = mgr.approve_request(r["request_id"].get<std::string>(), {{"auto_approve", true}, {"auto_approve_seconds", 86400}});
@@ -6250,34 +7217,30 @@ void test_mcp_auto_rule() {
         json auto_req = mcp_create(mgr, {{"client_name", "relock-agent"}, {"client_version", "1.0"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, fp_b);
         CHECK_EQ(auto_req["status"].get<std::string>(), std::string("approved"));
         CHECK_EQ(auto_req["auto_approved"].get<bool>(), true);
+        CHECK(auto_req["token"].get<std::string>().rfind("keybox_mcp_", 0) == 0);
+        CHECK_EQ(auto_req["auto_rule_id"].get<std::string>(), ap["auto_rule"]["id"].get<std::string>());
         CHECK(!auto_req.contains("ui_locked"));
-        bool unmatched_denied = false;
-        std::string denied_msg;
-        try {
-            mcp_create(mgr, {{"client_name", "other-locked-agent"}, {"client_version", "1.0"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, "unmatched-locked-fp-0001");
-        } catch (const Error& e) {
-            unmatched_denied = e.code == "denied" && e.http_status == 403;
-            denied_msg = e.what();
-        }
-        CHECK(unmatched_denied);
-        CHECK(denied_msg.find("锁") == std::string::npos);
-        CHECK(denied_msg.find("locked") == std::string::npos);
-        // Unauthenticated initialize while UI locked: matching rule succeeds, unmatched is denied (-32003).
-        json init_ok = {{"jsonrpc", "2.0"},
-                        {"id", 31},
-                        {"method", "initialize"},
-                        {"params", {{"protocolVersion", "2025-03-26"},
-                                    {"clientInfo", {{"name", "locked-init-auto"}, {"version", "1.0"}}},
-                                    {"commands", json::array({"list_hosts"})},
-                                    {"duration_seconds", 300},
-                                    {"fingerprint", fp_b}}}};
-        auto init_ok_res = mgr.handle_rpc("", init_ok);
-        CHECK_EQ(init_ok_res.http_status, 200);
-        bool init_has_token = false;
-        for (const auto& h : init_ok_res.headers) {
-            if (h.first == "Mcp-Session-Id" && h.second.rfind("kmcp_", 0) == 0) init_has_token = true;
-        }
-        CHECK(init_has_token);
+        auto auto_req_call = mgr.handle_rpc(auto_req["token"].get<std::string>(),
+                                            {{"jsonrpc", "2.0"}, {"id", 33}, {"method", "tools/list"}});
+        CHECK_EQ(auto_req_call.http_status, 200);
+
+        json unmatched = mcp_create(mgr, {{"client_name", "other-locked-agent"}, {"client_version", "1.0"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, "unmatched-locked-fp-0001");
+        CHECK_EQ(unmatched["status"].get<std::string>(), std::string("pending"));
+        CHECK(!unmatched.contains("ui_locked"));
+        CHECK_EQ(mgr.pending_count(), static_cast<size_t>(1));
+        CHECK_THROWS_CODE(mgr.approve_request(unmatched["request_id"].get<std::string>(), {{"ttl_seconds", 300}}), "ui_locked");
+        CHECK_THROWS_CODE(mgr.deny_request(unmatched["request_id"].get<std::string>()), "ui_locked");
+        CHECK_THROWS_CODE(mgr.list_pending_requests(), "ui_locked");
+
+        // Security-policy allow also auto-approves while UI locked.
+        fx.svc->save_global_security_policy({{"none", "allow"}, {"low", "approve"}, {"high", "approve"}});
+        json allow_req = mcp_create(mgr, {{"client_name", "policy-allow-locked"}, {"client_version", "1.0"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, "policy-allow-locked-fp-0001");
+        CHECK_EQ(allow_req["status"].get<std::string>(), std::string("approved"));
+        CHECK_EQ(allow_req["auto_approved"].get<bool>(), true);
+        CHECK_EQ(allow_req["auto_approved_by_policy"].get<bool>(), true);
+        CHECK(allow_req["token"].get<std::string>().rfind("keybox_mcp_", 0) == 0);
+        fx.svc->save_global_security_policy({{"none", "approve"}, {"low", "approve"}, {"high", "approve"}});
+
         json init_no = {{"jsonrpc", "2.0"},
                         {"id", 32},
                         {"method", "initialize"},
@@ -6286,12 +7249,53 @@ void test_mcp_auto_rule() {
                                     {"commands", json::array({"list_hosts"})},
                                     {"duration_seconds", 300},
                                     {"fingerprint", "unmatched-init-fp-0001"}}}};
-        auto init_no_res = mgr.handle_rpc("", init_no);
-        CHECK_EQ(init_no_res.http_status, 403);
-        CHECK_EQ(init_no_res.body["error"]["code"].get<int>(), -32003);
-        CHECK(init_no_res.body["error"]["message"].get<std::string>().find("锁") == std::string::npos);
-        CHECK(mgr.list_pending_requests()["requests"].empty());
+        McpManager::RpcResponse init_no_res;
+        std::thread init_no_thread([&] { init_no_res = mgr.handle_rpc("", init_no); });
+        bool got_pending = false;
+        for (int i = 0; i < 250 && !got_pending; ++i) {
+            got_pending = mgr.pending_count() >= 2;
+            if (!got_pending) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(got_pending);
+        CHECK_THROWS_CODE(mgr.approve_request(unmatched["request_id"].get<std::string>(), {{"ttl_seconds", 300}}), "ui_locked");
+
         fx.svc->unlock_ui("master-pass-123");
+        json pending_list = mgr.list_pending_requests()["requests"];
+        CHECK_EQ(pending_list.size(), static_cast<size_t>(2));
+        std::string init_pending_id;
+        for (const auto& p : pending_list) {
+            if (p.value("client_name", "") == "locked-init-no") init_pending_id = p["id"].get<std::string>();
+        }
+        CHECK(!init_pending_id.empty());
+        mgr.approve_request(init_pending_id, {{"ttl_seconds", 300}});
+        init_no_thread.join();
+        CHECK_EQ(init_no_res.http_status, 200);
+        bool init_no_token = false;
+        for (const auto& h : init_no_res.headers) {
+            if (h.first == "Mcp-Session-Id" && h.second.rfind("keybox_mcp_", 0) == 0) init_no_token = true;
+        }
+        CHECK(init_no_token);
+        mgr.deny_request(unmatched["request_id"].get<std::string>());
+        CHECK_EQ(mgr.pending_count(), static_cast<size_t>(0));
+        json auto_after_unlock = mcp_create(mgr, {{"client_name", "relock-agent"}, {"client_version", "1.0"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, fp_b);
+        CHECK_EQ(auto_after_unlock["status"].get<std::string>(), std::string("approved"));
+        CHECK_EQ(auto_after_unlock["auto_approved"].get<bool>(), true);
+        json init_ok = {{"jsonrpc", "2.0"},
+                        {"id", 31},
+                        {"method", "initialize"},
+                        {"params", {{"protocolVersion", "2025-03-26"},
+                                    {"clientInfo", {{"name", "locked-init-auto"}, {"version", "1.0"}}},
+                                    {"commands", json::array({"list_hosts"})},
+                                    {"duration_seconds", 300},
+                                    {"fingerprint", fp_b},
+                                    {"auto_approval_key", unit_auto_key(fp_b)}}}};
+        auto init_ok_res = mgr.handle_rpc("", init_ok);
+        CHECK_EQ(init_ok_res.http_status, 200);
+        bool init_has_token = false;
+        for (const auto& h : init_ok_res.headers) {
+            if (h.first == "Mcp-Session-Id" && h.second.rfind("keybox_mcp_", 0) == 0) init_has_token = true;
+        }
+        CHECK(init_has_token);
         mgr.revoke_all();
         CHECK_EQ(mgr.list_auto_rules()["rules"].size(), static_cast<size_t>(0));
         json after_revoke = mcp_create(mgr, {{"client_name", "relock-agent"}, {"client_version", "1.0"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, fp_b);
@@ -6299,10 +7303,22 @@ void test_mcp_auto_rule() {
         mgr.deny_request(after_revoke["request_id"].get<std::string>());
     }
 
-    // Auto-approval risk filters: low/high switches decide whether matching requests skip the popup.
+    // Three-level approval policy: no-risk read-only auto within the same requester/device cycle,
+    // low-risk writes under the low-risk switch, high-risk operations only under the high-risk switch.
     {
+        const int64_t host = fx.svc->create_host({{"name", "filter-host"}, {"hostname", "10.10.1.1"}, {"port", 22},
+                                                  {"username", "u"}, {"auth_type", "password"}, {"password", "FilterPass-1!"}})
+                                 ["host"]["id"]
+                                     .get<int64_t>();
         const std::string fp_filter = "SECRET_FP_FILTER_0003";
-        json seed = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}}, fp_filter);
+        auto ssh_filter = [&](const std::string& command, int64_t duration) {
+            return mcp_create(mgr, {{"client_name", "filter-agent"},
+                                    {"commands", json::array({json{{"tool", "ssh_exec"}, {"host_id", host}, {"command", command}}})},
+                                    {"duration_seconds", duration}},
+                               fp_filter);
+        };
+        json seed = ssh_filter("rm -f /tmp/seed.tmp", 600);
+        CHECK_EQ(seed["risk"]["level"].get<std::string>(), std::string("low"));
         json ap = mgr.approve_request(seed["request_id"].get<std::string>(),
                                       {{"ttl_seconds", 600}, {"auto_approve", true}, {"auto_approve_seconds", 600},
                                        {"auto_approve_allow_low_risk", true}, {"auto_approve_allow_high_risk", false}});
@@ -6310,57 +7326,128 @@ void test_mcp_auto_rule() {
         CHECK_EQ(ap["auto_rule"]["allow_high_risk"].get<bool>(), false);
         const std::string filter_rule_id = ap["auto_rule"]["id"].get<std::string>();
 
-        json low = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, fp_filter);
+        // No-risk read-only commands are all auto-approved in the cycle, even when not in the seed command list.
+        json ro = ssh_filter("cat /var/log/app.log", 300);
+        CHECK_EQ(ro["risk"]["level"].get<std::string>(), std::string("none"));
+        CHECK_EQ(ro["status"].get<std::string>(), std::string("approved"));
+        CHECK_EQ(ro["auto_approved"].get<bool>(), true);
+        CHECK_EQ(ro["auto_approval_risk_level"].get<std::string>(), std::string("none"));
+
+        // Low-risk writes (e.g. temp directory writes/deletes) auto-approve while the low-risk switch is on.
+        json low = ssh_filter("echo hello > /tmp/new.tmp", 300);
+        CHECK_EQ(low["risk"]["level"].get<std::string>(), std::string("low"));
         CHECK_EQ(low["status"].get<std::string>(), std::string("approved"));
         CHECK_EQ(low["auto_approved"].get<bool>(), true);
         CHECK_EQ(low["auto_approval_risk_level"].get<std::string>(), std::string("low"));
 
-        json med = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 2 * 86400}}, fp_filter);
-        CHECK_EQ(med["status"].get<std::string>(), std::string("pending"));
-        CHECK_EQ(med["auto_approval_blocked_by_filter"].get<bool>(), true);
-        CHECK_EQ(med["auto_approval_risk_level"].get<std::string>(), std::string("medium"));
-        CHECK(med["approval_hint"].get<std::string>().find("中风险") != std::string::npos);
-        mgr.deny_request(med["request_id"].get<std::string>());
-
-        json high = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 7 * 86400}}, fp_filter);
+        // High-risk operations remain pending while only the low-risk switch is on.
+        json high = ssh_filter("systemctl restart nginx", 300);
+        CHECK_EQ(high["risk"]["level"].get<std::string>(), std::string("high"));
         CHECK_EQ(high["status"].get<std::string>(), std::string("pending"));
         CHECK_EQ(high["auto_approval_blocked_by_filter"].get<bool>(), true);
         CHECK_EQ(high["auto_approval_risk_level"].get<std::string>(), std::string("high"));
+        CHECK(high["approval_hint"].get<std::string>().find("高风险") != std::string::npos);
         mgr.deny_request(high["request_id"].get<std::string>());
 
-        // Recreate/update the rule with high-risk allowed and low-risk denied.
+        // Recreate/update the rule with low-risk denied and high-risk allowed.
         CHECK_EQ(mgr.revoke_auto_rule(filter_rule_id)["revoked"].get<bool>(), true);
-        json seed2 = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}}, fp_filter);
+        json seed2 = ssh_filter("systemctl restart nginx", 600);
+        CHECK_EQ(seed2["status"].get<std::string>(), std::string("pending"));
         json ap2 = mgr.approve_request(seed2["request_id"].get<std::string>(),
                                        {{"ttl_seconds", 600}, {"auto_approve", true}, {"auto_approve_seconds", 600},
                                         {"auto_approve_allow_low_risk", false}, {"auto_approve_allow_high_risk", true}});
         CHECK_EQ(ap2["auto_rule"]["allow_low_risk"].get<bool>(), false);
         CHECK_EQ(ap2["auto_rule"]["allow_high_risk"].get<bool>(), true);
 
-        json low2 = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, fp_filter);
+        // No-risk read-only still auto-approves even when the low-risk switch is off.
+        json ro2 = ssh_filter("uptime", 300);
+        CHECK_EQ(ro2["risk"]["level"].get<std::string>(), std::string("none"));
+        CHECK_EQ(ro2["status"].get<std::string>(), std::string("approved"));
+        CHECK_EQ(ro2["auto_approval_risk_level"].get<std::string>(), std::string("none"));
+
+        json low2 = ssh_filter("rm -f /tmp/new.tmp", 300);
+        CHECK_EQ(low2["risk"]["level"].get<std::string>(), std::string("low"));
         CHECK_EQ(low2["status"].get<std::string>(), std::string("pending"));
         CHECK_EQ(low2["auto_approval_blocked_by_filter"].get<bool>(), true);
         CHECK_EQ(low2["auto_approval_risk_level"].get<std::string>(), std::string("low"));
-        mgr.deny_request(low2["request_id"].get<std::string>());
+        CHECK(low2["approval_hint"].get<std::string>().find("低风险") != std::string::npos);
 
-        json high2 = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 7 * 86400}}, fp_filter);
+        // High-risk auto-approves only because the high-risk switch is explicitly enabled.
+        json high2 = ssh_filter("systemctl restart nginx", 300);
+        CHECK_EQ(high2["risk"]["level"].get<std::string>(), std::string("high"));
         CHECK_EQ(high2["status"].get<std::string>(), std::string("approved"));
         CHECK_EQ(high2["auto_approved"].get<bool>(), true);
-        CHECK_EQ(high2["duration_seconds"].get<int64_t>(), 86400);
         CHECK_EQ(high2["auto_approval_risk_level"].get<std::string>(), std::string("high"));
 
         // Bad switch types are rejected when approving.
-        json inv = mcp_create(mgr, {{"client_name", "filter-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, fp_filter);
-        CHECK_EQ(inv["status"].get<std::string>(), std::string("pending"));
-        CHECK_THROWS_CODE(mgr.approve_request(inv["request_id"].get<std::string>(),
+        CHECK_THROWS_CODE(mgr.approve_request(low2["request_id"].get<std::string>(),
                                               {{"auto_approve", true}, {"auto_approve_seconds", 600},
                                                {"auto_approve_allow_high_risk", "yes"}}),
                           "invalid_input");
-        CHECK_THROWS_CODE(mgr.approve_request(inv["request_id"].get<std::string>(),
+        CHECK_THROWS_CODE(mgr.approve_request(low2["request_id"].get<std::string>(),
                                               {{"auto_approve", true}, {"auto_approve_seconds", 600},
                                                {"auto_approve_allow_low_risk", 1}}),
                           "invalid_input");
-        mgr.deny_request(inv["request_id"].get<std::string>());
+        mgr.deny_request(low2["request_id"].get<std::string>());
+        mgr.revoke_all();
+    }
+
+    // Auto-approval is device-scoped: rules only cover the target hosts / kubeconfigs of the approved request.
+    {
+        int64_t host_a = fx.svc->create_host({{"name", "scope-a"}, {"hostname", "10.10.0.1"}, {"port", 22}, {"username", "u"},
+                                              {"auth_type", "password"}, {"password", "ScopePass-A1!"}})["host"]["id"].get<int64_t>();
+        int64_t host_b = fx.svc->create_host({{"name", "scope-b"}, {"hostname", "10.10.0.2"}, {"port", 22}, {"username", "u"},
+                                              {"auth_type", "password"}, {"password", "ScopePass-B1!"}})["host"]["id"].get<int64_t>();
+        const std::string fp_scope = "SECRET_FP_DEVICE_SCOPE_0006";
+        auto ssh_req = [&](int64_t hid, const std::string& cmd) {
+            return mcp_create(mgr, {{"client_name", "scope-agent"},
+                                    {"commands", json::array({json{{"tool", "ssh_exec"}, {"host_id", hid}, {"command", cmd}}})},
+                                    {"duration_seconds", 600}},
+                               fp_scope);
+        };
+        json a = ssh_req(host_a, "echo A1");
+        json b = ssh_req(host_a, "echo A1");
+        json c = ssh_req(host_b, "echo B1");
+        CHECK_EQ(a["status"].get<std::string>(), std::string("pending"));
+        CHECK_EQ(b["status"].get<std::string>(), std::string("pending"));
+        CHECK_EQ(c["status"].get<std::string>(), std::string("pending"));
+        json ap_a = mgr.approve_request(a["request_id"].get<std::string>(),
+                                        {{"ttl_seconds", 600}, {"auto_approve", true}, {"auto_approve_seconds", 600},
+                                         {"auto_approve_allow_low_risk", true}, {"auto_approve_allow_high_risk", false}});
+        CHECK_EQ(ap_a["auto_rule"]["device_scope"].size(), static_cast<size_t>(1));
+        CHECK_EQ(ap_a["auto_rule"]["device_scope"][0].get<std::string>(), "ssh:" + std::to_string(host_a));
+        CHECK_EQ(ap_a["auto_approved_queued"].get<int>(), 1);
+        CHECK_EQ(mgr.list_pending_requests()["requests"].size(), static_cast<size_t>(1));
+        json poll_b = mgr.poll_auth_request(b["request_id"].get<std::string>(), b["poll_secret"].get<std::string>());
+        CHECK_EQ(poll_b["status"].get<std::string>(), std::string("approved"));
+        json poll_c = mgr.poll_auth_request(c["request_id"].get<std::string>(), c["poll_secret"].get<std::string>());
+        CHECK_EQ(poll_c["status"].get<std::string>(), std::string("pending"));
+        mgr.deny_request(c["request_id"].get<std::string>());
+
+        json d = ssh_req(host_a, "sh -c 'rm -rf /'");
+        CHECK_EQ(d["risk"]["level"].get<std::string>(), std::string("high"));
+        CHECK_EQ(d["status"].get<std::string>(), std::string("pending"));
+        CHECK_EQ(d["auto_approved"].get<bool>(), false);
+        CHECK_EQ(d["auto_approval_blocked_by_filter"].get<bool>(), true);
+        CHECK_EQ(d["auto_approval_blocked_by_device_scope"].get<bool>(), false);
+        mgr.deny_request(d["request_id"].get<std::string>());
+        json e = ssh_req(host_b, "echo B2");
+        CHECK_EQ(e["status"].get<std::string>(), std::string("pending"));
+        CHECK_EQ(e["auto_approval_blocked_by_device_scope"].get<bool>(), true);
+        CHECK_EQ(e["auto_approved"].get<bool>(), false);
+        mgr.deny_request(e["request_id"].get<std::string>());
+        json meta = mcp_create(mgr, {{"client_name", "scope-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, fp_scope);
+        CHECK_EQ(meta["risk"]["level"].get<std::string>(), std::string("none"));
+        CHECK_EQ(meta["status"].get<std::string>(), std::string("approved"));
+        CHECK_EQ(meta["auto_approval_risk_level"].get<std::string>(), std::string("none"));
+        json read_only_new = ssh_req(host_a, "cat /var/log/app.log");
+        CHECK_EQ(read_only_new["risk"]["level"].get<std::string>(), std::string("none"));
+        CHECK_EQ(read_only_new["status"].get<std::string>(), std::string("approved"));
+        CHECK_EQ(read_only_new["auto_approval_risk_level"].get<std::string>(), std::string("none"));
+        json low_new = ssh_req(host_a, "rm -f /tmp/scope.tmp");
+        CHECK_EQ(low_new["risk"]["level"].get<std::string>(), std::string("low"));
+        CHECK_EQ(low_new["status"].get<std::string>(), std::string("approved"));
+        CHECK_EQ(low_new["auto_approval_risk_level"].get<std::string>(), std::string("low"));
         mgr.revoke_all();
     }
 
@@ -6382,7 +7469,7 @@ void test_mcp_auto_rule() {
         CHECK(mgr.list_pending_requests()["requests"].empty());
         json poll_b = mgr.poll_auth_request(b["request_id"].get<std::string>(), b["poll_secret"].get<std::string>());
         CHECK_EQ(poll_b["status"].get<std::string>(), std::string("approved"));
-        CHECK(poll_b["token"].get<std::string>().rfind("kmcp_", 0) == 0);
+        CHECK(poll_b["token"].get<std::string>().rfind("keybox_mcp_", 0) == 0);
         CHECK_EQ(mgr.handle_rpc(poll_b["token"].get<std::string>(), {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "ping"}}).http_status, 200);
 
         // Queued requests blocked by the current filter stay pending until a rule update allows them.
@@ -6400,7 +7487,7 @@ void test_mcp_auto_rule() {
         CHECK(mgr.list_pending_requests()["requests"].empty());
         json poll_d = mgr.poll_auth_request(d["request_id"].get<std::string>(), d["poll_secret"].get<std::string>());
         CHECK_EQ(poll_d["status"].get<std::string>(), std::string("approved"));
-        CHECK(poll_d["token"].get<std::string>().rfind("kmcp_", 0) == 0);
+        CHECK(poll_d["token"].get<std::string>().rfind("keybox_mcp_", 0) == 0);
         CHECK_EQ(poll_d["duration_seconds"].get<int64_t>(), 7 * 86400);
         mgr.revoke_all();
     }
@@ -6431,8 +7518,8 @@ void test_mcp_auto_rule() {
         if (action == "mcp.auto_rule_revoke") saw_revoke = true;
         const std::string detail_text = e["detail"].get<std::string>();
         const std::string subject_text = e["subject"].get<std::string>();
-        CHECK(detail_text.find("kmcp_") == std::string::npos);
-        CHECK(subject_text.find("kmcp_") == std::string::npos);
+        CHECK(detail_text.find("keybox_mcp_") == std::string::npos);
+        CHECK(subject_text.find("keybox_mcp_") == std::string::npos);
         CHECK(detail_text.find(fp_a) == std::string::npos);
         CHECK(detail_text.find(fp_b) == std::string::npos);
         CHECK(subject_text.find(fp_a) == std::string::npos);
@@ -6443,6 +7530,285 @@ void test_mcp_auto_rule() {
     CHECK(saw_revoke);
     mgr.shutdown();
     ssh.shutdown();
+#endif
+}
+
+void test_password_vault() {
+#ifndef _WIN32
+    Fixture fx;
+    fx.unlock_default();
+    CHECK(fx.svc->list_password_entries()["entries"].empty());
+    CHECK(fx.svc->list_password_groups()["groups"].empty());
+    CHECK_THROWS_CODE(fx.svc->create_password_entry(json::object()), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->create_password_entry({{"name", "only-name"}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->create_password_entry({{"name", "  "}, {"password", "x"}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->create_password_entry({{"name", "empty-password"}, {"password", ""}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->create_password_entry({{"name", "bad\nname"}, {"password", "x"}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->create_password_group({{"name", "  "}}), "invalid_input");
+
+    json g_work = fx.svc->create_password_group({{"name", "工作"}})["group"];
+    json g_personal = fx.svc->create_password_group({{"name", "个人"}})["group"];
+    const int64_t work_id = g_work["id"].get<int64_t>();
+    const int64_t personal_id = g_personal["id"].get<int64_t>();
+    CHECK_THROWS_CODE(fx.svc->create_password_group({{"name", "工作"}}), "group_exists");
+    CHECK_EQ(fx.svc->list_password_groups()["groups"].size(), static_cast<size_t>(2));
+
+    const std::string secret = "S3cr3t-P@ss!";
+    CHECK_THROWS_CODE(fx.svc->create_password_entry({{"name", "bad-group"}, {"password", "x"}, {"group_id", 999999}}), "not_found");
+    json created = fx.svc->create_password_entry({{"name", "GitHub 工作账号"},
+                                                  {"account", "alice@example.test"},
+                                                  {"password", secret},
+                                                  {"url", "https://github.example.test"},
+                                                  {"group_id", work_id},
+                                                  {"notes", "PASSWORD_VAULT_NOTE_MARK"}});
+    const int64_t id = created["entry"]["id"].get<int64_t>();
+    CHECK_EQ(created["entry"]["name"].get<std::string>(), std::string("GitHub 工作账号"));
+    CHECK_EQ(created["entry"]["has_password"].get<bool>(), true);
+    CHECK_EQ(created["entry"]["group_id"].get<int64_t>(), work_id);
+    CHECK_EQ(created["entry"]["group"]["name"].get<std::string>(), std::string("工作"));
+    CHECK(!created["entry"].contains("password"));
+    CHECK(created.dump().find(secret) == std::string::npos);
+
+    json second = fx.svc->create_password_entry({{"name", "第二个账号"}, {"password", "second-secret"}})["entry"];
+    const int64_t second_id = second["id"].get<int64_t>();
+    CHECK(second["group_id"].is_null());
+    CHECK(second["group"].is_null());
+
+    json groups_after = fx.svc->list_password_groups();
+    for (const auto& g : groups_after["groups"]) {
+        if (g["id"].get<int64_t>() == work_id) CHECK_EQ(g["entry_count"].get<int>(), 1);
+        if (g["id"].get<int64_t>() == personal_id) CHECK_EQ(g["entry_count"].get<int>(), 0);
+    }
+    json assigned = fx.svc->assign_password_entries_to_group(personal_id, {{"entry_ids", json::array({second_id, 999999})}});
+    CHECK_EQ(assigned["assigned"].get<int>(), 1);
+    CHECK_EQ(assigned["skipped"].size(), static_cast<size_t>(1));
+    CHECK_EQ(assigned["group"]["entry_count"].get<int>(), 1);
+    CHECK_EQ(fx.svc->get_password_entry(second_id)["entry"]["group"]["name"].get<std::string>(), std::string("个人"));
+
+    // Renaming a group updates the group name attached to its entries.
+    json renamed = fx.svc->rename_password_group(work_id, {{"name", "办公"}})["group"];
+    CHECK_EQ(renamed["name"].get<std::string>(), std::string("办公"));
+    CHECK_EQ(renamed["entry_count"].get<int>(), 1);
+    CHECK_EQ(fx.svc->list_password_entries()["entries"][1]["group"]["name"].get<std::string>(), std::string("办公"));
+    CHECK_THROWS_CODE(fx.svc->rename_password_group(work_id, {{"name", "个人"}}), "group_exists");
+
+    json listed = fx.svc->list_password_entries();
+    CHECK_EQ(listed["entries"].size(), static_cast<size_t>(2));
+    CHECK(!listed["entries"][0].contains("password"));
+    json hidden_denied = fx.svc->list_password_entries(false);
+    CHECK(hidden_denied["entries"].empty());
+    CHECK_EQ(hidden_denied["hidden_denied_count"].get<int>(), 2);
+    fx.svc->update_password_entry(id, {{"auth_policy", "approve"}});
+    json visible_only = fx.svc->list_password_entries(false);
+    CHECK_EQ(visible_only["entries"].size(), static_cast<size_t>(1));
+    CHECK_EQ(visible_only["entries"][0]["id"].get<int64_t>(), id);
+    CHECK_EQ(visible_only["hidden_denied_count"].get<int>(), 1);
+    CHECK_EQ(fx.svc->get_password_entry(id)["entry"]["auth_policy"].get<std::string>(), std::string("approve"));
+    CHECK_EQ(fx.svc->get_password_entry(id)["entry"]["account"].get<std::string>(), std::string("alice@example.test"));
+    CHECK_THROWS_CODE(fx.svc->reveal_password_entry(id, ""), "reauth_required");
+    CHECK_THROWS_CODE(fx.svc->reveal_password_entry(id, "wrong-master-pass"), "bad_password");
+    CHECK_EQ(fx.svc->reveal_password_entry(id, "master-pass-123")["password"].get<std::string>(), secret);
+
+    for (const char* col : {"name", "account", "password_enc", "url", "notes"}) {
+        const std::string stored = sqlite_scalar(fx.db_path(), std::string("SELECT ") + col +
+                                                                  " FROM password_entries WHERE id = " + std::to_string(id));
+        CHECK(stored.rfind("v1:", 0) == 0);
+        CHECK(stored.find(secret) == std::string::npos);
+        CHECK(stored.find("alice@example.test") == std::string::npos);
+        CHECK(stored.find("PASSWORD_VAULT_NOTE_MARK") == std::string::npos);
+    }
+    const std::string group_name_enc = sqlite_scalar(fx.db_path(), "SELECT name FROM password_groups WHERE id = " + std::to_string(work_id));
+    CHECK(group_name_enc.rfind("v1:", 0) == 0);
+    CHECK(group_name_enc.find("办公") == std::string::npos);
+
+    // Editing metadata without a new password keeps the existing password; group_id can move or clear.
+    json updated = fx.svc->update_password_entry(id, {{"account", "alice+new@example.test"}, {"group_id", nullptr},
+                                                       {"notes", "updated note"}});
+    CHECK_EQ(updated["entry"]["account"].get<std::string>(), std::string("alice+new@example.test"));
+    CHECK(updated["entry"]["group_id"].is_null());
+    CHECK(!updated["entry"].contains("password"));
+    CHECK_EQ(fx.svc->reveal_password_entry(id, "master-pass-123")["password"].get<std::string>(), secret);
+    fx.svc->update_password_entry(id, {{"group_id", work_id}});
+    CHECK_EQ(fx.svc->get_password_entry(id)["entry"]["group"]["name"].get<std::string>(), std::string("办公"));
+    const std::string new_secret = "NewPass-456!";
+    fx.svc->update_password_entry(id, {{"password", new_secret}});
+    CHECK_EQ(fx.svc->reveal_password_entry(id, "master-pass-123")["password"].get<std::string>(), new_secret);
+
+    json audit = fx.svc->list_audit(200);
+    bool saw_create = false, saw_update = false, saw_reveal = false, saw_delete = false;
+    bool saw_group_create = false, saw_group_rename = false, saw_group_assign = false, saw_group_delete = false;
+    for (const auto& e : audit["entries"]) {
+        const std::string action = e["action"].get<std::string>();
+        if (action == "password.create") saw_create = true;
+        if (action == "password.update") saw_update = true;
+        if (action == "password.revealed") saw_reveal = true;
+        if (action == "password.delete") saw_delete = true;
+        if (action == "password_group.create") saw_group_create = true;
+        if (action == "password_group.rename") saw_group_rename = true;
+        if (action == "password_group.assign") saw_group_assign = true;
+        if (action == "password_group.delete") saw_group_delete = true;
+        CHECK(e["detail"].get<std::string>().find(secret) == std::string::npos);
+        CHECK(e["detail"].get<std::string>().find(new_secret) == std::string::npos);
+    }
+    CHECK(saw_create);
+    CHECK(saw_update);
+    CHECK(saw_reveal);
+    CHECK(saw_group_create);
+    CHECK(saw_group_rename);
+    CHECK(saw_group_assign);
+    CHECK(!saw_delete);
+    CHECK(!saw_group_delete);
+
+    // Deleting a group moves its entries to ungrouped.
+    json del_group = fx.svc->delete_password_group(personal_id);
+    CHECK_EQ(del_group["deleted"].get<bool>(), true);
+    CHECK_EQ(del_group["moved_entries"].get<int>(), 1);
+    CHECK(fx.svc->get_password_entry(second_id)["entry"]["group"].is_null());
+
+    // Master password change re-encrypts both the password vault and group rows.
+    const std::string old_enc = sqlite_scalar(fx.db_path(), "SELECT password_enc FROM password_entries WHERE id = " + std::to_string(id));
+    const std::string old_group_enc = sqlite_scalar(fx.db_path(), "SELECT name FROM password_groups WHERE id = " + std::to_string(work_id));
+    fx.svc->change_master_password("master-pass-123", "vault-rekey-pass-123");
+    const std::string new_enc = sqlite_scalar(fx.db_path(), "SELECT password_enc FROM password_entries WHERE id = " + std::to_string(id));
+    const std::string new_group_enc = sqlite_scalar(fx.db_path(), "SELECT name FROM password_groups WHERE id = " + std::to_string(work_id));
+    CHECK(new_enc.rfind("v1:", 0) == 0);
+    CHECK(new_enc != old_enc);
+    CHECK(new_group_enc.rfind("v1:", 0) == 0);
+    CHECK(new_group_enc != old_group_enc);
+    CHECK_EQ(fx.svc->reveal_password_entry(id, "vault-rekey-pass-123")["password"].get<std::string>(), new_secret);
+    CHECK_EQ(fx.svc->list_password_groups()["groups"].size(), static_cast<size_t>(1));
+
+    CHECK_EQ(fx.svc->delete_password_entry(id)["deleted"].get<bool>(), true);
+    CHECK_EQ(fx.svc->delete_password_entry(second_id)["deleted"].get<bool>(), true);
+    CHECK(fx.svc->list_password_entries()["entries"].empty());
+    CHECK_THROWS_CODE(fx.svc->get_password_entry(id), "not_found");
+    CHECK_THROWS_CODE(fx.svc->reveal_password_entry(id, "vault-rekey-pass-123"), "not_found");
+    CHECK_THROWS_CODE(fx.svc->delete_password_entry(id), "not_found");
+    CHECK_THROWS_CODE(fx.svc->delete_password_group(999999), "not_found");
+    json audit2 = fx.svc->list_audit(250);
+    for (const auto& e : audit2["entries"]) {
+        if (e["action"] == "password.delete") saw_delete = true;
+        if (e["action"] == "password_group.delete") saw_group_delete = true;
+        CHECK(e["detail"].get<std::string>().find(new_secret) == std::string::npos);
+    }
+    CHECK(saw_delete);
+    CHECK(saw_group_delete);
+#endif
+}
+
+void test_agent_config_injection() {
+#ifndef _WIN32
+    const std::string old_home = std::getenv("HOME") ? std::getenv("HOME") : "";
+    TempDir home_fx;
+    const std::string home = (home_fx.path / "home").string();
+    fs::create_directories(home);
+    ::setenv("HOME", home.c_str(), 1);
+    struct RestoreHome {
+        std::string old_home;
+        ~RestoreHome() {
+            if (!old_home.empty()) ::setenv("HOME", old_home.c_str(), 1);
+        }
+    } restore_home{old_home};
+
+    const std::string endpoint = "http://127.0.0.1:17321/mcp";
+    // Existing Cursor config must keep other servers.
+    fs::create_directories(fs::path(home) / ".cursor");
+    write_text(fs::path(home) / ".cursor" / "mcp.json",
+               "{\"mcpServers\":{\"other\":{\"url\":\"http://127.0.0.1:9999/mcp\"}}}");
+    json listed = agent_config::list_agents(endpoint);
+    CHECK_EQ(listed["endpoint"].get<std::string>(), endpoint);
+    auto find_agent = [&](const json& list, const std::string& id) {
+        for (const auto& a : list["agents"]) {
+            if (a.value("id", "") == id) return a;
+        }
+        return json();
+    };
+    json cursor = find_agent(listed, "cursor");
+    CHECK_EQ(cursor["detected"].get<bool>(), true);
+    CHECK_EQ(cursor["configured"].get<bool>(), false);
+    CHECK_EQ(cursor["injectable"].get<bool>(), true);
+    json injected = agent_config::inject_agent("cursor", endpoint);
+    CHECK_EQ(injected["changed"].get<bool>(), true);
+    json cursor_cfg = json::parse(read_text(fs::path(home) / ".cursor" / "mcp.json"));
+    CHECK_EQ(cursor_cfg["mcpServers"]["other"]["url"].get<std::string>(), std::string("http://127.0.0.1:9999/mcp"));
+    CHECK_EQ(cursor_cfg["mcpServers"]["keybox"]["url"].get<std::string>(), endpoint);
+    json listed2 = agent_config::list_agents(endpoint);
+    CHECK_EQ(find_agent(listed2, "cursor")["configured"].get<bool>(), true);
+    json again = agent_config::inject_agent("cursor", endpoint);
+    CHECK_EQ(again["changed"].get<bool>(), false);
+
+    // Qoder user-level settings.json: preserve existing settings and merge mcpServers.keybox.
+    fs::create_directories(fs::path(home) / ".qoder");
+    write_text(fs::path(home) / ".qoder" / "settings.json", "{\"enabledPlugins\":{\"x\":true}}");
+    json qoder_inj = agent_config::inject_agent("qoder", endpoint);
+    CHECK_EQ(qoder_inj["changed"].get<bool>(), true);
+    json qoder_cfg = json::parse(read_text(fs::path(home) / ".qoder" / "settings.json"));
+    CHECK_EQ(qoder_cfg["enabledPlugins"]["x"].get<bool>(), true);
+    CHECK_EQ(qoder_cfg["mcpServers"]["keybox"]["type"].get<std::string>(), std::string("http"));
+    CHECK_EQ(qoder_cfg["mcpServers"]["keybox"]["url"].get<std::string>(), endpoint);
+    CHECK_EQ(find_agent(agent_config::list_agents(endpoint), "qoder")["configured"].get<bool>(), true);
+    json qoder_again = agent_config::inject_agent("qoder", endpoint);
+    CHECK_EQ(qoder_again["changed"].get<bool>(), false);
+
+    // VS Code uses root "servers" and type=http.
+    json vscode_inj = agent_config::inject_agent("vscode", endpoint);
+    CHECK_EQ(vscode_inj["agent"]["detected"].get<bool>(), true);
+    CHECK_EQ(vscode_inj["agent"]["configured"].get<bool>(), true);
+    fs::path vscode_path = vscode_inj["config_path"].get<std::string>();
+    json vscode_cfg = json::parse(read_text(vscode_path));
+    CHECK_EQ(vscode_cfg["servers"]["keybox"]["type"].get<std::string>(), std::string("http"));
+    CHECK_EQ(vscode_cfg["servers"]["keybox"]["url"].get<std::string>(), endpoint);
+
+    // Gemini CLI uses httpUrl.
+    json gem_inj = agent_config::inject_agent("gemini", endpoint);
+    json gem_cfg = json::parse(read_text(gem_inj["config_path"].get<std::string>()));
+    CHECK_EQ(gem_cfg["mcpServers"]["keybox"]["httpUrl"].get<std::string>(), endpoint);
+
+    // Codex TOML: preserve other server tables and update in place.
+    fs::create_directories(fs::path(home) / ".codex");
+    write_text(fs::path(home) / ".codex" / "config.toml",
+               "model = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"other-mcp\"\n");
+    json codex_inj = agent_config::inject_agent("codex", endpoint);
+    CHECK_EQ(codex_inj["changed"].get<bool>(), true);
+    std::string toml = read_text(fs::path(home) / ".codex" / "config.toml");
+    CHECK(toml.find("model = \"gpt-5\"") != std::string::npos);
+    CHECK(toml.find("[mcp_servers.other]") != std::string::npos);
+    CHECK(toml.find("[mcp_servers.keybox]") != std::string::npos);
+    CHECK(toml.find("url = \"" + endpoint + "\"") != std::string::npos);
+    CHECK_EQ(agent_config::list_agents(endpoint)["agents"].size() >= static_cast<size_t>(6), true);
+    CHECK_EQ(find_agent(agent_config::list_agents(endpoint), "codex")["configured"].get<bool>(), true);
+    json codex_again = agent_config::inject_agent("codex", endpoint);
+    CHECK_EQ(codex_again["changed"].get<bool>(), false);
+
+    // Invalid existing JSON is rejected without overwriting the file.
+    write_text(fs::path(home) / ".claude.json", "{not-json");
+    CHECK_THROWS_CODE(agent_config::inject_agent("claude-code", endpoint), "invalid_config");
+    CHECK_EQ(read_text(fs::path(home) / ".claude.json"), std::string("{not-json"));
+
+    // Symlink target is refused and left untouched.
+    fs::create_directories(fs::path(home) / "real-gemini");
+    write_text(fs::path(home) / "real-gemini" / "settings.json", "{\"mcpServers\":{}}");
+    fs::remove_all(fs::path(home) / ".gemini");
+    fs::create_directory_symlink(fs::path(home) / "real-gemini", fs::path(home) / ".gemini");
+    CHECK_THROWS_CODE(agent_config::inject_agent("gemini", endpoint), "io_error");
+    CHECK_EQ(read_text(fs::path(home) / "real-gemini" / "settings.json"), std::string("{\"mcpServers\":{}}"));
+
+    // Batch injection only targets detected, injectable agents.
+    fs::remove_all(fs::path(home) / ".gemini");
+    json batch = agent_config::inject_detected(endpoint);
+    CHECK(batch["total"].get<int>() >= 1);
+    int failed_batch = 0;
+    bool saw_claude_failed = false;
+    for (const auto& r : batch["results"]) {
+        if (!r.value("ok", false)) {
+            ++failed_batch;
+            if (r.value("id", "") == "claude-code") saw_claude_failed = true;
+        }
+    }
+    CHECK(saw_claude_failed);
+    CHECK_EQ(batch["injected"].get<int>(), batch["total"].get<int>() - failed_batch);
+    CHECK_THROWS_CODE(agent_config::inject_agent("no-such-agent", endpoint), "not_found");
+    CHECK_THROWS_CODE(agent_config::inject_agent("claude-desktop", endpoint), "unsupported_agent");
 #endif
 }
 
@@ -6481,7 +7847,7 @@ void test_ui_lock_and_mcp() {
     auto before = mcp_call("tools/call", {{"name", "list_hosts"}, {"arguments", json::object()}}, 2);
     CHECK_EQ(before.body["result"]["isError"].get<bool>(), false);
 
-    // Seed a fingerprint auto-approval rule so a locked UI request can be auto-approved directly.
+    // Seed a fingerprint auto-approval rule; UI lock must not affect auto approval.
     const std::string locked_auto_fp = "locked-auto-fingerprint-0001";
     json seed = mcp_create(mgr, {{"client_name", "locked-auto"}, {"client_version", "1.0"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}}, locked_auto_fp);
     mgr.approve_request(seed["request_id"].get<std::string>(), {{"ttl_seconds", 600}, {"auto_approve", true}, {"auto_approve_seconds", 600}});
@@ -6498,33 +7864,94 @@ void test_ui_lock_and_mcp() {
     CHECK_EQ(mcp_call("tools/list", json::object(), 4).http_status, 200);
     CHECK_EQ(mcp_call("ping", json::object(), 5).http_status, 200);
 
-    // Locked UI is not disclosed: matching fingerprint auto-approves, unmatched requests are simply denied.
-    {
-        bool denied = false;
-        std::string msg;
-        try {
-            mcp_create(mgr, {{"client_name", "blocked-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}}, "blocked-agent-fp-0001");
-        } catch (const Error& e) {
-            denied = e.code == "denied" && e.http_status == 403;
-            msg = e.what();
-        }
-        CHECK(denied);
-        CHECK(msg.find("锁") == std::string::npos);
-        CHECK(msg.find("locked") == std::string::npos);
-    }
-    json init_body = {{"jsonrpc", "2.0"},
-                      {"id", 6},
-                      {"method", "initialize"},
-                      {"params", {{"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}, {"fingerprint", "blocked-init-fp-0001"}}}};
-    auto init_blocked = mgr.handle_rpc("", init_body);
-    CHECK_EQ(init_blocked.http_status, 403);
-    CHECK_EQ(init_blocked.body["error"]["code"].get<int>(), -32003);
-    CHECK(init_blocked.body["error"]["message"].get<std::string>().find("锁") == std::string::npos);
-    CHECK(mgr.list_pending_requests()["requests"].empty());
+    // Locked UI does not disclose lock state, creates only pending requests, and rejects approvals until unlocked.
+    json locked_req = mcp_create(mgr, {{"client_name", "blocked-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}}, "blocked-agent-fp-0001");
+    CHECK_EQ(locked_req["status"].get<std::string>(), std::string("pending"));
+    CHECK(!locked_req.contains("ui_locked"));
+    CHECK_EQ(mgr.pending_count(), static_cast<size_t>(1));
+    CHECK_THROWS_CODE(mgr.list_pending_requests(), "ui_locked");
+    CHECK_THROWS_CODE(mgr.approve_request(locked_req["request_id"].get<std::string>(), {{"ttl_seconds", 300}}), "ui_locked");
+    CHECK_THROWS_CODE(mgr.deny_request(locked_req["request_id"].get<std::string>()), "ui_locked");
+
     json auto_locked = mcp_create(mgr, {{"client_name", "locked-auto"}, {"client_version", "1.0"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, locked_auto_fp);
     CHECK_EQ(auto_locked["status"].get<std::string>(), std::string("approved"));
     CHECK_EQ(auto_locked["auto_approved"].get<bool>(), true);
-    std::string auto_tok = auto_locked["token"].get<std::string>();
+    CHECK(auto_locked["token"].get<std::string>().rfind("keybox_mcp_", 0) == 0);
+    CHECK(!auto_locked.contains("ui_locked"));
+    CHECK_EQ(mgr.pending_count(), static_cast<size_t>(1));
+    auto locked_auto_call = mgr.handle_rpc(auto_locked["token"].get<std::string>(),
+                                           {{"jsonrpc", "2.0"}, {"id", 60}, {"method", "tools/list"}});
+    CHECK_EQ(locked_auto_call.http_status, 200);
+    json auto_init_locked = {{"jsonrpc", "2.0"},
+                             {"id", 61},
+                             {"method", "initialize"},
+                             {"params", {{"protocolVersion", "2025-03-26"},
+                                         {"clientInfo", {{"name", "locked-auto-init"}, {"version", "2.0"}}},
+                                         {"commands", json::array({"list_hosts"})},
+                                         {"duration_seconds", 300},
+                                         {"fingerprint", locked_auto_fp},
+                                         {"auto_approval_key", unit_auto_key(locked_auto_fp)}}}};
+    auto auto_init_locked_res = mgr.handle_rpc("", auto_init_locked);
+    CHECK_EQ(auto_init_locked_res.http_status, 200);
+    bool got_locked_auto_init_token = false;
+    for (const auto& h : auto_init_locked_res.headers) {
+        if (h.first == "Mcp-Session-Id" && h.second.rfind("keybox_mcp_", 0) == 0) got_locked_auto_init_token = true;
+    }
+    CHECK(got_locked_auto_init_token);
+
+    json init_body = {{"jsonrpc", "2.0"},
+                      {"id", 7},
+                      {"method", "initialize"},
+                      {"params", {{"clientInfo", {{"name", "locked-init-waiter"}, {"version", "1.0"}}},
+                                  {"commands", json::array({"list_hosts"})},
+                                  {"duration_seconds", 600},
+                                  {"fingerprint", "blocked-init-fp-0001"}}}};
+    McpManager::RpcResponse init_blocked;
+    std::thread init_blocked_thread([&] { init_blocked = mgr.handle_rpc("", init_body); });
+    bool got_init_pending = false;
+    for (int i = 0; i < 250 && !got_init_pending; ++i) {
+        got_init_pending = mgr.pending_count() >= 2;
+        if (!got_init_pending) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(got_init_pending);
+    CHECK_THROWS_CODE(mgr.approve_request(locked_req["request_id"].get<std::string>(), {{"ttl_seconds", 300}}), "ui_locked");
+
+    // Password unlock verification (wrong password keeps UI locked and approvals blocked).
+    CHECK_THROWS_CODE(fx.svc->unlock_ui("wrong-password"), "bad_password");
+    CHECK_EQ(fx.svc->is_ui_locked(), true);
+    json unlocked = fx.svc->unlock_ui("master-pass-123");
+    CHECK_EQ(unlocked["unlocked"].get<bool>(), true);
+    CHECK_EQ(unlocked["ui_locked"].get<bool>(), false);
+    CHECK_EQ(fx.svc->is_ui_locked(), false);
+
+    json pending_list = mgr.list_pending_requests()["requests"];
+    CHECK_EQ(pending_list.size(), static_cast<size_t>(2));
+    std::string init_pending_id;
+    for (const auto& p : pending_list) {
+        if (p.value("client_name", "") == "locked-init-waiter") init_pending_id = p["id"].get<std::string>();
+    }
+    CHECK(!init_pending_id.empty());
+    mgr.approve_request(init_pending_id, {{"ttl_seconds", 300}});
+    init_blocked_thread.join();
+    CHECK_EQ(init_blocked.http_status, 200);
+    bool got_locked_init_token = false;
+    for (const auto& h : init_blocked.headers) {
+        if (h.first == "Mcp-Session-Id" && h.second.rfind("keybox_mcp_", 0) == 0) got_locked_init_token = true;
+    }
+    CHECK(got_locked_init_token);
+    json locked_ap = mgr.approve_request(locked_req["request_id"].get<std::string>(), {{"ttl_seconds", 300}});
+    auto locked_call = mgr.handle_rpc(locked_ap["grant"]["token"].get<std::string>(),
+                                      {{"jsonrpc", "2.0"}, {"id", 6}, {"method", "tools/call"},
+                                       {"params", {{"name", "list_hosts"}, {"arguments", json::object()}}}});
+    CHECK_EQ(locked_call.http_status, 200);
+    CHECK_EQ(locked_call.body["result"]["isError"].get<bool>(), false);
+    CHECK_EQ(mgr.pending_count(), static_cast<size_t>(0));
+
+    // Auto approval stays active after unlocking as well.
+    json auto_after = mcp_create(mgr, {{"client_name", "locked-auto"}, {"client_version", "1.0"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, locked_auto_fp);
+    CHECK_EQ(auto_after["status"].get<std::string>(), std::string("approved"));
+    CHECK_EQ(auto_after["auto_approved"].get<bool>(), true);
+    std::string auto_tok = auto_after["token"].get<std::string>();
     auto auto_call = mgr.handle_rpc(auto_tok, {{"jsonrpc", "2.0"}, {"id", 61}, {"method", "tools/call"}, {"params", {{"name", "list_hosts"}, {"arguments", json::object()}}}});
     CHECK_EQ(auto_call.http_status, 200);
     CHECK_EQ(auto_call.body["result"]["isError"].get<bool>(), false);
@@ -6535,23 +7962,17 @@ void test_ui_lock_and_mcp() {
                                   {"clientInfo", {{"name", "locked-auto-init"}, {"version", "2.0"}}},
                                   {"commands", json::array({"list_hosts"})},
                                   {"duration_seconds", 300},
-                                  {"fingerprint", locked_auto_fp}}}};
+                                  {"fingerprint", locked_auto_fp},
+                                  {"auto_approval_key", unit_auto_key(locked_auto_fp)}}}};
     auto auto_init_res = mgr.handle_rpc("", auto_init);
     CHECK_EQ(auto_init_res.http_status, 200);
     bool got_auto_init_token = false;
     for (const auto& h : auto_init_res.headers) {
-        if (h.first == "Mcp-Session-Id" && h.second.rfind("kmcp_", 0) == 0) got_auto_init_token = true;
+        if (h.first == "Mcp-Session-Id" && h.second.rfind("keybox_mcp_", 0) == 0) got_auto_init_token = true;
     }
     CHECK(got_auto_init_token);
-    CHECK(mgr.list_pending_requests()["requests"].empty());
+    CHECK_EQ(mgr.pending_count(), static_cast<size_t>(0));
 
-    // Password unlock verification.
-    CHECK_THROWS_CODE(fx.svc->unlock_ui("wrong-password"), "bad_password");
-    CHECK_EQ(fx.svc->is_ui_locked(), true);
-    json unlocked = fx.svc->unlock_ui("master-pass-123");
-    CHECK_EQ(unlocked["unlocked"].get<bool>(), true);
-    CHECK_EQ(unlocked["ui_locked"].get<bool>(), false);
-    CHECK_EQ(fx.svc->is_ui_locked(), false);
     auto after = mcp_call("tools/call", {{"name", "list_hosts"}, {"arguments", json::object()}}, 7);
     CHECK_EQ(after.body["result"]["isError"].get<bool>(), false);
     CHECK_THROWS_CODE(fx.svc->unlock_ui_biometric(), "invalid_state");
@@ -6635,25 +8056,44 @@ void test_mcp_risk_assessment() {
         return false;
     };
 
-    // Low-risk read-only request: no reasons.
+    // No-risk read-only request: no reasons.
     {
         json req = mcp_create(mgr, {{"client_name", "safe-agent"},
                                             {"commands", json::array({
                                                  json{{"tool", "list_hosts"}},
                                                  ssh_cmd("uptime"),
+                                                 ssh_cmd("ls -la /var/log && tail -n 20 /var/log/app.log"),
+                                                 ssh_cmd("cat /etc/shadow"),
                                                  kube_cmd(json::array({"get", "pods", "-A"})),
                                              })},
                                             {"duration_seconds", 600}});
-        CHECK_EQ(req["risk"]["level"].get<std::string>(), std::string("low"));
-        CHECK_EQ(req["risk"]["high_count"].get<int>(), 0);
-        CHECK_EQ(req["risk"]["medium_count"].get<int>(), 0);
-        CHECK(req["risk"]["reasons"].empty());
-        CHECK(req["risk"]["summary"].get<std::string>().find("未发现明显高风险") != std::string::npos);
-        const std::string rid = req["request_id"].get<std::string>();
+        // cat /etc/shadow is a high-risk sensitive read; use a separate read-only request below.
+        CHECK_EQ(req["risk"]["level"].get<std::string>(), std::string("high"));
+        mgr.deny_request(req["request_id"].get<std::string>());
+        json safe = mcp_create(mgr, {{"client_name", "safe-agent"},
+                                            {"commands", json::array({
+                                                 json{{"tool", "list_hosts"}},
+                                                 ssh_cmd("uptime"),
+                                                 ssh_cmd("ls -la /var/log && tail -n 20 /var/log/app.log"),
+                                                 kube_cmd(json::array({"get", "pods", "-A"})),
+                                             })},
+                                            {"duration_seconds", 600}});
+        CHECK_EQ(safe["risk"]["level"].get<std::string>(), std::string("none"));
+        CHECK_EQ(safe["risk"]["high_count"].get<int>(), 0);
+        CHECK_EQ(safe["risk"]["low_count"].get<int>(), 0);
+        CHECK(safe["risk"]["reasons"].empty());
+        CHECK(safe["risk"]["summary"].get<std::string>().find("只读访问") != std::string::npos);
+        const std::string sid = safe["request_id"].get<std::string>();
         json pending = mgr.list_pending_requests()["requests"];
-        CHECK_EQ(pending.size(), static_cast<size_t>(1));
-        CHECK_EQ(pending[0]["risk"]["level"].get<std::string>(), std::string("low"));
-        mgr.deny_request(rid);
+        bool saw_safe = false;
+        for (const auto& p : pending) {
+            if (p["id"].get<std::string>() == sid) {
+                saw_safe = true;
+                CHECK_EQ(p["risk"]["level"].get<std::string>(), std::string("none"));
+            }
+        }
+        CHECK(saw_safe);
+        mgr.deny_request(sid);
     }
 
     // High-risk SSH + kubectl commands and long duration.
@@ -6708,9 +8148,10 @@ void test_mcp_risk_assessment() {
         mgr.revoke_grant(approved["grant"]["id"].get<std::string>());
     }
 
-    // Medium-risk mutating kubectl + long-but-under-7-days duration; no highs.
+    // Service disruption, package removal, forced kill and cluster mutation are high risk;
+    // dry-run and long-but-under-7-days duration are low risk.
     {
-        json req = mcp_create(mgr, {{"client_name", "medium-agent"},
+        json req = mcp_create(mgr, {{"client_name", "service-agent"},
                                             {"commands", json::array({
                                                  kube_cmd(json::array({"apply", "-f", "deploy.yaml"})),
                                                  kube_cmd(json::array({"delete", "pod", "web-0", "--dry-run=client"})),
@@ -6720,8 +8161,9 @@ void test_mcp_risk_assessment() {
                                              })},
                                             {"duration_seconds", 2 * 86400}});
         json risk = req["risk"];
-        CHECK_EQ(risk["level"].get<std::string>(), std::string("medium"));
-        CHECK_EQ(risk["high_count"].get<int>(), 0);
+        CHECK_EQ(risk["level"].get<std::string>(), std::string("high"));
+        CHECK(risk["high_count"].get<int>() >= 4);
+        CHECK(risk["low_count"].get<int>() >= 2);
         CHECK(has_reason(risk, "kubectl_mutate", 0));
         CHECK(has_reason(risk, "kubectl_delete_dry_run", 1));
         CHECK(has_reason(risk, "package_remove", 2));
@@ -6731,7 +8173,7 @@ void test_mcp_risk_assessment() {
         mgr.deny_request(req["request_id"].get<std::string>());
     }
 
-    // kubectl exec shell content is analyzed; dry-run delete is not high.
+    // kubectl exec shell content is analyzed; dry-run delete is low, nested destructive shell is high.
     {
         json req = mcp_create(mgr, {{"client_name", "exec-agent"},
                                             {"commands", json::array({
@@ -6750,7 +8192,69 @@ void test_mcp_risk_assessment() {
         mgr.deny_request(req["request_id"].get<std::string>());
     }
 
-    // Safe-looking shell commands should not be flagged spuriously.
+    // Read-only access is no-risk; temp writes/deletes are low-risk writes.
+    {
+        json read_only = mcp_create(mgr, {{"client_name", "readonly-agent"},
+                                          {"commands", json::array({
+                                               ssh_cmd("cat /var/log/app.log"),
+                                               ssh_cmd("ls -la /tmp && grep error /etc/app.conf || true"),
+                                               ssh_cmd("systemctl status nginx"),
+                                               ssh_cmd("find /tmp -name '*.log'"),
+                                               kube_cmd(json::array({"logs", "web-0", "-n", "prod", "--tail=100"})),
+                                               kube_cmd(json::array({"rollout", "status", "deployment/web"})),
+                                           })},
+                                          {"duration_seconds", 600}});
+        CHECK_EQ(read_only["risk"]["level"].get<std::string>(), std::string("none"));
+        CHECK(read_only["risk"]["reasons"].empty());
+        mgr.deny_request(read_only["request_id"].get<std::string>());
+
+        json low = mcp_create(mgr, {{"client_name", "low-agent"},
+                                    {"commands", json::array({
+                                         ssh_cmd("rm -rf /tmp/build-cache"),
+                                         ssh_cmd("echo hello > /tmp/out.txt"),
+                                         ssh_cmd("find /tmp -name '*.tmp' -delete"),
+                                         ssh_cmd("dd if=/dev/zero of=/tmp/block bs=1 count=1"),
+                                         ssh_cmd("chmod 755 /tmp/tool"),
+                                         kube_cmd(json::array({"delete", "pod", "web-0", "--dry-run=client"})),
+                                         ssh_cmd("rm -rf /var/tmp/build-cache"),
+                                         ssh_cmd("rm -f /dev/shm/test.bin"),
+                                     })},
+                                    {"duration_seconds", 600}});
+        CHECK_EQ(low["risk"]["level"].get<std::string>(), std::string("low"));
+        CHECK_EQ(low["risk"]["high_count"].get<int>(), 0);
+        CHECK(low["risk"]["low_count"].get<int>() >= 7);
+        CHECK(has_reason(low["risk"], "temp_delete", 0));
+        CHECK(has_reason(low["risk"], "temp_write", 1));
+        CHECK(has_reason(low["risk"], "temp_delete", 2));
+        CHECK(has_reason(low["risk"], "kubectl_delete_dry_run", 5));
+        CHECK(has_reason(low["risk"], "temp_delete", 6));
+        CHECK(has_reason(low["risk"], "temp_delete", 7));
+        mgr.deny_request(low["request_id"].get<std::string>());
+    }
+
+    // Destructive writes, startup injection and long-lived background tasks are high risk.
+    {
+        json high = mcp_create(mgr, {{"client_name", "high-agent"},
+                                     {"commands", json::array({
+                                          ssh_cmd("rm -rf /data/release"),
+                                          ssh_cmd("echo bad > /etc/nginx/nginx.conf"),
+                                          ssh_cmd("nohup sleep 300 &"),
+                                          ssh_cmd("crontab /tmp/job.cron"),
+                                          ssh_cmd("echo 'evil' >> ~/.bashrc"),
+                                          ssh_cmd("sh -c 'rm -rf /'"),
+                                      })},
+                                     {"duration_seconds", 600}});
+        CHECK_EQ(high["risk"]["level"].get<std::string>(), std::string("high"));
+        CHECK(has_reason(high["risk"], "data_delete", 0));
+        CHECK(has_reason(high["risk"], "system_file_write", 1));
+        CHECK(has_reason(high["risk"], "background_task", 2));
+        CHECK(has_reason(high["risk"], "startup_file_write", 3));
+        CHECK(has_reason(high["risk"], "startup_file_write", 4));
+        CHECK(has_reason(high["risk"], "critical_delete", 5));
+        mgr.deny_request(high["request_id"].get<std::string>());
+    }
+
+    // Safe-looking shell commands should not be flagged spuriously as high risk.
     {
         json req = mcp_create(mgr, {{"client_name", "benign-agent"},
                                             {"commands", json::array({
@@ -6765,7 +8269,8 @@ void test_mcp_risk_assessment() {
                                              })},
                                             {"duration_seconds", 1800}});
         CHECK_EQ(req["risk"]["level"].get<std::string>(), std::string("low"));
-        CHECK(req["risk"]["reasons"].empty());
+        CHECK_EQ(req["risk"]["high_count"].get<int>(), 0);
+        CHECK(req["risk"]["low_count"].get<int>() >= 3);
         mgr.deny_request(req["request_id"].get<std::string>());
     }
 #endif
@@ -6804,6 +8309,10 @@ void test_mcp_persistence() {
         CHECK(fp_hash.rfind("v1:", 0) == 0);
         CHECK(fp_hash != fp_auto);
         CHECK(fp_hash.find(fp_auto) == std::string::npos);
+        const std::string grant_fp_hash = sqlite_scalar(fx.db_path(), "SELECT fingerprint_hash FROM mcp_grants WHERE id = '" + grant_id + "'");
+        CHECK(grant_fp_hash.rfind("v1:", 0) == 0);
+        CHECK(grant_fp_hash != fp_auto);
+        CHECK(grant_fp_hash.find(fp_auto) == std::string::npos);
         mgr.shutdown();
         ssh.shutdown();
     }
@@ -6988,7 +8497,8 @@ void test_sql_encryption_at_rest() {
     SshClientManager ssh(*fx.svc);
     McpManager mgr(*fx.svc, ssh);
     const std::string mcp_cmd = "echo MCP_CMD_SECRET_MARK_123";
-    json mreq = mcp_create(mgr, {{"client_name", "MCP_CLIENT_SECRET_MARK"}, {"client_version", "7.7"}, {"commands", json::array({json{{"tool", "ssh_exec"}, {"host_id", host_id}, {"command", mcp_cmd}}})}, {"duration_seconds", 600}}, "SQL_FP_SECRET_MARK");
+    const std::string sql_auto_key = "MCP_AUTO_APPROVAL_SECRET_MARK_0123456789abcdef";
+    json mreq = mcp_create(mgr, {{"client_name", "MCP_CLIENT_SECRET_MARK"}, {"client_version", "7.7"}, {"commands", json::array({json{{"tool", "ssh_exec"}, {"host_id", host_id}, {"command", mcp_cmd}}})}, {"duration_seconds", 600}, {"auto_approval_key", sql_auto_key}}, "SQL_FP_SECRET_MARK");
     json map = mgr.approve_request(mreq["request_id"].get<std::string>(), {{"ttl_seconds", 600}, {"auto_approve", true}, {"auto_approve_seconds", 600}});
     const std::string grant_id = map["grant"]["id"].get<std::string>();
     const std::string raw_token = map["grant"]["token"].get<std::string>();
@@ -7031,6 +8541,8 @@ void test_sql_encryption_at_rest() {
     check_enc("mcp_auto_rules", "fingerprint_hash", "id = '" + rule_id + "'", {"SQL_FP_SECRET_MARK"});
     check_enc("mcp_auto_rules", "client_name", "id = '" + rule_id + "'", {"MCP_CLIENT_SECRET_MARK"});
     check_enc("mcp_auto_rules", "client_version", "id = '" + rule_id + "'", {"7.7"});
+    check_enc("mcp_auto_rules", "commands_json", "id = '" + rule_id + "'", {"MCP_CMD_SECRET_MARK_123"});
+    check_enc("mcp_auto_rules", "approval_key_hash", "id = '" + rule_id + "'", {"MCP_AUTO_APPROVAL_SECRET_MARK"});
     // Audit rows: action/entity_type/subject/detail all sealed.
     {
         sqlite3* audit_db = nullptr;
@@ -7074,6 +8586,7 @@ void test_sql_encryption_at_rest() {
         "HOST_PW_MARK_777", "SUDO_MARK_888", "HOST_NOTES_MARK_999", "aa:bb:cc:dd:ee:77", "SQLGROUP123",
         "SQLPFNAME456", "sqlremotehost789", "sqlkubefile321", "sqlctxmark", "kube-secret-marker.example",
         "KUBE_SUPER_SECRET_MARK", "MCP_CLIENT_SECRET_MARK", "MCP_CMD_SECRET_MARK_123", "SQL_FP_SECRET_MARK",
+        "MCP_AUTO_APPROVAL_SECRET_MARK",
     };
     for (const auto& m : markers) {
         CHECK(raw_db.find(m) == std::string::npos);
@@ -7098,7 +8611,7 @@ void test_sql_encryption_at_rest() {
     CHECK_EQ(fx.svc->list_audit(50)["entries"][0]["action"].get<std::string>().empty(), false);
     CHECK_EQ(mgr.list_auto_rules()["rules"][0]["id"].get<std::string>(), rule_id);
     // New MCP request with same fingerprint still auto-approves after rekey.
-    json auto2 = mcp_create(mgr, {{"client_name", "post-rekey"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 300}}, "SQL_FP_SECRET_MARK");
+    json auto2 = mcp_create(mgr, {{"client_name", "post-rekey"}, {"commands", mreq["commands"]}, {"duration_seconds", 300}, {"auto_approval_key", sql_auto_key}}, "SQL_FP_SECRET_MARK");
     CHECK_EQ(auto2["status"].get<std::string>(), std::string("approved"));
     CHECK_EQ(auto2["auto_approved"].get<bool>(), true);
     mgr.revoke_all();
@@ -7113,6 +8626,8 @@ void test_request_redaction_and_audit() {
     CHECK(redact::sensitive_key("fingerprint"));
     CHECK(redact::sensitive_key("client-key-data"));
     CHECK(redact::sensitive_key("poll_secret"));
+    CHECK(redact::sensitive_key("auto_approval_key"));
+    CHECK(redact::sensitive_key("biometric_attestation"));
     CHECK(!redact::sensitive_key("hostname"));
     CHECK(!redact::sensitive_key("key_id"));
 
@@ -7121,12 +8636,13 @@ void test_request_redaction_and_audit() {
         "--password REQ_CLI_SECRET https://bob:REQ_URL_SECRET@example.com/?token=REQ_QUERY_SECRET&x=1\n"
         "MYSQL_PASSWORD=REQ_ENV_SECRET\n"
         "password: REQ_YAML_SECRET\n"
+        "auto_approval_key=REQ_AUTO_KEY_SECRET\n"
         "client-key-data: REQ_YAML_KEYDATA\n"
         "-----BEGIN OPENSSH PRIVATE KEY-----\nREQ_PEM_SECRET\n-----END OPENSSH PRIVATE KEY-----\n";
     const std::string redacted_text = redact::text(raw_text, 4096);
     for (const char* secret : {"REQ_CURL_SECRET", "REQ_BEARER_SECRET", "REQ_CLI_SECRET", "REQ_URL_SECRET",
-                               "REQ_QUERY_SECRET", "REQ_ENV_SECRET", "REQ_YAML_SECRET", "REQ_YAML_KEYDATA",
-                               "REQ_PEM_SECRET"}) {
+                               "REQ_QUERY_SECRET", "REQ_ENV_SECRET", "REQ_YAML_SECRET", "REQ_AUTO_KEY_SECRET",
+                               "REQ_YAML_KEYDATA", "REQ_PEM_SECRET"}) {
         CHECK(redacted_text.find(secret) == std::string::npos);
     }
     CHECK(redacted_text.find("[REDACTED]") != std::string::npos);
@@ -7139,6 +8655,7 @@ void test_request_redaction_and_audit() {
         {"token", "REQ_FIELD_TOKEN"},
         {"fingerprint", "REQ_FIELD_FINGERPRINT"},
         {"poll_secret", "REQ_FIELD_POLL"},
+        {"auto_approval_key", "REQ_FIELD_APPROVAL_KEY"},
         {"command", "echo token=REQ_COMMAND_TOKEN && ls"},
         {"env", json::array({{{"name", "X"}, {"value", "REQ_ENV_VALUE"}}})},
         {"kubeconfig", {{"users", json::array({{{"user", {{"token", "REQ_KUBE_TOKEN"},
@@ -7149,7 +8666,7 @@ void test_request_redaction_and_audit() {
     const json safe_json = redact::json_value(request_json, 500);
     const std::string safe_dump = safe_json.dump();
     for (const char* secret : {"REQ_FIELD_PASSWORD", "REQ_FIELD_PASSPHRASE", "REQ_FIELD_TOKEN",
-                               "REQ_FIELD_FINGERPRINT", "REQ_FIELD_POLL", "REQ_COMMAND_TOKEN",
+                               "REQ_FIELD_FINGERPRINT", "REQ_FIELD_POLL", "REQ_FIELD_APPROVAL_KEY", "REQ_COMMAND_TOKEN",
                                "REQ_ENV_VALUE", "REQ_KUBE_TOKEN", "REQ_KUBE_KEYDATA"}) {
         CHECK(safe_dump.find(secret) == std::string::npos);
     }
@@ -7352,62 +8869,6 @@ void test_ssh_connect_cancel() {
 
 void test_periodic_host_probe() {
 #ifndef _WIN32
-    struct BannerRunner {
-        int lfd = -1;
-        int port = 0;
-        std::atomic<bool> stop{false};
-        std::thread th;
-
-        bool start(int bind_port = 0) {
-            stop_server();
-            lfd = ::socket(AF_INET, SOCK_STREAM, 0);
-            if (lfd < 0) return false;
-            int yes = 1;
-            ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-            sockaddr_in addr{};
-            addr.sin_family = AF_INET;
-            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            addr.sin_port = htons(static_cast<uint16_t>(bind_port));
-            if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(lfd, 8) != 0) {
-                ::close(lfd);
-                lfd = -1;
-                return false;
-            }
-            socklen_t alen = sizeof(addr);
-            ::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen);
-            port = ntohs(addr.sin_port);
-            stop.store(false);
-            th = std::thread([this] {
-                while (!stop.load()) {
-                    struct pollfd pfd{};
-                    pfd.fd = lfd;
-                    pfd.events = POLLIN;
-                    const int pr = ::poll(&pfd, 1, 50);
-                    if (pr > 0 && (pfd.revents & POLLIN)) {
-                        const int cfd = ::accept(lfd, nullptr, nullptr);
-                        if (cfd >= 0) {
-                            const char* banner = "SSH-2.0-TimerProbe\r\n";
-                            ::send(cfd, banner, std::strlen(banner), 0);
-                            ::close(cfd);
-                        }
-                    }
-                }
-            });
-            return true;
-        }
-
-        void stop_server() {
-            stop.store(true);
-            if (th.joinable()) th.join();
-            if (lfd >= 0) {
-                ::close(lfd);
-                lfd = -1;
-            }
-        }
-
-        ~BannerRunner() { stop_server(); }
-    };
-
     TempDir tmp;
     ServiceOptions o;
     o.data_dir = (tmp.path / "data").string();
@@ -7419,12 +8880,9 @@ void test_periodic_host_probe() {
     Service svc(o);
     svc.setup_vault("master-pass-123");
 
-    BannerRunner banner;
-    CHECK(banner.start(0));
-    const int probe_port = banner.port;
     json host = svc.create_host({{"name", "timer-probe-host"},
                                  {"hostname", "127.0.0.1"},
-                                 {"port", probe_port},
+                                 {"port", 22},
                                  {"username", "tester"},
                                  {"auth_type", "password"},
                                  {"password", "pw"}});
@@ -7448,40 +8906,41 @@ void test_periodic_host_probe() {
     json up = wait_probe("ok", 3000);
     CHECK(!up.is_null());
     if (!up.is_null()) {
-        CHECK_EQ(up["probe"]["banner"].get<std::string>(), std::string("SSH-2.0-TimerProbe"));
+        CHECK_EQ(up["probe"]["banner"].get<std::string>(), std::string(""));
         CHECK(up["probe"]["at"].is_number());
         CHECK(up["probe"]["latency_ms"].is_number());
         CHECK(up["probe"]["error"].get<std::string>().empty());
-        CHECK(up["last_connected_at"].is_number());
+        CHECK(up["last_connected_at"].is_null());
     }
 
     // While the vault is locked the periodic probe must not rewrite encrypted probe fields.
     svc.lock_vault();
-    banner.stop_server();
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    CHECK_EQ(sqlite_scalar(tmp.path / "data" / "keymaker.db",
+    CHECK_EQ(sqlite_scalar(tmp.path / "data" / "keybox.db",
                            "SELECT probe_status FROM hosts WHERE id = " + std::to_string(host_id)),
              std::string("ok"));
     svc.unlock_vault("master-pass-123");
 
+    // Point the host at an unresolvable name so the next periodic ping fails.
+    svc.update_host(host_id, {{"hostname", "timer-offline.invalid"}});
     json down = wait_probe("failed", 3000);
     CHECK(!down.is_null());
     if (!down.is_null()) {
         CHECK(!down["probe"]["error"].get<std::string>().empty());
         CHECK(down["probe"]["latency_ms"].is_null());
         CHECK_EQ(down["probe"]["banner"].get<std::string>(), std::string(""));
-        CHECK(down["last_connected_at"].is_number());
+        CHECK(down["last_connected_at"].is_null());
     }
 
-    // Bringing the service back restores the probe state automatically.
-    CHECK(banner.start(probe_port));
+    // Restoring a reachable address lets the periodic ping recover automatically.
+    svc.update_host(host_id, {{"hostname", "127.0.0.1"}});
     json recovered = wait_probe("ok", 3000);
     CHECK(!recovered.is_null());
     if (!recovered.is_null()) {
-        CHECK_EQ(recovered["probe"]["banner"].get<std::string>(), std::string("SSH-2.0-TimerProbe"));
+        CHECK_EQ(recovered["probe"]["banner"].get<std::string>(), std::string(""));
+        CHECK(recovered["last_connected_at"].is_null());
     }
     svc.stop_sweeper();
-    banner.stop_server();
 
     // Interval 0 disables periodic probing.
     TempDir tmp2;
@@ -7494,11 +8953,9 @@ void test_periodic_host_probe() {
     o2.host_probe_interval_ms = 0;
     Service svc2(o2);
     svc2.setup_vault("master-pass-123");
-    BannerRunner banner2;
-    CHECK(banner2.start(0));
     json h2 = svc2.create_host({{"name", "no-timer-probe"},
                                 {"hostname", "127.0.0.1"},
-                                {"port", banner2.port},
+                                {"port", 22},
                                 {"username", "tester"},
                                 {"auth_type", "password"},
                                 {"password", "pw"}});
@@ -7507,7 +8964,6 @@ void test_periodic_host_probe() {
     CHECK_EQ(svc2.get_host(h2["host"]["id"].get<int64_t>())["probe"]["status"].get<std::string>(),
              std::string("unknown"));
     svc2.stop_sweeper();
-    banner2.stop_server();
 #else
     (void)0;
 #endif
@@ -7665,6 +9121,22 @@ void test_ai_config_chat_review() {
 
     CHECK_THROWS_CODE(fx.svc->ai_save_config({{"enabled", true}, {"base_url", ""}, {"model", ""}}), "invalid_input");
     CHECK_THROWS_CODE(fx.svc->ai_save_config({{"base_url", "ftp://bad"}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->ai_save_config({{"base_url", "http://api.example.com/v1"}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->ai_save_config({{"base_url", "http://127.0.0.1.evil.example/v1"}}), "invalid_input");
+    CHECK_THROWS_CODE(fx.svc->ai_save_config({{"base_url", "http://user:secret@127.0.0.1/v1"}}), "invalid_input");
+    CHECK(ai_base_url_allowed("https://api.example.com/v1"));
+    CHECK(ai_base_url_allowed("http://127.0.0.1:11434/v1"));
+    CHECK(ai_base_url_allowed("http://localhost:11434/v1"));
+    CHECK(ai_base_url_allowed("http://[::1]:11434/v1"));
+    CHECK(!ai_base_url_allowed("http://localhost.evil.example:11434/v1"));
+    {
+        AiConfig insecure;
+        insecure.base_url = "http://api.example.com/v1";
+        insecure.model = "remote-model";
+        insecure.api_key = "MUST_NOT_LEAVE_LOCAL";
+        CHECK_THROWS_CODE(AiClient::chat(insecure, "system", json::array({{{"role", "user"}, {"content", "hi"}}})),
+                          "ai_insecure_transport");
+    }
     CHECK_THROWS_CODE(fx.svc->ai_save_config({{"timeout_seconds", 2}}), "invalid_input");
     CHECK_THROWS_CODE(fx.svc->ai_save_config({{"temperature", 3.5}}), "invalid_input");
 
@@ -7747,13 +9219,15 @@ void test_ai_config_chat_review() {
         server.push_response("{\"verdict\":\"allow\",\"risk_level\":\"low\",\"summary\":\"只读命令\",\"reasons\":[]}");
         server.push_response("当前目录输出为 TOOL_OK");
         bool tool_called = false;
+        bool tool_auto_approved = false;
         std::string tool_cmd;
         json tool_chat = fx.svc->ai_chat(
             {{"messages", json::array({{{"role", "user"}, {"content", "请查看当前目录"}}})},
              {"context", {{"kind", "ssh"}, {"host_name", "web-1"}}},
              {"terminal_tool", {{"kind", "ssh"}, {"host_id", 7}}}},
-            [&](const std::string& name, const json& args) {
+            [&](const std::string& name, const json& args, bool auto_approved_by_review) {
                 tool_called = name == "execute_command";
+                tool_auto_approved = auto_approved_by_review;
                 tool_cmd = args.value("command", "");
                 return json{{"ok", true},
                             {"stdout", "TOOL_OK\npassword=TOOL_SECRET_MARK\n"},
@@ -7763,6 +9237,7 @@ void test_ai_config_chat_review() {
                             {"truncated", false}};
             });
         CHECK(tool_called);
+        CHECK(tool_auto_approved);
         CHECK_EQ(tool_cmd, std::string("echo TOOL_OK"));
         CHECK(tool_chat["reply"].get<std::string>().find("TOOL_OK") != std::string::npos);
         CHECK_EQ(tool_chat["tool_events"].size(), static_cast<size_t>(1));
@@ -7776,6 +9251,11 @@ void test_ai_config_chat_review() {
         CHECK(req_tool_start.find("\"tools\"") != std::string::npos);
         CHECK(req_tool_start.find("execute_command") != std::string::npos);
         CHECK(req_tool_start.find("当前终端设备的命令执行 MCP 工具") != std::string::npos);
+        CHECK(req_tool_start.find("不要输出中间步骤") != std::string::npos);
+        CHECK(req_tool_start.find("除非用户明确要求") != std::string::npos);
+        CHECK(req_tool_start.find("连续多轮调用") != std::string::npos);
+        CHECK(req_tool_start.find("完整的多行 shell 脚本") != std::string::npos);
+        CHECK(req_tool_start.find("20 轮 / 60 次") != std::string::npos);
         const std::string req_tool_review = server.request_at(4);
         CHECK(req_tool_review.find("echo TOOL_OK") != std::string::npos);
         const std::string req_tool_final = server.request_at(5);
@@ -7783,6 +9263,60 @@ void test_ai_config_chat_review() {
         CHECK(req_tool_final.find("TOOL_OK") != std::string::npos);
         CHECK(req_tool_final.find("TOOL_SECRET_MARK") == std::string::npos);
         CHECK(req_tool_final.find("[REDACTED]") != std::string::npos);
+
+        // Multi-round tool calls: the model can chain several execute_command rounds before answering.
+        const size_t multi_req_start = server.request_count();
+        server.push_tool_call("execute_command", "{\"command\":\"echo STEP_ONE\"}", "call_multi_1");
+        server.push_response("{\"verdict\":\"allow\",\"risk_level\":\"low\",\"summary\":\"只读命令\",\"reasons\":[]}");
+        server.push_tool_call("execute_command", "{\"command\":\"echo STEP_TWO\"}", "call_multi_2");
+        server.push_response("{\"verdict\":\"allow\",\"risk_level\":\"low\",\"summary\":\"只读命令\",\"reasons\":[]}");
+        server.push_response("最终结果：STEP_ONE STEP_TWO");
+        std::vector<std::string> multi_cmds;
+        json multi_chat = fx.svc->ai_chat(
+            {{"messages", json::array({{{"role", "user"}, {"content", "请分多步查看数据"}}})},
+             {"terminal_tool", {{"kind", "ssh"}, {"host_id", 7}}}},
+            [&](const std::string&, const json& args, bool) {
+                const std::string cmd = args.value("command", "");
+                multi_cmds.push_back(cmd);
+                return json{{"ok", true},
+                            {"stdout", "OUT:" + cmd + "\n"},
+                            {"stderr", ""},
+                            {"exit_code", 0},
+                            {"timed_out", false},
+                            {"truncated", false}};
+            });
+        CHECK_EQ(multi_cmds.size(), static_cast<size_t>(2));
+        CHECK_EQ(multi_cmds[0], std::string("echo STEP_ONE"));
+        CHECK_EQ(multi_cmds[1], std::string("echo STEP_TWO"));
+        CHECK_EQ(multi_chat["tool_events"].size(), static_cast<size_t>(2));
+        CHECK(multi_chat["tool_events"][0]["output"].get<std::string>().find("OUT:echo STEP_ONE") != std::string::npos);
+        CHECK(multi_chat["tool_events"][1]["output"].get<std::string>().find("OUT:echo STEP_TWO") != std::string::npos);
+        CHECK(multi_chat["reply"].get<std::string>().find("最终结果") != std::string::npos);
+        const std::string req_multi_round2 = server.request_at(multi_req_start + 2);
+        CHECK(req_multi_round2.find("\"tool_call_id\":\"call_multi_1\"") != std::string::npos);
+        CHECK(req_multi_round2.find("OUT:echo STEP_ONE") != std::string::npos);
+        const std::string req_multi_final = server.request_at(multi_req_start + 4);
+        CHECK(req_multi_final.find("\"tool_call_id\":\"call_multi_2\"") != std::string::npos);
+        CHECK(req_multi_final.find("OUT:echo STEP_TWO") != std::string::npos);
+
+        // When security pre-review is skipped, the executor is told it is not auto-approved (API requires user confirmation).
+        fx.svc->ai_save_config({{"security_review_enabled", false}});
+        server.push_tool_call("execute_command", "{\"command\":\"echo SKIPPED_REVIEW\"}", "call_skipped_review");
+        server.push_response("已在人工确认后完成");
+        bool skipped_review_called = false;
+        bool skipped_auto_approved = true;
+        json skipped_review_chat = fx.svc->ai_chat(
+            {{"messages", json::array({{{"role", "user"}, {"content", "请确认执行"}}})},
+             {"terminal_tool", {{"kind", "ssh"}, {"host_id", 7}}}},
+            [&](const std::string&, const json&, bool auto_approved) {
+                skipped_review_called = true;
+                skipped_auto_approved = auto_approved;
+                return json{{"ok", true}};
+            });
+        CHECK(skipped_review_called);
+        CHECK(!skipped_auto_approved);
+        CHECK_EQ(skipped_review_chat["tool_events"].size(), static_cast<size_t>(1));
+        fx.svc->ai_save_config({{"security_review_enabled", true}});
 
         // High-risk tool command is blocked by AI security pre-review and never executed.
         server.push_tool_call("execute_command", "{\"command\":\"rm -rf /\"}", "call_tool_blocked");
@@ -7792,7 +9326,7 @@ void test_ai_config_chat_review() {
         json blocked_chat = fx.svc->ai_chat(
             {{"messages", json::array({{{"role", "user"}, {"content", "清理系统"}}})},
              {"terminal_tool", {{"kind", "ssh"}, {"host_id", 7}}}},
-            [&](const std::string&, const json&) {
+            [&](const std::string&, const json&, bool) {
                 blocked_called = true;
                 return json{{"ok", true}};
             });
@@ -7808,14 +9342,14 @@ void test_ai_config_chat_review() {
         const size_t before_invalid = server.request_count();
         CHECK_THROWS_CODE(fx.svc->ai_chat({{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
                                            {"terminal_tool", {{"kind", "pod"}, {"cluster_id", 1}}}},
-                                          [](const std::string&, const json&) { return json::object(); }),
+                                          [](const std::string&, const json&, bool) { return json::object(); }),
                           "invalid_input");
         CHECK_THROWS_CODE(fx.svc->ai_chat({{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
                                            {"terminal_tool", {{"kind", "ssh"}, {"host_id", 7}}}}),
                           "ai_tool_unavailable");
         CHECK_THROWS_CODE(fx.svc->ai_chat({{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
                                            {"terminal_tool", "bad"}},
-                                          [](const std::string&, const json&) { return json::object(); }),
+                                          [](const std::string&, const json&, bool) { return json::object(); }),
                           "invalid_input");
         CHECK_EQ(server.request_count(), before_invalid);
     }
@@ -7849,18 +9383,15 @@ void test_ai_config_chat_review() {
     CHECK(found_pending_ai);
     mgr.deny_request(second["request_id"].get<std::string>());
 
-    // AI participates in auto-approval risk filtering: verdict warn escalates a low static risk to medium,
-    // which the default low-only filter rejects (pending with filter-blocked reason, not silent approval).
-    server.push_response("{\"verdict\":\"warn\",\"risk_level\":\"low\",\"summary\":\"AI 提醒需注意\",\"reasons\":[\"轻微副作用\"]}");
+    // AI participates in auto-approval risk filtering: verdict warn with low risk is non-destructive low risk,
+    // which the default low-risk-enabled filter auto-approves.
+    server.push_response("{\"verdict\":\"warn\",\"risk_level\":\"low\",\"summary\":\"AI 提醒低风险写入\",\"reasons\":[\"轻微副作用\"]}");
     json warn_req = mcp_create(mgr, {{"client_name", "ai-mcp-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}},
                              "AI_MCP_FP_MARK_0001");
-    CHECK_EQ(warn_req["status"].get<std::string>(), std::string("pending"));
-    CHECK_EQ(warn_req["auto_approved"].get<bool>(), false);
-    CHECK_EQ(warn_req["auto_approval_blocked_by_ai"].get<bool>(), false);
-    CHECK_EQ(warn_req["auto_approval_blocked_by_filter"].get<bool>(), true);
-    CHECK_EQ(warn_req["auto_approval_risk_level"].get<std::string>(), std::string("medium"));
+    CHECK_EQ(warn_req["status"].get<std::string>(), std::string("approved"));
+    CHECK_EQ(warn_req["auto_approved"].get<bool>(), true);
+    CHECK_EQ(warn_req["auto_approval_risk_level"].get<std::string>(), std::string("low"));
     CHECK_EQ(warn_req["ai_review"]["verdict"].get<std::string>(), std::string("warn"));
-    mgr.deny_request(warn_req["request_id"].get<std::string>());
 
     // High-risk auto-approval switch: AI block/high escalates risk to high and is allowed when the
     // rule explicitly enables high-risk auto approval; AI review error remains a hard fail-closed block.
@@ -7880,7 +9411,7 @@ void test_ai_config_chat_review() {
     CHECK_EQ(high_auto["status"].get<std::string>(), std::string("approved"));
     CHECK_EQ(high_auto["auto_approved"].get<bool>(), true);
     CHECK_EQ(high_auto["auto_approval_risk_level"].get<std::string>(), std::string("high"));
-    CHECK(high_auto["token"].get<std::string>().rfind("kmcp_", 0) == 0);
+    CHECK(high_auto["token"].get<std::string>().rfind("keybox_mcp_", 0) == 0);
     CHECK_EQ(high_auto["ai_review"]["verdict"].get<std::string>(), std::string("block"));
     server.push_response("not-json-review-response");
     json err_req = mcp_create(mgr, {{"client_name", "ai-mcp-agent"}, {"commands", json::array({"list_hosts"})}, {"duration_seconds", 600}},
@@ -7996,11 +9527,11 @@ void test_vault_kdf_scrypt_and_backoff() {
         Service initial(legacy_opts);
         initial.setup_vault("legacy-pass-123");
     }
-    const fs::path legacy_db_path = fs::path(legacy_opts.data_dir) / "keymaker.db";
+    const fs::path legacy_db_path = fs::path(legacy_opts.data_dir) / "keybox.db";
     sqlite_exec(legacy_db_path, "DELETE FROM audit_log;");
     const std::string legacy_salt = crypto::random_bytes(16);
     const crypto::Key256 legacy_key = crypto::derive_key("legacy-pass-123", legacy_salt, 2000);
-    const std::string legacy_verifier = crypto::seal("keymaker-vault-v1", legacy_key);
+    const std::string legacy_verifier = crypto::seal("keybox-vault-v1", legacy_key);
     {
         sqlite3* db = nullptr;
         CHECK_EQ(sqlite3_open(legacy_db_path.string().c_str(), &db), SQLITE_OK);
@@ -8043,6 +9574,161 @@ void test_vault_kdf_scrypt_and_backoff() {
         upgraded.lock_vault();
         CHECK_EQ(upgraded.unlock_vault("legacy-pass-123")["unlocked"].get<bool>(), true);
     }
+
+    // Pre-Keybox vault verifier markers are accepted once and migrated to the current format.
+    {
+        TempDir compat_tmp;
+        ServiceOptions compat_opts;
+        compat_opts.data_dir = (compat_tmp.path / "data").string();
+        compat_opts.ssh_dir = (compat_tmp.path / "ssh").string();
+        compat_opts.kube_dir = (compat_tmp.path / "kube").string();
+        compat_opts.kdf_iterations = 2000;
+        int64_t compat_key_id = 0;
+        {
+            Service initial(compat_opts);
+            initial.setup_vault("compat-pass-123");
+            compat_key_id =
+                initial.create_key({{"name", "compat-key"}, {"type", "ed25519"}})["key"]["id"].get<int64_t>();
+            initial.lock_vault();
+        }
+        const fs::path compat_db = fs::path(compat_opts.data_dir) / "keybox.db";
+        const std::string salt_b64 = sqlite_scalar(compat_db, "SELECT value FROM meta WHERE key = 'vault_salt'");
+        const uint64_t n = std::stoull(sqlite_scalar(compat_db, "SELECT value FROM meta WHERE key = 'vault_scrypt_n'"));
+        const uint64_t r = std::stoull(sqlite_scalar(compat_db, "SELECT value FROM meta WHERE key = 'vault_scrypt_r'"));
+        const uint64_t p = std::stoull(sqlite_scalar(compat_db, "SELECT value FROM meta WHERE key = 'vault_scrypt_p'"));
+        const crypto::Key256 compat_key =
+            crypto::derive_key_scrypt("compat-pass-123", crypto::b64_decode(salt_b64), n, r, p);
+        const std::string legacy_marker = std::string("key") + "maker-vault-v1";
+        const std::string legacy_verifier = crypto::seal(legacy_marker, compat_key);
+        sqlite_exec(compat_db, "UPDATE meta SET value = '" + legacy_verifier + "' WHERE key = 'vault_verifier';");
+        sqlite_exec(compat_db, "UPDATE meta SET value = '1' WHERE key = 'biometric_vault_enabled';");
+        Service migrated(compat_opts);
+        CHECK_EQ(migrated.unlock_vault("compat-pass-123")["unlocked"].get<bool>(), true);
+        CHECK(sqlite_scalar(compat_db, "SELECT value FROM meta WHERE key = 'vault_verifier'") != legacy_verifier);
+        CHECK_EQ(sqlite_scalar(compat_db, "SELECT value FROM meta WHERE key = 'biometric_vault_enabled'"),
+                 std::string("0"));
+        CHECK_EQ(migrated.get_key(compat_key_id)["name"].get<std::string>(), std::string("compat-key"));
+    }
+}
+
+
+void test_ssh_takeover_config_and_sign() {
+#ifndef _WIN32
+    // sshkey wire signatures for agent protocol.
+    auto ed = sshkey::generate(sshkey::GenerateOptions{sshkey::KeyType::Ed25519, "sign-ed@keybox", ""});
+    const std::string msg = "keybox-agent-sign-test";
+    const std::string ed_sig = sshkey::sign_ssh(ed.pem, "", msg, 0);
+    const std::string ed_sig_again = sshkey::sign_ssh(ed.pem, "", msg, 0);
+    CHECK_EQ(ed_sig, ed_sig_again);
+    auto read_str = [](const std::string& buf, size_t& pos, std::string& out) {
+        if (buf.size() - pos < 4) return false;
+        uint32_t n = (static_cast<uint8_t>(buf[pos]) << 24) | (static_cast<uint8_t>(buf[pos + 1]) << 16) |
+                     (static_cast<uint8_t>(buf[pos + 2]) << 8) | static_cast<uint8_t>(buf[pos + 3]);
+        pos += 4;
+        if (buf.size() - pos < n) return false;
+        out = buf.substr(pos, n);
+        pos += n;
+        return true;
+    };
+    {
+        size_t pos = 0;
+        std::string alg, sig;
+        CHECK(read_str(ed_sig, pos, alg));
+        CHECK(read_str(ed_sig, pos, sig));
+        CHECK_EQ(alg, std::string("ssh-ed25519"));
+        CHECK_EQ(sig.size(), size_t{64});
+        CHECK_EQ(pos, ed_sig.size());
+    }
+    auto ec = sshkey::generate(sshkey::GenerateOptions{sshkey::KeyType::EcdsaP256, "sign-ec@keybox", "Pass-For-Sign-1"});
+    CHECK_THROWS_CODE(sshkey::sign_ssh(ec.pem, "", msg, 0), "passphrase_required");
+    const std::string ec_sig = sshkey::sign_ssh(ec.pem, "Pass-For-Sign-1", msg, 0);
+    {
+        size_t pos = 0;
+        std::string alg, sig;
+        CHECK(read_str(ec_sig, pos, alg));
+        CHECK(read_str(ec_sig, pos, sig));
+        CHECK_EQ(alg, std::string("ecdsa-sha2-nistp256"));
+        CHECK_EQ(pos, ec_sig.size());
+        CHECK(sig.size() > 8);
+    }
+
+    // Takeover config writer: cleans IdentityFile, writes non-secret auth routing, idempotent, removable.
+    TempDir t;
+    const fs::path ssh = t.path / "ssh";
+    fs::create_directories(ssh);
+    const fs::path config_path = ssh / "config";
+    const std::string deployed = (ssh / "exported_key").string();
+    write_text(ssh / "exported_key", "PRIVATE KEY PLACEHOLDER");
+    write_text(config_path,
+               "Host unrelated\n"
+               "    HostName 1.2.3.4\n"
+               "    User bob\n"
+               "    IdentityFile ~/keep_me\n"
+               "\n"
+               "Host key-host\n"
+               "    HostName 10.0.0.1\n"
+               "    User ops\n"
+               "    Port 2222\n"
+               "    IdentityFile " + deployed + "\n"
+               "\n"
+               "Host pw-host\n"
+               "    HostName 10.0.0.2\n"
+               "    User root\n");
+    std::vector<sshconfig::TakeoverHostIdentity> hosts;
+    sshconfig::TakeoverHostIdentity kh;
+    kh.host_id = 1;
+    kh.name = "key-host";
+    kh.hostname = "10.0.0.1";
+    kh.port = 2222;
+    kh.username = "ops";
+    kh.auth_type = "key";
+    kh.agent_socket = "/tmp/keybox-test/a1.sock";
+    kh.ignore_known_hosts = true;
+    hosts.push_back(kh);
+    sshconfig::TakeoverHostIdentity ph;
+    ph.host_id = 2;
+    ph.name = "pw-host";
+    ph.hostname = "10.0.0.2";
+    ph.port = 22;
+    ph.username = "root";
+    ph.auth_type = "password";
+    hosts.push_back(ph);
+
+    sshconfig::ConfigTakeoverResult r1 = sshconfig::apply_takeover_config(
+        config_path.string(), ssh.string(), hosts, {deployed}, true, t.path.string(), "tester");
+    CHECK(r1.updated);
+    CHECK_EQ(r1.warnings.size(), size_t{0});
+    std::string cfg = read_text(config_path);
+    CHECK(cfg.find("IdentityAgent /tmp/keybox-test/a1.sock # keybox-managed") != std::string::npos);
+    CHECK(cfg.find("IdentityFile none # keybox-managed") != std::string::npos);
+    CHECK(cfg.find("IdentitiesOnly") == std::string::npos);
+    CHECK(cfg.find("PubkeyAuthentication yes # keybox-managed") != std::string::npos);
+    CHECK(cfg.find("PreferredAuthentications publickey # keybox-managed") != std::string::npos);
+    CHECK(cfg.find("StrictHostKeyChecking no # keybox-managed") != std::string::npos);
+    CHECK(cfg.find("UserKnownHostsFile /dev/null # keybox-managed") != std::string::npos);
+    CHECK(cfg.find(deployed + "\n") == std::string::npos);
+    CHECK(cfg.find("IdentityAgent none # keybox-managed") != std::string::npos);
+    CHECK(cfg.find("PubkeyAuthentication no # keybox-managed") != std::string::npos);
+    CHECK(cfg.find("PreferredAuthentications password,keyboard-interactive # keybox-managed") != std::string::npos);
+    CHECK(cfg.find("IdentityFile ~/keep_me") != std::string::npos);
+    CHECK(cfg.find("Host unrelated") != std::string::npos);
+
+    sshconfig::ConfigTakeoverResult r2 = sshconfig::apply_takeover_config(
+        config_path.string(), ssh.string(), hosts, {deployed}, true, t.path.string(), "tester");
+    CHECK(!r2.updated);
+    bool all_unchanged = !r2.entries.empty();
+    for (const auto& e : r2.entries) all_unchanged = all_unchanged && e.action == "unchanged";
+    CHECK(all_unchanged);
+
+    sshconfig::ConfigTakeoverResult r3 = sshconfig::apply_takeover_config(
+        config_path.string(), ssh.string(), hosts, {}, false, t.path.string(), "tester");
+    CHECK(r3.updated);
+    std::string disabled = read_text(config_path);
+    CHECK(disabled.find("keybox-managed") == std::string::npos);
+    CHECK(disabled.find("Host key-host") != std::string::npos);
+    CHECK(disabled.find("Host pw-host") != std::string::npos);
+    CHECK(disabled.find("IdentityFile ~/keep_me") != std::string::npos);
+#endif
 }
 
 void run_section(const std::string& name, void (*fn)()) {
@@ -8052,7 +9738,7 @@ void run_section(const std::string& name, void (*fn)()) {
     try {
         fn();
     } catch (const Error& e) {
-        fail_line(__LINE__, "uncaught km::Error: [" + e.code + "] " + e.what());
+        fail_line(__LINE__, "uncaught keybox::Error: [" + e.code + "] " + e.what());
     } catch (const std::exception& e) {
         fail_line(__LINE__, std::string("uncaught std::exception: ") + e.what());
     }
@@ -8062,7 +9748,10 @@ void run_section(const std::string& name, void (*fn)()) {
 } // namespace
 
 int main() {
+    ::setenv("KEYBOX_SYSTEM_PROXY", "0", 1);
     run_section("crypto", test_crypto);
+    run_section("Account password vault", test_password_vault);
+    run_section("Agent MCP config injection", test_agent_config_injection);
     run_section("UI lock + auto-lock settings + MCP continuity", test_ui_lock_and_mcp);
     run_section("sshkey generation + ssh-keygen interop", test_sshkey_generation_and_interop);
     run_section("sshkey OpenSSH tool interop", test_sshkey_openssh_tool_interop);
@@ -8075,7 +9764,12 @@ int main() {
     run_section("host import from ~/.ssh", test_ssh_host_import);
     run_section("host groups", test_host_groups);
     run_section("host group schema migration", test_host_group_migration);
+    run_section("three-layer security policies", test_security_policies);
+    run_section("MCP password vault retrieval", test_mcp_password_retrieval);
     run_section("host activity classification", test_host_activity_classification);
+    run_section("system proxy rules", test_proxy_rules);
+    run_section("custom proxy servers", test_custom_proxies);
+    run_section("biometric local keychain", test_biometric_local_keychain);
     run_section("terminal launch + connect command", test_terminal_and_connect);
     run_section("host jump role & relations", test_host_jump_relations);
     run_section("host MAC address normalization + auto merge", test_host_mac_merge);
@@ -8099,6 +9793,7 @@ int main() {
     run_section("Kubernetes config edit entries", test_kube_config_edit_entry);
     run_section("Kubeconfig structured editor + YAML/JSON round-trip", test_kubeconfig_editable_document);
     run_section("Built-in Pod terminal sessions (PTY)", test_pod_terminal);
+    run_section("System ssh takeover config + agent signing", test_ssh_takeover_config_and_sign);
     std::cout << "\n" << g_passed << " checks passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;
 }

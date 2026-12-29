@@ -254,7 +254,7 @@ export function KeyDrawer({
               </div>
             </div>
             <code className="revealed-value selectable">{revealed}</code>
-            <div className="revealed-hint">导出的私钥文件使用此口令加密；请通过安全渠道传递。</div>
+            <div className="revealed-hint">导出的私钥文件使用此口令加密；~/.ssh 中的文件对同用户进程与 AI Agent 可见，请仅在需要时导出。</div>
           </div>
         )}
 
@@ -274,7 +274,7 @@ export function KeyDrawer({
               ) : (
                 <>
                   <strong>未设置密钥口令</strong>
-                  <span>私钥文件本身不加密，导出的内容以明文写入权限为 0600 的文件。</span>
+                  <span>私钥文件本身不加密，导出后以明文写入权限 0600 的文件；同用户进程与 AI Agent 仍可读取。</span>
                 </>
               )}
             </div>
@@ -457,7 +457,7 @@ export function KeyDrawer({
               <FileKey size={18} />
               <div>
                 <strong>尚未导出到 {sshDir}</strong>
-                <span>{active ? '导出后可让 ssh 客户端直接使用这把密钥。' : '这把密钥已不再活跃，无法导出。'}</span>
+                <span>{active ? '仅需系统 ssh 直接使用这把密钥时导出；导出文件对同用户进程与 AI Agent 可见。' : '这把密钥已不再活跃，无法导出。'}</span>
               </div>
             </div>
           ) : (
@@ -505,7 +505,7 @@ export function KeyDrawer({
               <div className="danger-item">
                 <div>
                   <strong>撤销密钥</strong>
-                  <span>立即停止使用，并清理由 Keymaker 写入且未被修改的部署文件。</span>
+                  <span>立即停止使用，并清理由 Keybox 写入且未被修改的部署文件。</span>
                 </div>
                 <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => setPending({ kind: 'revoke' })}>
                   <Ban size={14} /> 撤销
@@ -579,7 +579,7 @@ export function KeyDrawer({
               </p>
               {pending.force && (
                 <p className="danger-text">
-                  这把密钥目前仍处于活跃状态，且没有经过撤销流程。若其部署文件仍在使用，删除后将无法再通过 Keymaker 管理它们。
+                  这把密钥目前仍处于活跃状态，且没有经过撤销流程。若其部署文件仍在使用，删除后将无法再通过 Keybox 管理它们。
                 </p>
               )}
               <p className="muted">未被修改的部署文件会被一并清理；被修改过的文件将被保留。绑定它的主机会解除密钥关联。</p>
@@ -606,7 +606,7 @@ export function KeyDrawer({
                   该文件在导出后已被修改，可能包含你的手动改动。确认后仍会删除这个私钥文件及同名 <code>.pub</code>（若存在）。
                 </p>
               ) : pending.dep.state === 'missing' ? (
-                <p className="muted">磁盘上的文件已不存在，将只移除 Keymaker 中的部署记录。</p>
+                <p className="muted">磁盘上的文件已不存在，将只移除 Keybox 中的部署记录。</p>
               ) : (
                 <p className="muted">将删除该私钥文件及其 <code>.pub</code> 公钥文件，并移除部署记录。</p>
               )}

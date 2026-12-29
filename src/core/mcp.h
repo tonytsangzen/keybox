@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-namespace km {
+namespace keybox {
 
 // MCP (Model Context Protocol) over Streamable HTTP + popup-based user authorization.
 // The agent never receives SSH private keys, key passphrases, host passwords or kubeconfig contents.
@@ -34,10 +34,14 @@ public:
     nlohmann::json approve_request(const std::string& id, const nlohmann::json& params);
     nlohmann::json deny_request(const std::string& id);
     nlohmann::json list_grants();
+    nlohmann::json extend_grant(const std::string& id, const nlohmann::json& params);
     nlohmann::json revoke_grant(const std::string& id);
     nlohmann::json list_auto_rules();
+    nlohmann::json extend_auto_rule(const std::string& id, const nlohmann::json& params);
     nlohmann::json revoke_auto_rule(const std::string& id);
     nlohmann::json info();
+    // Number of pending authorization requests (safe to read while the UI is locked; no request details).
+    std::size_t pending_count();
 
     // ---- MCP Streamable HTTP JSON-RPC ----
     struct RpcResponse {
@@ -46,7 +50,7 @@ public:
         nlohmann::json body;
         std::vector<std::pair<std::string, std::string>> headers;
     };
-    // bearer_token may come from Authorization, Mcp-Session-Id or X-Keymaker-Mcp-Token.
+    // bearer_token may come from Authorization, Mcp-Session-Id or X-Keybox-Mcp-Token.
     RpcResponse handle_rpc(const std::string& bearer_token, const nlohmann::json& body);
 
     // Vault lock / shutdown: revoke every grant and deny pending requests (wakes blocked initialize calls).
@@ -58,4 +62,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace km
+} // namespace keybox

@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 
-namespace km::crypto {
+namespace keybox::crypto {
 
 using Key256 = std::array<uint8_t, 32>;
 
@@ -43,4 +43,4 @@ std::string aes256_ctr_crypt(std::string_view data, std::string_view key32, std:
 
 std::string generate_passphrase(size_t length = 24);
 
-} // namespace km::crypto
+} // namespace keybox::crypto

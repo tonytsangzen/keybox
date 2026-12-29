@@ -195,7 +195,7 @@ export function SshKeyImportModal({ open, scan, sshDir, scanning, onClose, onRes
           description={
             scan.exists
               ? <>在 <span className="mono">{sshDir}</span> 中没有找到 OpenSSH 或 PEM 格式的私钥文件。用 <span className="mono">ssh-keygen</span> 生成密钥后，再点击「重新扫描」。</>
-              : '首次导出密钥时会自动创建该目录并设置 0700 权限。也可以先把已有私钥文件放入该目录后重新扫描。'
+              : '首次导出密钥时会自动创建该目录并设置 0700 权限；该权限不限制同用户进程与 AI Agent，目录中的私钥文件对它们可见。也可以先把已有私钥文件放入该目录后重新扫描。'
           }
           action={
             <button type="button" className="btn btn-secondary" onClick={() => void onRescan()} disabled={scanning}>

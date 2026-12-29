@@ -4,7 +4,7 @@
 #include <optional>
 #include <string>
 
-namespace km::fsutil {
+namespace keybox::fsutil {
 
 enum class WriteStatus { Ok, Exists, Unsafe, Failed };
 enum class RemoveStatus { Removed, Missing, Unsafe, Failed };
@@ -29,4 +29,4 @@ WriteStatus write_secure_file(const std::string& path, const std::string& conten
 // Removes a regular file only (symlinks and directories are reported as Unsafe and left untouched).
 RemoveStatus remove_regular_file(const std::string& path);
 
-} // namespace km::fsutil
+} // namespace keybox::fsutil

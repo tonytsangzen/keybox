@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <string_view>
 
-namespace km::assets {
+namespace keybox::assets {
 
 struct Asset {
     std::string_view path;
@@ -20,4 +20,4 @@ const Asset* find_or_spa(std::string_view path);
 
 bool has_assets();
 
-} // namespace km::assets
+} // namespace keybox::assets

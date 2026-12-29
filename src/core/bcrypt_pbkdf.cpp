@@ -12,7 +12,7 @@
 #include <cstring>
 #include <vector>
 
-namespace km::crypto {
+namespace keybox::crypto {
 namespace {
 
 constexpr int BLF_N = 16;
@@ -487,4 +487,4 @@ int bcrypt_pbkdf(const char* pass, size_t passlen, const uint8_t* salt, size_t s
     return 0;
 }
 
-} // namespace km::crypto
+} // namespace keybox::crypto

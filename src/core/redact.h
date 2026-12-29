@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 
-namespace km::redact {
+namespace keybox::redact {
 
 // True when a JSON/query key is considered secret or credential-bearing.
 bool sensitive_key(std::string_view key);
@@ -19,4 +19,4 @@ nlohmann::json json_value(const nlohmann::json& value, size_t max_string = 512, 
 
 std::string truncate_utf8(const std::string& input, size_t max_len);
 
-} // namespace km::redact
+} // namespace keybox::redact

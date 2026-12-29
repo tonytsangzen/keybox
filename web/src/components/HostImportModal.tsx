@@ -211,7 +211,7 @@ export function HostImportModal({ open, initialScan, sshDir, group = null, onClo
           ? `已处理 ${result.imported.length + result.skipped.length} 项，主机列表已更新`
           : group
             ? `解析 ~/.ssh/config 与 known_hosts；导入的主机将加入分组「${group.name}」并关联 IdentityFile 引用的密钥。`
-            : '解析 ~/.ssh/config 与 known_hosts，把已有主机登记到 Keymaker 并关联 IdentityFile 引用的密钥。'
+            : '解析 ~/.ssh/config 与 known_hosts，把已有主机登记到 Keybox 并关联 IdentityFile 引用的密钥。'
       }
       icon={result ? <CircleCheck size={20} /> : <Server size={20} />}
       onClose={onClose}

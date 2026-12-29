@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace km::sshkey {
+namespace keybox::sshkey {
 
 enum class KeyType { Ed25519, Rsa3072, Rsa4096, EcdsaP256, EcdsaP384, EcdsaP521 };
 
@@ -53,7 +53,7 @@ bool is_encrypted(const std::string& pem);
 // Reads the public blob from the container without requiring a passphrase.
 ParseResult inspect(const std::string& pem);
 
-// Decrypts (if needed) and validates the private section. Throws km::Error with
+// Decrypts (if needed) and validates the private section. Throws keybox::Error with
 // code "bad_passphrase" / "passphrase_required" on failure.
 ParseResult unlock_and_inspect(const std::string& pem, const std::string& passphrase);
 
@@ -61,8 +61,13 @@ ParseResult unlock_and_inspect(const std::string& pem, const std::string& passph
 std::string change_passphrase(const std::string& pem, const std::string& old_passphrase,
                               const std::string& new_passphrase);
 
+// Signs data on behalf of ssh-agent (flags: 2 = RSA SHA2-256, 4 = RSA SHA2-512).
+// Returns the SSH wire-format signature blob ("<algorithm><signature>"). The decrypted
+// key material exists only in memory for the duration of this call and is zeroed before returning.
+std::string sign_ssh(const std::string& pem, const std::string& passphrase, std::string_view data, uint32_t flags);
+
 std::string make_public_line(const std::string& ssh_type, const std::string& public_blob);
 std::string make_pub_file_content(const std::string& public_line, const std::string& comment);
 std::string comment_from_pub_file(const std::string& pub_content);
 
-} // namespace km::sshkey
+} // namespace keybox::sshkey

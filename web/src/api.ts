@@ -1,5 +1,6 @@
 import type {
   AiChatReply,
+  AiToolApproval,
   AiConfig,
   AiReviewAssessment,
   AiTestResult,
@@ -28,12 +29,20 @@ import type {
   LocalListing,
   PortForwardInfo,
   PortForwardPayload,
+  PasswordEntry,
+  PasswordEntryPayload,
+  PasswordGroup,
   PodConnectResult,
   PodSessionInfo,
   PortForwardRuntime,
+  ProxyInfo,
+  ProxyPayload,
   RemoteListing,
   RequestLogEntry,
   ScanResult,
+  SecurityPolicies,
+  SecurityPolicyModes,
+  SecurityPolicyOverrides,
   SshHostImportResult,
   SshHostScan,
   SshSessionInfo,
@@ -43,18 +52,20 @@ import type {
   TransferJobInfo,
 } from './types';
 
-const TOKEN_KEY = 'keymaker.token';
+const TOKEN_KEY = 'keybox.token';
 let token = '';
 
 export class ApiError extends Error {
   code: string;
   status: number;
+  details?: unknown;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, details?: unknown) {
     super(message);
     this.name = 'ApiError';
     this.code = code;
     this.status = status;
+    this.details = details;
   }
 }
 
@@ -93,26 +104,32 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     res = await fetch(`/api${path}`, {
       method,
       headers: {
-        'X-Keymaker-Token': token,
+        'X-Keybox-Token': token,
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch {
-    throw new ApiError(0, 'network', '无法连接到本地 Keymaker 服务');
+    throw new ApiError(0, 'network', '无法连接到本地 Keybox 服务');
   }
-  let payload: { ok?: boolean; data?: T; error?: { code?: string; message?: string } } | null = null;
+  let payload: {
+    ok?: boolean;
+    data?: T;
+    error?: { code?: string; message?: string; details?: unknown };
+  } | null = null;
   try {
     payload = await res.json();
   } catch {
     payload = null;
   }
   if (!res.ok || !payload?.ok) {
-    throw new ApiError(
+    const error = new ApiError(
       res.status,
       payload?.error?.code ?? (res.status === 401 ? 'unauthorized' : 'error'),
       payload?.error?.message ?? `请求失败（HTTP ${res.status}）`,
+      payload?.error?.details,
     );
+    throw error;
   }
   return payload.data as T;
 }
@@ -140,6 +157,11 @@ export interface RotateParams {
 export interface HostPayload {
   name: string;
   hostname: string;
+  extra_ips?: string[];
+  address_jumps?: Record<string, number | null>;
+  address_proxies?: Record<string, number>;
+  address_ports?: Record<string, number>;
+  proxy_id?: number | null;
   port: number;
   username: string;
   auth_type: 'key' | 'password';
@@ -149,6 +171,7 @@ export interface HostPayload {
   notes?: string;
   group_id?: number | null;
   is_jump?: boolean;
+  ignore_known_hosts?: boolean;
   jump_host_id?: number | null;
   kind?: import('./types').HostKind;
   mac_address?: string;
@@ -175,8 +198,10 @@ export const api = {
     request<Status>('POST', '/vault/change-password', { current_password, new_password }),
   lockUi: () => request<Status>('POST', '/ui/lock', {}),
   unlockUi: (password: string) => request<Status>('POST', '/ui/unlock', { password }),
-  unlockUiBiometric: () => request<Status>('POST', '/ui/unlock-biometric', {}),
-  unlockVaultBiometric: () => request<Status>('POST', '/vault/unlock-biometric', {}),
+  unlockUiBiometric: (attestation?: string) =>
+    request<Status>('POST', '/ui/unlock-biometric', attestation ? { biometric_attestation: attestation } : {}),
+  unlockVaultBiometric: (attestation?: string) =>
+    request<Status>('POST', '/vault/unlock-biometric', attestation ? { biometric_attestation: attestation } : {}),
   enableVaultBiometric: () => request<Status>('POST', '/vault/biometric/enable', {}),
   disableVaultBiometric: () => request<Status>('POST', '/vault/biometric/disable', {}),
   setUiSettings: (params: { auto_lock_seconds: number }) => request<Status>('PUT', '/ui/settings', params),
@@ -251,7 +276,8 @@ export const api = {
   deleteHost: (id: number) => request<{ deleted: boolean }>('DELETE', `/hosts/${id}`),
   revealHostPassword: (id: number) => request<{ password: string }>('POST', `/hosts/${id}/reveal-password`),
   testHost: (id: number) => request<TestResult>('POST', `/hosts/${id}/test`),
-  connectHost: (id: number) => request<ConnectResult>('POST', `/hosts/${id}/connect`, {}),
+  connectHost: (id: number, params: { address?: string } = {}) =>
+    request<ConnectResult>('POST', `/hosts/${id}/connect`, params),
   deployKeyToHost: (hostId: number, params: { key_id: number; password?: string; bind_host?: boolean }) =>
     request<DeployKeyResult>('POST', `/hosts/${hostId}/deploy-key`, params),
 
@@ -283,11 +309,21 @@ export const api = {
       hosts: HostInfo[];
     }>('POST', `/host-groups/${groupId}/hosts`, { host_ids: hostIds }),
 
-  sshCreateSession: (params: { host_id: number; cols?: number; rows?: number; connect_id?: string }) =>
+  sshCreateSession: (params: { host_id: number; address?: string; cols?: number; rows?: number; connect_id?: string }) =>
     request<SshSessionInfo>('POST', '/ssh/sessions', params),
   sshCancelSessionConnect: (connect_id: string) =>
     request<{ cancelled: boolean }>('POST', '/ssh/sessions/cancel', { connect_id }),
   sshListSessions: () => request<{ sessions: SshSessionInfo[] }>('GET', '/ssh/sessions'),
+  listHostKeyRequests: () =>
+    request<{ requests: import('./types').HostKeyRequest[]; now: number }>('GET', '/ssh/host-key-requests'),
+  approveHostKeyRequest: (id: string) =>
+    request<{ id: string; decision: string; hostname: string; port: number; fingerprint: string }>(
+      'POST',
+      `/ssh/host-key-requests/${id}/approve`,
+      {},
+    ),
+  denyHostKeyRequest: (id: string) =>
+    request<{ id: string; decision: string }>('POST', `/ssh/host-key-requests/${id}/deny`, {}),
   sshGetSession: (id: string) => request<SshSessionInfo>('GET', `/ssh/sessions/${id}`),
   sshCloseSession: (id: string) => request<{ closed: boolean }>('DELETE', `/ssh/sessions/${id}`),
   sshInput: (id: string, bytes: Uint8Array) =>
@@ -338,6 +374,83 @@ export const api = {
   updatePortForward: (id: number, params: Partial<PortForwardPayload>) =>
     request<{ forward: PortForwardInfo }>('PATCH', `/port-forwards/${id}`, params),
   deletePortForward: (id: number) => request<{ deleted: boolean }>('DELETE', `/port-forwards/${id}`),
+
+  listPasswords: () => request<{ entries: PasswordEntry[]; count: number; now: number }>('GET', '/passwords'),
+  createPassword: (params: PasswordEntryPayload) =>
+    request<{ entry: PasswordEntry }>('POST', '/passwords', params),
+  updatePassword: (id: number, params: Partial<PasswordEntryPayload>) =>
+    request<{ entry: PasswordEntry }>('PATCH', `/passwords/${id}`, params),
+  deletePassword: (id: number) => request<{ deleted: boolean; id: number }>('DELETE', `/passwords/${id}`),
+  revealPassword: (id: number, password: string) =>
+    request<{ id: number; password: string }>('POST', `/passwords/${id}/reveal`, { password }),
+  listPasswordGroups: () => request<{ groups: PasswordGroup[] }>('GET', '/password-groups'),
+  createPasswordGroup: (name: string) => request<{ group: PasswordGroup }>('POST', '/password-groups', { name }),
+  renamePasswordGroup: (id: number, name: string) =>
+    request<{ group: PasswordGroup }>('PATCH', `/password-groups/${id}`, { name }),
+  deletePasswordGroup: (id: number) =>
+    request<{ deleted: boolean; moved_entries: number }>('DELETE', `/password-groups/${id}`),
+  assignPasswordsToGroup: (id: number, entry_ids: number[]) =>
+    request<{ assigned: number; skipped: unknown[]; group: PasswordGroup; entries: PasswordEntry[] }>(
+      'POST',
+      `/password-groups/${id}/entries`,
+      { entry_ids },
+    ),
+  listProxies: () => request<{ proxies: ProxyInfo[]; count: number; now: number }>('GET', '/proxies'),
+  createProxy: (params: ProxyPayload) => request<{ proxy: ProxyInfo }>('POST', '/proxies', params),
+  updateProxy: (id: number, params: Partial<ProxyPayload>) =>
+    request<{ proxy: ProxyInfo }>('PATCH', `/proxies/${id}`, params),
+  deleteProxy: (id: number) => request<{ deleted: boolean; id: number }>('DELETE', `/proxies/${id}`),
+  getNetworkSettings: () => request<import('./types').NetworkSettings>('GET', '/network/settings'),
+  saveNetworkSettings: (params: {
+    global_jump_host_id?: number | null;
+    skip_proxy_for_local_network?: boolean;
+    use_system_proxy?: boolean;
+  }) => request<import('./types').NetworkSettings>('PUT', '/network/settings', params),
+  getSshTakeoverStatus: () => request<import('./types').SshTakeoverStatus>('GET', '/ssh-takeover/status'),
+  enableSshTakeover: () =>
+    request<{
+      config: {
+        enabled: boolean;
+        updated: boolean;
+        path: string;
+        entries: Array<{ host_id: number; host_name: string; alias: string; action: string }>;
+        removed_paths: string[];
+        warnings: string[];
+      };
+      warnings: string[];
+      removed_paths: string[];
+      status: import('./types').SshTakeoverStatus;
+    }>('POST', '/ssh-takeover/enable', {}),
+  disableSshTakeover: () =>
+    request<{
+      config: { enabled: boolean; updated: boolean; path: string; warnings: string[] };
+      warnings: string[];
+      status: import('./types').SshTakeoverStatus;
+    }>('POST', '/ssh-takeover/disable', {}),
+  listSshTakeoverRequests: () =>
+    request<{ requests: import('./types').SshTakeoverRequest[]; now: number }>('GET', '/ssh-takeover/requests'),
+  approveSshTakeoverRequest: (id: string) =>
+    request<{ id: string; decision: string; host_id: number; host_name: string }>(
+      'POST',
+      `/ssh-takeover/requests/${id}/approve`,
+      {},
+    ),
+  denySshTakeoverRequest: (id: string) =>
+    request<{ id: string; decision: string }>('POST', `/ssh-takeover/requests/${id}/deny`, {}),
+  getHostProbeSettings: () => request<import('./types').HostProbeSettings>('GET', '/host-probe/settings'),
+  saveHostProbeSettings: (params: { enabled: boolean }) =>
+    request<import('./types').HostProbeSettings>('PUT', '/host-probe/settings', params),
+  getSecurityPolicies: () => request<SecurityPolicies>('GET', '/security-policies'),
+  saveGlobalSecurityPolicy: (policy: SecurityPolicyModes & { ssh_mode?: import('./types').SecurityPolicyMode }) =>
+    request<SecurityPolicies>('PUT', '/security-policies/global', policy),
+  saveGroupSecurityPolicy: (
+    id: number,
+    overrides: SecurityPolicyOverrides & { ssh_mode?: import('./types').SecurityPolicyMode | null },
+  ) => request<SecurityPolicies>('PUT', `/security-policies/groups/${id}`, overrides),
+  saveHostSecurityPolicy: (
+    id: number,
+    overrides: SecurityPolicyOverrides & { ssh_mode?: import('./types').SecurityPolicyMode | null },
+  ) => request<SecurityPolicies>('PUT', `/security-policies/hosts/${id}`, overrides),
   startPortForward: (id: number) => request<PortForwardRuntime>('POST', `/port-forwards/${id}/start`, {}),
   stopPortForward: (id: number) => request<PortForwardRuntime>('POST', `/port-forwards/${id}/stop`, {}),
 
@@ -360,8 +473,25 @@ export const api = {
     ),
   denyMcpRequest: (id: string) => request<{ denied: boolean; request: McpAuthRequest }>('POST', `/mcp/requests/${id}/deny`, {}),
   listMcpGrants: () => request<McpGrantList>('GET', '/mcp/grants'),
+  extendMcpGrant: (id: string, params: { extend_seconds: number }) =>
+    request<{ extended: boolean; extend_seconds: number; grant: McpGrantList['grants'][number]; now: number }>(
+      'POST',
+      `/mcp/grants/${id}/extend`,
+      params,
+    ),
   revokeMcpGrant: (id: string) => request<{ revoked: boolean; grant_id: string }>('DELETE', `/mcp/grants/${id}`),
+  listMcpAgents: () => request<{ endpoint: string; agents: import('./types').McpAgentInfo[] }>('GET', '/mcp/agents'),
+  injectMcpAgent: (agentId: string) =>
+    request<import('./types').McpAgentInjectResponse>('POST', '/mcp/agents/inject', { agent_id: agentId }),
+  injectMcpDetected: () =>
+    request<import('./types').McpAgentInjectResponse>('POST', '/mcp/agents/inject', { all_detected: true }),
   listMcpAutoRules: () => request<{ rules: McpAutoRule[]; now: number }>('GET', '/mcp/auto-rules'),
+  extendMcpAutoRule: (id: string, params: { extend_seconds: number }) =>
+    request<{ extended: boolean; extend_seconds: number; rule: McpAutoRule; now: number }>(
+      'POST',
+      `/mcp/auto-rules/${id}/extend`,
+      params,
+    ),
   revokeMcpAutoRule: (id: string) => request<{ revoked: boolean; rule_id: string }>('DELETE', `/mcp/auto-rules/${id}`),
 
   listAudit: (limit = 150) => request<{ entries: AuditEntry[]; now: number }>('GET', `/audit?limit=${limit}`),
@@ -382,10 +512,15 @@ export const api = {
   aiChat: (params: {
     messages: { role: 'user' | 'assistant'; content: string }[];
     context?: Record<string, string>;
+    tool_approval_token?: string;
     terminal_tool?:
       | { kind: 'ssh'; host_id: number }
       | { kind: 'pod'; cluster_id: number; namespace: string; pod: string; container?: string };
   }) => request<AiChatReply>('POST', '/ai/chat', params),
+  aiToolApprovalStatus: (token: string) =>
+    request<AiToolApproval>('GET', `/ai/tool-approvals?token=${encodeURIComponent(token)}`),
+  aiDecideToolApproval: (token: string, id: string, decision: 'approve' | 'deny') =>
+    request<{ id: string; decision: string }>('POST', '/ai/tool-approvals/decision', { token, id, decision }),
   aiReview: (params: {
     kind?: string;
     command?: string;
@@ -427,13 +562,13 @@ export async function openSshStream(id: string, signal: AbortSignal): Promise<Re
   try {
     res = await fetch(`/api/ssh/sessions/${id}/stream`, {
       method: 'GET',
-      headers: { 'X-Keymaker-Token': token, Accept: 'text/event-stream' },
+      headers: { 'X-Keybox-Token': token, Accept: 'text/event-stream' },
       signal,
       cache: 'no-store',
     });
   } catch (e) {
     if ((e as Error).name === 'AbortError') throw e;
-    throw new ApiError(0, 'network', '无法连接到本地 Keymaker 服务');
+    throw new ApiError(0, 'network', '无法连接到本地 Keybox 服务');
   }
   if (!res.ok) {
     await parseRawEnvelope<unknown>(res).catch((err) => {
@@ -451,13 +586,13 @@ export async function openPodStream(id: string, signal: AbortSignal): Promise<Re
   try {
     res = await fetch(`/api/kube/pod-sessions/${id}/stream`, {
       method: 'GET',
-      headers: { 'X-Keymaker-Token': token, Accept: 'text/event-stream' },
+      headers: { 'X-Keybox-Token': token, Accept: 'text/event-stream' },
       signal,
       cache: 'no-store',
     });
   } catch (e) {
     if ((e as Error).name === 'AbortError') throw e;
-    throw new ApiError(0, 'network', '无法连接到本地 Keymaker 服务');
+    throw new ApiError(0, 'network', '无法连接到本地 Keybox 服务');
   }
   if (!res.ok) {
     await parseRawEnvelope<unknown>(res).catch((err) => {
@@ -469,21 +604,21 @@ export async function openPodStream(id: string, signal: AbortSignal): Promise<Re
   return res;
 }
 
-// Streams a browser File into Keymaker's temp staging area (used for drag-and-drop uploads).
+// Streams a browser File into Keybox's temp staging area (used for drag-and-drop uploads).
 export async function stageSshUpload(file: File, name: string): Promise<StagedUpload> {
   let res: Response;
   try {
     res = await fetch('/api/ssh/uploads', {
       method: 'POST',
       headers: {
-        'X-Keymaker-Token': token,
-        'X-Keymaker-Filename': encodeURIComponent(name),
+        'X-Keybox-Token': token,
+        'X-Keybox-Filename': encodeURIComponent(name),
         'Content-Type': 'application/octet-stream',
       },
       body: file,
     });
   } catch {
-    throw new ApiError(0, 'network', '无法连接到本地 Keymaker 服务');
+    throw new ApiError(0, 'network', '无法连接到本地 Keybox 服务');
   }
   return parseRawEnvelope<StagedUpload>(res);
 }

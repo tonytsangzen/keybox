@@ -11,8 +11,12 @@ export interface Status {
   initialized: boolean;
   unlocked: boolean;
   ui_locked: boolean;
+  mcp_pending_requests?: number;
+  ssh_takeover_enabled?: boolean;
+  ssh_takeover_pending_requests?: number;
   auto_lock_seconds: number;
   host_probe_interval_seconds: number;
+  host_probe_enabled?: boolean;
   biometric_available: boolean;
   biometric_vault_enabled: boolean;
   ssh_dir: string;
@@ -20,6 +24,41 @@ export interface Status {
   data_dir: string;
   now: number;
   counts: Counts;
+}
+
+
+export interface SshTakeoverStatus {
+  enabled: boolean;
+  runtime_dir: string;
+  socket_dir: string;
+  askpass_socket: string;
+  home_dir: string;
+  bin_dir: string;
+  shim_path: string;
+  askpass_path: string;
+  state_path: string;
+  shell_integration_installed: boolean;
+  pending_requests: number;
+  now: number;
+}
+
+export interface SshTakeoverRequest {
+  id: string;
+  host_id: number;
+  host_name: string;
+  hostname: string;
+  port: number;
+  username: string;
+  auth_type: 'key' | 'password';
+  auth_label: string;
+  key_name: string;
+  key_fingerprint: string;
+  action: string;
+  session_label: string;
+  process_name: string;
+  peer_pid: number;
+  created_at: number;
+  expires_at: number;
 }
 
 export type KeyStatus = 'active' | 'expired' | 'revoked' | 'rotated';
@@ -70,6 +109,22 @@ export interface HostKeySummary {
   fingerprint: string;
 }
 
+
+export interface HostKeyRequest {
+  id: string;
+  host_id: number;
+  host_name: string;
+  username: string;
+  hostname: string;
+  port: number;
+  key_type: string;
+  fingerprint: string;
+  stored_fingerprint?: string;
+  mismatch: boolean;
+  created_at: number;
+  expires_at: number;
+}
+
 export interface HostGroup {
   id: number;
   name: string;
@@ -77,7 +132,126 @@ export interface HostGroup {
   host_count: number;
 }
 
+export type SecurityPolicyMode = 'allow' | 'deny' | 'approve';
+
+export interface SecurityPolicyModes {
+  none: SecurityPolicyMode;
+  low: SecurityPolicyMode;
+  high: SecurityPolicyMode;
+}
+
+export interface SecurityPolicyOverrides {
+  none: SecurityPolicyMode | null;
+  low: SecurityPolicyMode | null;
+  high: SecurityPolicyMode | null;
+}
+
+export interface SecurityPolicyGroup {
+  id: number;
+  name: string;
+  host_count: number;
+  overrides: SecurityPolicyOverrides;
+  effective: SecurityPolicyModes;
+  ssh_override: SecurityPolicyMode | null;
+  ssh_effective: SecurityPolicyMode;
+}
+
+export interface SecurityPolicyDevice {
+  id: number;
+  name: string;
+  group_id: number | null;
+  group_name: string | null;
+  overrides: SecurityPolicyOverrides;
+  effective: SecurityPolicyModes;
+  ssh_override: SecurityPolicyMode | null;
+  ssh_effective: SecurityPolicyMode;
+}
+
+export interface SecurityPolicies {
+  global: SecurityPolicyModes;
+  ssh_global: SecurityPolicyMode;
+  groups: SecurityPolicyGroup[];
+  devices: SecurityPolicyDevice[];
+}
+
 export type HostKind = 'standard' | 'kubernetes';
+
+export interface HostAddressProbe {
+  status: 'unknown' | 'ok' | 'failed';
+  at: number | null;
+  latency_ms: number | null;
+  error: string;
+  banner: string;
+  via_proxy?: boolean;
+}
+
+export type ProxyProtocol = 'http' | 'socks5' | 'socks4' | 'socks4a';
+
+export interface ProxyInfo {
+  id: number;
+  name: string;
+  type: ProxyProtocol;
+  host: string;
+  port: number;
+  username: string;
+  has_password: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ProxyPayload {
+  name: string;
+  type: ProxyProtocol;
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+}
+
+export interface HostAddressInfo {
+  address: string;
+  port?: number;
+  primary: boolean;
+  probe: HostAddressProbe;
+  jump_host_id?: number | null;
+  jump_host?: { id: number; name: string } | null;
+  jump_source?: 'address' | 'host' | 'global' | 'direct' | 'proxy';
+  proxy_id?: number | null;
+  proxy?: ProxyInfo | null;
+  route_mode?: 'jump' | 'proxy' | 'direct';
+}
+
+export interface LocalNetworkInfo {
+  interface: string;
+  address: string;
+  netmask: string;
+  cidr: string;
+}
+
+export interface HostProbeSettings {
+  enabled: boolean;
+  active: boolean;
+  disabled_by_cli: boolean;
+  interval_seconds: number;
+  single_threaded: boolean;
+}
+
+export interface NetworkSettings {
+  global_jump_host_id: number | null;
+  global_jump_host: { id: number; name: string; hostname: string; port: number; username: string; is_jump: boolean } | null;
+  skip_proxy_for_local_network: boolean;
+  use_system_proxy: boolean;
+  system_proxy: {
+    enabled: boolean;
+    detected: boolean;
+    type: string;
+    host: string;
+    port: number;
+  };
+  local_networks: LocalNetworkInfo[];
+  local_addresses: string[];
+  now: number;
+}
 
 export interface HostInfo {
   id: number;
@@ -100,19 +274,32 @@ export interface HostInfo {
   group: { id: number; name: string } | null;
   activity: 'active' | 'history' | 'never';
   is_jump: boolean;
+  ignore_known_hosts: boolean;
   jump_host_id: number | null;
   jump_host: { id: number; name: string } | null;
   jump_chain: JumpChainHop[];
   jump_spec: string | null;
   uses_jump: boolean;
+  global_jump_host_id?: number | null;
+  uses_global_jump?: boolean;
+  global_jump_skipped?: boolean;
   jump_error: string | null;
   jump_dependent_count: number;
+  extra_ips: string[];
+  address_jumps?: Record<string, number | null>;
+  address_proxies?: Record<string, number>;
+  address_ports?: Record<string, number>;
+  proxy_id?: number | null;
+  proxy?: ProxyInfo | null;
+  uses_proxy?: boolean;
+  addresses: HostAddressInfo[];
   probe: {
     status: 'unknown' | 'ok' | 'failed';
     at: number | null;
     latency_ms: number | null;
     error: string;
     banner: string;
+    via_proxy?: boolean;
   };
 }
 
@@ -194,11 +381,23 @@ export interface RequestLogEntry {
   error_message: string;
 }
 
-export interface TestResult {
+export interface TestAddressResult {
+  address: string;
   ok: boolean;
   latency_ms: number;
   banner: string;
   error: string;
+  via_proxy?: boolean;
+}
+
+export interface TestResult {
+  ok: boolean;
+  address: string;
+  latency_ms: number;
+  banner: string;
+  error: string;
+  via_proxy?: boolean;
+  addresses: TestAddressResult[];
   host: HostInfo;
 }
 
@@ -238,6 +437,47 @@ export interface SshHostScan {
   counts: { total: number; imported: number; importable: number; config: number; known_hosts: number };
 }
 
+export interface PasswordGroup {
+  id: number;
+  name: string;
+  created_at: number;
+  entry_count: number;
+}
+
+export type PasswordAuthPolicy = 'deny' | 'approve' | 'allow';
+
+export interface PasswordEntry {
+  id: number;
+  name: string;
+  account: string;
+  url: string;
+  category: string;
+  group_id: number | null;
+  group: { id: number; name: string } | null;
+  notes: string;
+  auth_policy: PasswordAuthPolicy;
+  has_password: boolean;
+  created_at: number;
+  updated_at: number;
+  mcp_access?: {
+    request_count: number;
+    last_requested_at: number | null;
+    retrieved_count: number;
+    last_retrieved_at: number | null;
+  };
+}
+
+export interface PasswordEntryPayload {
+  name: string;
+  account?: string;
+  password?: string;
+  url?: string;
+  category?: string;
+  group_id?: number | null;
+  notes?: string;
+  auth_policy?: PasswordAuthPolicy;
+}
+
 export interface SshHostImportResult {
   imported: HostInfo[];
   skipped: { source: string; alias: string; code: string; message: string }[];
@@ -254,7 +494,7 @@ export interface ConnectResult {
   warnings: string[];
 }
 
-export type Page = 'dashboard' | 'keys' | 'hosts' | 'kubernetes' | 'forwards' | 'terminal' | 'mcp' | 'ai' | 'audit' | 'settings';
+export type Page = 'dashboard' | 'keys' | 'hosts' | 'passwords' | 'proxies' | 'kubernetes' | 'forwards' | 'terminal' | 'mcp' | 'audit' | 'settings';
 
 export interface SshSessionInfo {
   id: string;
@@ -346,11 +586,14 @@ export interface StagedUpload {
 export interface PortForwardRuntime {
   id?: number;
   running: boolean;
+  persistent?: boolean;
   local_port?: number;
   remote_host?: string;
   remote_port?: number;
   active_connections: number;
   total_connections: number;
+  reconnect_count?: number;
+  last_recovered_at?: number | null;
   last_error: string;
   started_at: number | null;
 }
@@ -365,6 +608,7 @@ export interface PortForwardInfo {
   remote_port: number;
   created_at: number;
   updated_at: number;
+  auto_start: boolean;
   runtime: PortForwardRuntime;
 }
 
@@ -374,6 +618,7 @@ export interface PortForwardPayload {
   local_port: number;
   remote_host: string;
   remote_port: number;
+  auto_start?: boolean;
 }
 
 export interface KubeScanCandidate {
@@ -447,11 +692,12 @@ export interface KubeExportResult {
   unchanged: boolean;
 }
 
-export type McpScope = 'ssh' | 'kubernetes';
-export type McpToolName = 'list_hosts' | 'ssh_exec' | 'list_kube_configs' | 'kubectl';
+export type McpScope = 'ssh' | 'kubernetes' | 'password';
+export type McpToolName = 'list_hosts' | 'ssh_exec' | 'list_kube_configs' | 'kubectl' | 'port_forward' | 'port_forward_delete' | 'get_password';
 
 export interface McpCommand {
   tool: McpToolName;
+  id?: number;
   host_id?: number;
   host_name?: string;
   command?: string;
@@ -460,10 +706,18 @@ export interface McpCommand {
   config_name?: string;
   config_filename?: string;
   args?: string[];
+  via_host_id?: number;
+  via_host_name?: string;
+  local_port?: number;
+  remote_host?: string;
+  remote_port?: number;
+  name?: string;
+  account?: string;
+  auto_start?: boolean;
 }
 
 export interface McpRiskReason {
-  severity: 'high' | 'medium' | 'low';
+  severity: 'high' | 'low';
   code: string;
   title: string;
   detail: string;
@@ -471,10 +725,10 @@ export interface McpRiskReason {
 }
 
 export interface McpRiskAssessment {
-  level: 'high' | 'medium' | 'low';
+  level: 'high' | 'low' | 'none';
   summary: string;
   high_count: number;
-  medium_count: number;
+  low_count: number;
   reasons: McpRiskReason[];
 }
 
@@ -484,7 +738,7 @@ export interface AiReviewAssessment {
   enabled?: boolean;
   security_review_enabled?: boolean;
   verdict: 'allow' | 'warn' | 'block' | 'skipped' | string;
-  risk_level?: 'low' | 'medium' | 'high' | 'unknown' | string;
+  risk_level?: 'none' | 'low' | 'high' | 'unknown' | string;
   summary?: string;
   reasons?: string[];
   model?: string;
@@ -531,6 +785,15 @@ export interface AiChatReply {
   tool_events?: AiToolEvent[];
 }
 
+export interface AiToolApproval {
+  pending: {
+    id: string;
+    command: string;
+    created_at: number;
+    expires_at: number;
+  } | null;
+}
+
 export interface McpAuthRequest {
   id: string;
   client_name: string;
@@ -570,6 +833,8 @@ export interface McpAutoRule {
   client_version: string;
   allow_low_risk?: boolean;
   allow_high_risk?: boolean;
+  device_scope?: string[];
+  commands?: McpCommand[];
   created_at: number;
   expires_at: number;
 }
@@ -577,6 +842,38 @@ export interface McpAutoRule {
 export interface McpGrantList {
   grants: McpGrant[];
   now: number;
+}
+
+export interface McpAgentInfo {
+  id: string;
+  name: string;
+  config_path: string;
+  format: 'json' | 'toml' | 'manual' | string;
+  injectable: boolean;
+  detected: boolean;
+  configured: boolean;
+  description: string;
+  status_error?: string;
+}
+
+export interface McpAgentList {
+  endpoint: string;
+  agents: McpAgentInfo[];
+}
+
+export interface McpAgentInjectResult {
+  id: string;
+  name: string;
+  ok: boolean;
+  changed?: boolean;
+  config_path: string;
+  message?: string;
+}
+
+export interface McpAgentInjectResponse {
+  results: McpAgentInjectResult[];
+  injected: number;
+  total: number;
 }
 
 export interface McpInfo {

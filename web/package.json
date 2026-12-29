@@ -1,8 +1,13 @@
 {
-  "name": "keymaker-web",
+  "name": "keybox-web",
   "private": true,
   "version": "1.0.0",
+  "description": "Keybox desktop web UI",
+  "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

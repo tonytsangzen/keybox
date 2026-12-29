@@ -21,6 +21,15 @@ web/.vite/
 *.db-shm
 *.db-journal
 *.sqlite
+*.sqlite3
+
+# Local secrets / credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
 
 # Editor / OS noise
 .DS_Store

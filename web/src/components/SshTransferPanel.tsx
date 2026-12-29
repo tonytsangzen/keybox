@@ -13,6 +13,7 @@ import {
   Home,
   Link2,
   LoaderCircle,
+  PanelRightClose,
   RefreshCw,
   Upload,
   X,
@@ -111,11 +112,13 @@ function PathBar({ path, label, onNavigate }: { path: string; label: string; onN
 interface SshTransferPanelProps {
   sessionId: string;
   connected: boolean;
+  collapsed: boolean;
   onClose: () => void;
+  onToggleCollapsed: () => void;
   onRemoteDirChange: (dir: string) => void;
 }
 
-export function SshTransferPanel({ sessionId, connected, onClose, onRemoteDirChange }: SshTransferPanelProps) {
+export function SshTransferPanel({ sessionId, connected, collapsed, onClose, onToggleCollapsed, onRemoteDirChange }: SshTransferPanelProps) {
   const toast = useToast();
   const [remote, setRemote] = useState<RemoteListing | null>(null);
   const [local, setLocal] = useState<LocalListing | null>(null);
@@ -421,6 +424,22 @@ export function SshTransferPanel({ sessionId, connected, onClose, onRemoteDirCha
   const remoteSelectedPaths = Array.from(remoteSel);
   const localSelectedPaths = Array.from(localSel);
 
+  if (collapsed) {
+    return (
+      <aside className="transfer-panel transfer-panel-collapsed" aria-label="文件传输">
+        <button
+          type="button"
+          className="side-rail-toggle"
+          onClick={onToggleCollapsed}
+          title="展开文件传输侧边栏"
+          aria-label="展开文件传输侧边栏"
+        >
+          <FolderDown size={16} />
+        </button>
+      </aside>
+    );
+  }
+
   return (
     <aside className="transfer-panel" aria-label="文件传输">
       <div className="transfer-panel-head">
@@ -429,9 +448,20 @@ export function SshTransferPanel({ sessionId, connected, onClose, onRemoteDirCha
           <span>文件传输</span>
           <span className="transfer-panel-proto">SFTP · SCP</span>
         </div>
-        <button type="button" className="icon-btn" onClick={onClose} title="收起文件面板" aria-label="收起文件面板">
-          <X size={15} />
-        </button>
+        <div className="panel-head-actions">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onToggleCollapsed}
+            title="收起右侧边栏"
+            aria-label="收起文件传输侧边栏"
+          >
+            <PanelRightClose size={15} />
+          </button>
+          <button type="button" className="icon-btn" onClick={onClose} title="关闭文件传输面板" aria-label="关闭文件传输面板">
+            <X size={15} />
+          </button>
+        </div>
       </div>
 
       <div

@@ -8,7 +8,7 @@
 #include <sstream>
 #include <utility>
 
-namespace km::kubeconfig {
+namespace keybox::kubeconfig {
 namespace {
 
 std::string trim(const std::string& s) {
@@ -723,4 +723,4 @@ std::string serialize_document(const nlohmann::json& data, bool as_json) {
     return out;
 }
 
-} // namespace km::kubeconfig
+} // namespace keybox::kubeconfig

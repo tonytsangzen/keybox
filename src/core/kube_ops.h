@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace km::kubeops {
+namespace keybox::kubeops {
 
 struct ServerEndpoint {
     bool valid = false;
@@ -26,6 +26,7 @@ struct RunOutcome {
     bool used_tunnel = false;
     int tunnel_local_port = 0;
     bool jump_configured = false;
+    ProxyEndpoint proxy;
 };
 
 // Runs kubectl against a vaulted kubeconfig using a temporary 0600 kubeconfig file (always removed).
@@ -34,7 +35,7 @@ struct RunOutcome {
 RunOutcome run_kubectl(Service& service, sshclient::SshClientManager& ssh, int64_t kube_config_id,
                        const std::vector<std::string>& args, int timeout_ms, size_t max_output);
 
-// Lists pods (all namespaces) as structured cards payload. Credentials/content never leave Keymaker.
+// Lists pods (all namespaces) as structured cards payload. Credentials/content never leave Keybox.
 nlohmann::json list_pods(Service& service, sshclient::SshClientManager& ssh, int64_t kube_config_id,
                          int timeout_ms = 20000);
 
@@ -53,4 +54,4 @@ std::vector<std::string> build_session_args(Service& service, sshclient::SshClie
                                             const std::string& kubeconfig_path, const std::vector<std::string>& tail_args,
                                             RunOutcome& outcome);
 
-} // namespace km::kubeops
+} // namespace keybox::kubeops

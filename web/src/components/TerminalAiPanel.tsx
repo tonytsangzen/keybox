@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bot, Eraser, Send, Settings2, Sparkles, Wrench, X } from 'lucide-react';
+import { Bot, Eraser, PanelRightClose, Send, Settings2, Wrench, X } from 'lucide-react';
 import { api, ApiError } from '../api';
 import type { AiReviewAssessment, AiToolEvent } from '../types';
 import { Alert, ConfirmDialog, Spinner, cx, useToast } from './ui';
@@ -21,9 +21,10 @@ export interface TerminalAiSession {
 interface Props {
   session: TerminalAiSession;
   connected: boolean;
-  getTerminalExcerpt: () => string;
+  collapsed: boolean;
   sendInput: (text: string, execute: boolean) => Promise<boolean>;
   onClose: () => void;
+  onToggleCollapsed: () => void;
   onOpenAiSettings: () => void;
 }
 
@@ -57,21 +58,35 @@ function errorText(e: unknown, fallback: string): string {
   return e instanceof ApiError ? e.message : fallback;
 }
 
+function newApprovalToken(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return `keybox_ai_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+
 function isExecutableLang(lang?: string): boolean {
   if (!lang) return true;
   return /^(bash|sh|shell|zsh|console|shellsession|powershell|ps1|cmd|bat)$/i.test(lang);
 }
 
-export function TerminalAiPanel({ session, connected, getTerminalExcerpt, sendInput, onClose, onOpenAiSettings }: Props) {
+export function TerminalAiPanel({ session, connected, collapsed, sendInput, onClose, onToggleCollapsed, onOpenAiSettings }: Props) {
   const toast = useToast();
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState('');
-  const [includeContext, setIncludeContext] = useState(true);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const [reviewBusy, setReviewBusy] = useState<string | null>(null);
   const [lastReview, setLastReview] = useState<AiReviewAssessment | null>(null);
+  const [showToolEvents, setShowToolEvents] = useState(false);
   const [pendingExec, setPendingExec] = useState<{ command: string; review: AiReviewAssessment } | null>(null);
+  const [pendingToolApproval, setPendingToolApproval] = useState<{
+    id: string;
+    command: string;
+    created_at: number;
+    expires_at: number;
+  } | null>(null);
+  const [toolDecisionBusy, setToolDecisionBusy] = useState(false);
+  const approvalTokenRef = useRef<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -79,7 +94,7 @@ export function TerminalAiPanel({ session, connected, getTerminalExcerpt, sendIn
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages, sending]);
 
-  const buildContext = (withExcerpt: boolean): Record<string, string> => {
+  const buildContext = (): Record<string, string> => {
     const ctx: Record<string, string> = {};
     if (session.kind === 'pod') {
       ctx.kind = 'pod';
@@ -92,10 +107,6 @@ export function TerminalAiPanel({ session, connected, getTerminalExcerpt, sendIn
       ctx.host_name = session.hostName;
       if (session.hostname) ctx.hostname = session.hostname;
       if (session.username) ctx.username = session.username;
-    }
-    if (withExcerpt) {
-      const excerpt = getTerminalExcerpt().trim();
-      if (excerpt) ctx.terminal_excerpt = excerpt;
     }
     return ctx;
   };
@@ -127,19 +138,71 @@ export function TerminalAiPanel({ session, connected, getTerminalExcerpt, sendIn
     setInput('');
     setError('');
     setSending(true);
+    let stopped = false;
+    let pollTimer: number | undefined;
     try {
       const terminalTool = buildTerminalTool();
-      const res = await api.aiChat({
-        messages: history.map((m) => ({ role: m.role, content: m.content })),
-        context: buildContext(includeContext),
-        ...(terminalTool ? { terminal_tool: terminalTool } : {}),
-      });
-      const assistantMsg: ChatMsg = { role: 'assistant', content: res.reply, tool_events: res.tool_events };
-      setMessages([...displayHistory, assistantMsg].slice(-80));
+      const approvalToken = terminalTool ? newApprovalToken() : undefined;
+      approvalTokenRef.current = approvalToken ?? null;
+      if (approvalToken) {
+        const poll = async () => {
+          if (stopped) return;
+          try {
+            const status = await api.aiToolApprovalStatus(approvalToken);
+            if (!stopped) {
+              setPendingToolApproval((prev) =>
+                status.pending
+                  ? prev?.id === status.pending.id
+                    ? prev
+                    : status.pending
+                  : null,
+              );
+            }
+          } catch {
+            /* best effort while the chat request is in flight */
+          }
+          if (!stopped) pollTimer = window.setTimeout(() => void poll(), 250);
+        };
+        void poll();
+      }
+      try {
+        const res = await api.aiChat({
+          messages: history.map((m) => ({ role: m.role, content: m.content })),
+          context: buildContext(),
+          ...(terminalTool ? { terminal_tool: terminalTool, tool_approval_token: approvalToken } : {}),
+        });
+        const assistantMsg: ChatMsg = { role: 'assistant', content: res.reply, tool_events: res.tool_events };
+        setMessages([...displayHistory, assistantMsg].slice(-80));
+      } finally {
+        stopped = true;
+        if (pollTimer !== undefined) window.clearTimeout(pollTimer);
+        approvalTokenRef.current = null;
+        setPendingToolApproval(null);
+        setToolDecisionBusy(false);
+      }
     } catch (e) {
       setError(errorText(e, 'AI 助手请求失败'));
     } finally {
       setSending(false);
+    }
+  };
+
+  const decideToolApproval = async (approve: boolean) => {
+    const pending = pendingToolApproval;
+    const token = approvalTokenRef.current;
+    if (!pending || !token || toolDecisionBusy) return;
+    setToolDecisionBusy(true);
+    try {
+      await api.aiDecideToolApproval(token, pending.id, approve ? 'approve' : 'deny');
+      setPendingToolApproval((prev) => (prev?.id === pending.id ? null : prev));
+    } catch (e) {
+      toast({
+        kind: 'error',
+        title: '无法提交命令确认',
+        message: errorText(e, '待确认命令可能已超时或取消'),
+      });
+    } finally {
+      setToolDecisionBusy(false);
     }
   };
 
@@ -160,7 +223,7 @@ export function TerminalAiPanel({ session, connected, getTerminalExcerpt, sendIn
     setReviewBusy(command);
     setError('');
     try {
-      const review = await api.aiReview({ kind: 'terminal', command, context: buildContext(false) });
+      const review = await api.aiReview({ kind: 'terminal', command, context: buildContext() });
       if (review.status === 'skipped' || (review.status === 'ok' && review.verdict === 'allow')) {
         const ok = await sendInput(command, true);
         if (ok) setLastReview(review);
@@ -217,6 +280,22 @@ export function TerminalAiPanel({ session, connected, getTerminalExcerpt, sendIn
     );
   };
 
+  if (collapsed) {
+    return (
+      <aside className="terminal-ai-panel terminal-ai-panel-collapsed" aria-label="终端 AI 助手">
+        <button
+          type="button"
+          className="side-rail-toggle"
+          onClick={onToggleCollapsed}
+          title="展开 AI 助手侧边栏"
+          aria-label="展开 AI 助手侧边栏"
+        >
+          <Bot size={16} />
+        </button>
+      </aside>
+    );
+  }
+
   return (
     <aside className="terminal-ai-panel" aria-label="终端 AI 助手">
       <div className="terminal-ai-head">
@@ -227,6 +306,16 @@ export function TerminalAiPanel({ session, connected, getTerminalExcerpt, sendIn
         <span className="terminal-ai-head-actions">
           <button
             type="button"
+            className={cx('icon-btn', showToolEvents && 'icon-btn-active')}
+            title={showToolEvents ? '隐藏命令执行记录' : '显示命令执行记录'}
+            aria-label={showToolEvents ? '隐藏命令执行记录' : '显示命令执行记录'}
+            aria-pressed={showToolEvents}
+            onClick={() => setShowToolEvents((v) => !v)}
+          >
+            <Wrench size={14} />
+          </button>
+          <button
+            type="button"
             className="icon-btn"
             title="清空对话"
             aria-label="清空对话"
@@ -235,25 +324,27 @@ export function TerminalAiPanel({ session, connected, getTerminalExcerpt, sendIn
           >
             <Eraser size={14} />
           </button>
+          <button
+            type="button"
+            className="icon-btn"
+            title="收起右侧边栏"
+            aria-label="收起 AI 助手侧边栏"
+            onClick={onToggleCollapsed}
+          >
+            <PanelRightClose size={15} />
+          </button>
           <button type="button" className="icon-btn" title="关闭 AI 助手" aria-label="关闭 AI 助手" onClick={onClose}>
             <X size={16} />
           </button>
         </span>
       </div>
       <div className="terminal-ai-messages" ref={listRef}>
-        {messages.length === 0 && (
-          <div className="terminal-ai-welcome">
-            <Sparkles size={14} /> 连接后已注入当前设备命令执行 MCP（执行前经过安全预审核）。可询问排查思路或生成命令，代码块可一键插入或执行。
-            <br />
-            例如：「查看磁盘占用最高的目录」「安全地重启 nginx」「列出当前监听的端口并解释」。
-          </div>
-        )}
         {messages.map((m, i) =>
           m.role === 'user' ? (
             <div key={`u-${i}`} className="terminal-ai-msg terminal-ai-msg-user">{m.content}</div>
           ) : (
             <div key={`a-${i}`} className="terminal-ai-msg terminal-ai-msg-assistant">
-              {m.tool_events && m.tool_events.length > 0 && (
+              {showToolEvents && m.tool_events && m.tool_events.length > 0 && (
                 <div className="terminal-ai-tool-events">
                   <div className="terminal-ai-tool-head">
                     <Wrench size={12} /> 当前设备命令执行 MCP · {m.tool_events.length} 次调用
@@ -321,26 +412,42 @@ export function TerminalAiPanel({ session, connected, getTerminalExcerpt, sendIn
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+            if (e.key === 'Enter' && !e.altKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
               void ask();
             }
           }}
-          placeholder="询问操作建议、排查思路或生成命令…（⌘/Ctrl + Enter 发送）"
+          placeholder="描述要执行的操作或要查询的数据…（Enter 发送，Alt+Enter 换行）"
+          title="Enter 发送，Alt+Enter 换行"
           rows={3}
           disabled={sending}
           aria-label="向 AI 助手提问"
         />
-        <div className="terminal-ai-compose-row">
-          <label className="terminal-ai-context-toggle" title="发送最近约 80 行终端输出；密码、Token、私钥等模式会自动脱敏">
-            <input type="checkbox" checked={includeContext} onChange={(e) => setIncludeContext(e.target.checked)} disabled={sending} />
-            附带终端输出（已脱敏）
-          </label>
+        <div className="terminal-ai-compose-row terminal-ai-compose-row-end">
           <button type="button" className="btn btn-primary btn-sm" onClick={() => void ask()} disabled={sending || !input.trim()}>
             {sending ? <Spinner size={13} /> : <Send size={13} />} 发送
           </button>
         </div>
       </div>
+      <ConfirmDialog
+        open={pendingToolApproval !== null}
+        title="AI 请求执行命令"
+        message={
+          pendingToolApproval ? (
+            <div className="terminal-ai-confirm">
+              <div className="terminal-ai-confirm-cmd-label">模型请求在当前终端设备执行：</div>
+              <pre className={cx('terminal-ai-confirm-cmd', 'mono')}>{pendingToolApproval.command}</pre>
+              <div className="terminal-ai-confirm-hint">确认前命令不会执行；拒绝后结果会回传给模型。请仅允许符合你意图的命令。</div>
+            </div>
+          ) : null
+        }
+        confirmLabel="允许执行"
+        cancelLabel="拒绝"
+        danger
+        busy={toolDecisionBusy}
+        onConfirm={() => void decideToolApproval(true)}
+        onClose={() => void decideToolApproval(false)}
+      />
       <ConfirmDialog
         open={pendingExec !== null}
         title="AI 安全预审核提示"

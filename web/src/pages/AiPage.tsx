@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Bot, CheckCircle2, FlaskConical, RefreshCw, Save, ShieldCheck, Sparkles } from 'lucide-react';
+import { Bot, CheckCircle2, FlaskConical, RefreshCw, Save, ShieldCheck } from 'lucide-react';
 import { api, ApiError } from '../api';
 import type { AiConfig, AiTestResult } from '../types';
-import { Alert, Field, PasswordInput, Spinner, Toggle, useToast } from '../components/ui';
+import { Alert, Field, HelpTip, PasswordInput, Spinner, Toggle, useToast } from '../components/ui';
 
 function errorText(e: unknown, fallback: string): string {
   return e instanceof ApiError ? e.message : fallback;
 }
 
-export function AiPage() {
+export function AiConfigPanel() {
   const toast = useToast();
   const [config, setConfig] = useState<AiConfig | null>(null);
   const [enabled, setEnabled] = useState(false);
@@ -118,30 +118,7 @@ export function AiPage() {
   };
 
   return (
-    <div className="page-stack">
-      <div className="page-actions">
-        <div className="page-actions-info">
-          <strong>AI</strong> 兼容 OpenAI Chat Completions 接口
-          {config && (
-            <span className="page-actions-sub">
-              {config.configured ? '已配置' : '未配置'} · {config.enabled ? '已启用' : '已关闭'} · 安全预审核
-              {config.security_review_enabled ? '开启' : '关闭'}
-            </span>
-          )}
-        </div>
-        <div className="ai-page-actions">
-          <button type="button" className="btn btn-secondary" onClick={() => void load()} disabled={loading || busy !== null}>
-            <RefreshCw size={14} /> 重新加载
-          </button>
-          <button type="button" className="btn btn-secondary" onClick={() => void test()} disabled={busy !== null || loading}>
-            {busy === 'test' ? <Spinner size={14} /> : <FlaskConical size={14} />} 保存并测试连接
-          </button>
-          <button type="button" className="btn btn-primary" onClick={() => void save()} disabled={busy !== null || loading}>
-            {busy === 'save' ? <Spinner size={14} /> : <Save size={14} />} 保存配置
-          </button>
-        </div>
-      </div>
-
+    <>
       {loading ? (
         <div className="card ai-loading-card"><Spinner size={18} /> 正在加载大模型配置…</div>
       ) : (
@@ -149,8 +126,34 @@ export function AiPage() {
           <div className="card">
             <div className="card-head">
               <div>
-                <div className="card-title"><Bot size={17} /> 大模型连接配置</div>
-                <div className="card-desc">支持 OpenAI / DeepSeek / 通义千问 / 本地 Ollama 等 OpenAI 兼容接口；请求地址为 <code>Base URL + /chat/completions</code>。</div>
+                <div className="card-title">
+                  <Bot size={17} /> 大模型配置
+                  <HelpTip label="大模型配置说明">
+                    支持 OpenAI / DeepSeek / 通义千问 / 本地 Ollama 等 OpenAI 兼容接口，请求地址为 <code>Base URL + /chat/completions</code>（非流式）。
+                    <br />
+                    非回环 Base URL 必须使用 HTTPS；仅 <code>127.0.0.1</code> / <code>localhost</code> / <code>[::1]</code> 允许明文 HTTP。
+                  </HelpTip>
+                </div>
+                <div className="card-desc">
+                  OpenAI 兼容接口
+                  {config && (
+                    <>
+                      {' '}· {config.configured ? '已配置' : '未配置'} · {config.enabled ? '已启用' : '已关闭'} · 预审核
+                      {config.security_review_enabled ? '开启' : '关闭'}
+                    </>
+                  )}
+                </div>
+              </div>
+              <div className="ai-page-actions">
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void load()} disabled={loading || busy !== null}>
+                  <RefreshCw size={14} /> 重新加载
+                </button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void test()} disabled={busy !== null || loading}>
+                  {busy === 'test' ? <Spinner size={14} /> : <FlaskConical size={14} />} 保存并测试连接
+                </button>
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => void save()} disabled={busy !== null || loading}>
+                  {busy === 'save' ? <Spinner size={14} /> : <Save size={14} />} 保存配置
+                </button>
               </div>
             </div>
             <div className="card-body form-sections">
@@ -159,18 +162,36 @@ export function AiPage() {
                   checked={enabled}
                   onChange={setEnabled}
                   label="启用大模型"
-                  description="启用后可使用终端 AI 助手和安全预审核；关闭后保留配置但不向模型发起请求。"
+                  description="终端助手与安全预审核总开关"
+                  help="启用后可使用终端 AI 助手和安全预审核；关闭后保留配置，但不向模型发起任何请求。"
                   disabled={busy !== null}
                 />
                 <Toggle
                   checked={securityReview}
                   onChange={setSecurityReview}
                   label="启用安全预审核"
-                  description="对 MCP 授权请求、终端助手建议执行的命令进行 AI 安全预审核；AI 风险等级与结论参与自动授权过滤器决策，审核失败始终暂停自动授权；终端命令非 allow 结果会要求人工确认。"
+                  description="自动审核 MCP 请求与终端命令"
+                  help={
+                    <>
+                      对 MCP 授权请求与终端助手命令进行 AI 安全预审核。AI 风险结论参与自动授权过滤器，审核失败始终暂停自动授权。
+                      <br />
+                      终端 AI 命令返回 <code>allow</code> 时自动批准并直接执行、不弹窗；关闭或跳过预审核时需逐条人工确认。
+                    </>
+                  }
                   disabled={busy !== null}
                 />
               </div>
-              <Field label="Base URL" hint="例如 https://api.openai.com/v1、https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1（末尾无需斜杠）">
+              <Field
+                label="Base URL"
+                hint="OpenAI 兼容接口地址"
+                help={
+                  <>
+                    例如 <code>https://api.openai.com/v1</code>、<code>https://api.deepseek.com/v1</code> 或本机 <code>http://127.0.0.1:11434/v1</code>，末尾无需斜杠。
+                    <br />
+                    非回环地址必须使用 HTTPS；伪装成回环域名或带用户信息的 HTTP URL 会被拒绝。
+                  </>
+                }
+              >
                 <input
                   className="input mono"
                   value={baseUrl}
@@ -183,7 +204,11 @@ export function AiPage() {
                   aria-label="大模型 Base URL"
                 />
               </Field>
-              <Field label="模型名称" hint="填写服务端提供的模型 ID，例如 gpt-4o-mini、deepseek-chat、qwen-plus 或 llama3.1">
+              <Field
+                label="模型名称"
+                hint="服务端提供的模型 ID"
+                help="例如 gpt-4o-mini、deepseek-chat、qwen-plus 或 llama3.1。"
+              >
                 <input
                   className="input mono"
                   value={model}
@@ -201,10 +226,17 @@ export function AiPage() {
                 optional
                 hint={
                   clearKey
-                    ? '保存后将清除已保存的 API Key。'
+                    ? '保存后清除'
                     : config?.has_api_key
-                      ? '已保存 API Key（加密存储）；留空保持不变，填写新值将覆盖。'
-                      : '本地模型或无需鉴权的网关可留空。'
+                      ? '已加密保存，留空不变'
+                      : '本地模型可留空'
+                }
+                help={
+                  <>
+                    API Key 使用保险库密钥加密保存，界面不回显。
+                    <br />
+                    已保存时留空保持不变，填写新值将覆盖，勾选可清除。本地模型或无需鉴权的网关可留空。
+                  </>
                 }
               >
                 <PasswordInput
@@ -228,7 +260,7 @@ export function AiPage() {
                 )}
               </Field>
               <div className="form-grid-2">
-                <Field label="Temperature" hint="0–2，越低越稳定；建议安全审核使用 0–0.3">
+                <Field label="Temperature" hint="0–2" help="数值越低越稳定；安全审核建议使用 0–0.3。">
                   <input
                     className="input"
                     type="number"
@@ -269,36 +301,25 @@ export function AiPage() {
           <div className="card ai-info-card">
             <div className="card-head">
               <div>
-                <div className="card-title"><ShieldCheck size={17} /> 能力与隐私边界</div>
-                <div className="card-desc">大模型只接收完成审核/辅助所需的最小上下文；凭据不会发送给模型。</div>
-              </div>
-            </div>
-            <div className="card-body ai-info-list">
-              <div className="ai-info-item">
-                <Sparkles size={15} />
-                <div>
-                  <strong>安全预审核调用</strong>
-                  <p>MCP 授权请求会附带 AI 预审核结论（建议允许 / 需注意 / 建议阻止与原因）。AI 建议阻止或判定高风险会按高风险管理（需在自动授权规则中开启高风险开关才会自动批准），审核失败始终暂停自动授权；终端助手建议执行的命令在发送前也会先做 AI 预审核。</p>
+                <div className="card-title">
+                  <ShieldCheck size={17} /> 安全与隐私
+                  <HelpTip label="安全与隐私说明">
+                    <strong>安全预审核</strong>
+                    MCP 授权请求附带 AI 风险结论；按无风险只读 / 低风险写入 / 高风险分层决策，审核失败暂停自动授权。终端命令返回 allow 时自动执行，关闭预审核时需人工确认。
+                    <br />
+                    <strong>终端辅助</strong>
+                    可结合当前主机 / Pod 对话，建议命令支持一键插入或执行。
+                    <br />
+                    <strong>凭据与数据</strong>
+                    API Key 加密保存且不回显；非回环地址强制 HTTPS。命令与终端摘录发送前脱敏，对话不落库。请自行确认模型服务的数据政策。
+                  </HelpTip>
                 </div>
-              </div>
-              <div className="ai-info-item">
-                <Bot size={15} />
-                <div>
-                  <strong>终端对话框辅助操作</strong>
-                  <p>在「SSH 终端」页打开 AI 助手侧栏，可结合当前主机与最近终端输出对话；模型建议的命令代码块可一键插入或执行。</p>
-                </div>
-              </div>
-              <div className="ai-info-item">
-                <ShieldCheck size={15} />
-                <div>
-                  <strong>隐私与凭据</strong>
-                  <p>API Key 使用保险库密钥加密保存，界面不回显；发送给模型的命令与终端摘录会脱敏常见密码、Token、私钥模式，终端对话内容不写入数据库。模型服务由你自行选择，请确认其数据政策。</p>
-                </div>
+                <div className="card-desc">最小上下文，凭据不外发</div>
               </div>
             </div>
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

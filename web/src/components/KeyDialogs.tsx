@@ -347,7 +347,7 @@ export function CreateKeyModal({ open, mode, sshDir, onClose, onRefresh, onCreat
               目标路径已存在其他文件。覆盖后，原文件内容将被新密钥替换（若是其他密钥的部署记录，将一并解除托管，但不会删除其他路径的文件）。
             </div>
           </Alert>
-          <Alert kind="info">密钥已经安全保存在保险库中，不会因为导出冲突而丢失。</Alert>
+          <Alert kind="info">密钥已经保存在加密保险库中，不会因为导出冲突而丢失。</Alert>
         </div>
       )}
 
@@ -382,7 +382,7 @@ export function CreateKeyModal({ open, mode, sshDir, onClose, onRefresh, onCreat
                   className="input"
                   value={comment}
                   onChange={(e) => setComment(e.target.value)}
-                  placeholder="例如：tony@laptop"
+                  placeholder="例如：user@laptop"
                   maxLength={200}
                 />
               </Field>
@@ -429,7 +429,7 @@ export function CreateKeyModal({ open, mode, sshDir, onClose, onRefresh, onCreat
             {passMode === 'none' && (
               <div className="inline-hint inline-hint-warn">
                 <AlertTriangle size={14} />
-                无口令私钥在 ~/.ssh 中以明文保存。请确保该目录仅你可读，或在到期后依赖自动清理。
+                无口令私钥导出到 ~/.ssh 后会以明文保存，同用户进程（包括 AI Agent）可直接读取；仅在与系统 ssh 共用时开启导出。
               </div>
             )}
             {passMode === 'custom' && (
@@ -487,7 +487,7 @@ export function CreateKeyModal({ open, mode, sshDir, onClose, onRefresh, onCreat
             {isEphemeral ? (
               <div className="inline-hint">
                 <Timer size={14} />
-                到期后密钥自动失效，同时清理由 Keymaker 写入 ~/.ssh 的部署文件；被手动修改过的文件会被保留。
+                到期后密钥自动失效，同时清理由 Keybox 写入 ~/.ssh 的部署文件；被手动修改过的文件会被保留。
               </div>
             ) : (
               <>
@@ -538,12 +538,12 @@ export function CreateKeyModal({ open, mode, sshDir, onClose, onRefresh, onCreat
           </section>
 
           <section className="form-section">
-            <div className="form-section-title">导出到 ~/.ssh</div>
+            <div className="form-section-title">导出到 ~/.ssh（可选）</div>
             <Toggle
               checked={exportNow}
               onChange={setExportNow}
               label="创建后立即导出"
-              description={`写入 ${sshDir}：私钥权限 0600，同时生成同名 .pub 公钥（0644）`}
+              description={`写入 ${sshDir}：私钥权限 0600，同时生成同名 .pub 公钥（0644）。导出文件对同用户进程与 AI Agent 可见，不受保险库保护。`}
             />
             {exportNow && (
               <Field label="文件名" optional hint="留空将自动生成，例如 id_ed25519_work_laptop；同名文件存在时会先询问是否覆盖">
@@ -556,6 +556,11 @@ export function CreateKeyModal({ open, mode, sshDir, onClose, onRefresh, onCreat
                   spellCheck={false}
                 />
               </Field>
+            )}
+            {exportNow && (
+              <Alert kind="warning">
+                导出到 ~/.ssh 的私钥文件对同用户进程与 AI Agent 可见；如无与系统 ssh 共用需求，保持关闭，让密钥只留在加密保险库中。
+              </Alert>
             )}
           </section>
 
@@ -649,6 +654,9 @@ export function ExportKeyModal({ keyInfo, sshDir, onClose, onRefresh }: ExportMo
     >
       {keyInfo && (
         <div className="form-sections">
+          <Alert kind="warning">
+            导出会在 {sshDir} 写入普通文件；~/.ssh 对同用户进程与 AI Agent 透明，导出文件不受保险库加密保护。请仅在需要与系统 ssh 共用时导出。
+          </Alert>
           <Field
             label="文件名"
             hint={
@@ -687,7 +695,7 @@ export function ExportKeyModal({ keyInfo, sshDir, onClose, onRefresh }: ExportMo
           <div className="export-facts">
             <div>
               <span className="mono">0600</span>
-              <span>私钥文件 · 仅当前用户可读写</span>
+              <span>私钥文件 · 权限 0600（同用户进程与 AI Agent 仍可读取）</span>
             </div>
             <div>
               <span className="mono">0644</span>
@@ -868,7 +876,7 @@ export function PassphraseModal({ target, onClose, onChanged }: PassphraseModalP
         <div className="form-sections">
           {mode === 'verify' && (
             <>
-              <Alert kind="info">这把密钥由外部导入且设置了口令。输入正确口令后，Keymaker 会验证它并用主密码加密保存，之后才能查看口令、轮换或修改口令。</Alert>
+              <Alert kind="info">这把密钥由外部导入且设置了口令。输入正确口令后，Keybox 会验证它并用主密码加密保存，之后才能查看口令、轮换或修改口令。</Alert>
               <Field label="密钥口令">
                 <PasswordInput value={pass} onChange={setPass} placeholder="输入导入前设置的私钥口令" autoFocus onEnter={() => void submit()} />
               </Field>
@@ -903,7 +911,7 @@ export function PassphraseModal({ target, onClose, onChanged }: PassphraseModalP
           {mode === 'generate' && (
             <>
               <Alert kind="info">
-                Keymaker 将生成一个 24 位随机口令（包含大小写字母、数字与符号），并用它重新加密私钥。新口令会加密保存在保险库中，完成后可直接复制。
+                Keybox 将生成一个 24 位随机口令（包含大小写字母、数字与符号），并用它重新加密私钥。新口令会加密保存在保险库中，完成后可直接复制。
               </Alert>
               {key && key.deployments.length > 0 && (
                 <Alert kind="warning">当前有 {key.deployments.length} 个已部署文件仍使用旧口令，完成后请重新导出覆盖。</Alert>
@@ -914,7 +922,7 @@ export function PassphraseModal({ target, onClose, onChanged }: PassphraseModalP
             <Alert kind="warning">
               <strong>清除口令后，私钥将以无口令形式存储。</strong>
               <div className="mt-4">
-                之后导出的私钥文件会以明文写入 ~/.ssh（权限 0600），任何能读取该文件的进程都可以直接使用它。已部署到 ~/.ssh 且未被修改的私钥文件会自动同步为无口令版本，使用密钥登录时不再提示输入口令；已被手动修改的部署文件不会被覆盖，需重新导出覆盖。确定要移除口令保护吗？
+                之后导出的私钥文件会以明文写入 ~/.ssh（权限 0600），任何能读取该文件的同用户进程（包括 AI Agent）都可以直接使用它。已部署到 ~/.ssh 且未被修改的私钥文件会自动同步为无口令版本，使用密钥登录时不再提示输入口令；已被手动修改的部署文件不会被覆盖，需重新导出覆盖。确定要移除口令保护吗？
               </div>
             </Alert>
           )}
@@ -1128,7 +1136,7 @@ export function RotateKeyModal({ keyInfo, onClose, onChanged, onOpenKey, onReque
                   {passMode === 'none' && (
                     <div className="inline-hint inline-hint-warn">
                       <AlertTriangle size={14} />
-                      新密钥将不带口令，导出的私钥文件以明文存放在 ~/.ssh。
+                      新密钥将不带口令；若导出到 ~/.ssh，私钥文件会以明文保存，对同用户进程与 AI Agent 可见。
                     </div>
                   )}
                   {passMode === 'custom' && (

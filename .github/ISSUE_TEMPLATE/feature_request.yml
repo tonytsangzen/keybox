@@ -1,0 +1,52 @@
+name: Feature request
+description: Suggest a new feature or improvement for Keybox
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Please describe the use case and expected behavior rather than only an implementation idea.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case and problem
+      description: What limitation or friction are you facing? What problem should be solved?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the interaction, behavior, or API you expect.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or workarounds you have considered.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Related modules
+      multiple: true
+      options:
+        - Keys and vault
+        - Hosts / jump hosts
+        - SSH terminal / file transfer / port forwarding
+        - Kubernetes / Pods
+        - MCP interface / agent authorization
+        - LLM / AI assistant
+        - Password vault
+        - System ssh takeover
+        - UI and UX
+        - Documentation and build
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Confirmations
+      options:
+        - label: I searched existing issues and found no similar request
+          required: true

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import {
   ChevronRight,
   Download,
@@ -8,6 +8,7 @@ import {
   Timer,
 } from 'lucide-react';
 import type { KeyInfo } from '../types';
+import { usePersistedState } from '../lib/usePersistedState';
 import { AlgoTile, CopyButton, EmptyState, StatusPill, cx } from '../components/ui';
 import {
   formatCountdown,
@@ -95,7 +96,9 @@ function lifecycleCell(key: KeyInfo, now: number) {
 }
 
 export function KeysPage({ keys, now, onNew, onOpenKey, onExport, onRotate }: Props) {
-  const [filter, setFilter] = useState<Filter>('all');
+  const [filter, setFilter] = usePersistedState<Filter>('keys.filter', 'all', (raw) =>
+    raw === 'all' || raw === 'active' || raw === 'ephemeral' || raw === 'due' || raw === 'inactive' ? raw : 'all',
+  );
 
   const counts = useMemo(() => {
     const active = keys.filter((k) => k.status === 'active');
@@ -164,7 +167,7 @@ export function KeysPage({ keys, now, onNew, onOpenKey, onExport, onRotate }: Pr
           <EmptyState
             icon={<KeyRound size={26} />}
             title="保险库中还没有密钥"
-            description="创建一把新的 SSH 密钥，或前往「SSH 目录」导入 ~/.ssh 中已有的密钥。所有私钥与口令都会使用主密码加密保存。"
+            description="新建 SSH 密钥，或从 ~/.ssh 导入已有密钥。"
             action={
               <div className="empty-actions">
                 <button type="button" className="btn btn-primary" onClick={() => onNew('standard')}>

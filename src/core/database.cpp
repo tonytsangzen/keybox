@@ -11,7 +11,7 @@
 #include <sys/stat.h>
 #endif
 
-namespace km {
+namespace keybox {
 
 Statement::Statement(sqlite3* db, std::string_view sql) : db_(db) {
     if (sqlite3_prepare_v2(db_, sql.data(), static_cast<int>(sql.size()), &stmt_, nullptr) != SQLITE_OK) {
@@ -182,6 +182,27 @@ CREATE TABLE IF NOT EXISTS host_groups (
     name TEXT NOT NULL COLLATE NOCASE UNIQUE,
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS security_policies (
+    scope TEXT NOT NULL,
+    target_id INTEGER NOT NULL DEFAULT 0,
+    none_mode TEXT,
+    low_mode TEXT,
+    high_mode TEXT,
+    ssh_mode TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (scope, target_id)
+);
+CREATE TABLE IF NOT EXISTS proxies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL DEFAULT 'http',
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    password_enc TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS hosts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -205,8 +226,53 @@ CREATE TABLE IF NOT EXISTS hosts (
     last_probe_banner TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL DEFAULT 'standard',
     sudo_password_enc TEXT,
-    mac_address TEXT NOT NULL DEFAULT ''
+    mac_address TEXT NOT NULL DEFAULT '',
+    extra_ips TEXT NOT NULL DEFAULT '',
+    address_probes TEXT NOT NULL DEFAULT '',
+    address_jumps TEXT NOT NULL DEFAULT '',
+    proxy_id INTEGER REFERENCES proxies(id) ON DELETE SET NULL,
+    address_proxies TEXT NOT NULL DEFAULT '',
+    address_ports TEXT NOT NULL DEFAULT '',
+    ignore_known_hosts INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS known_hosts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hostname TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    key_type TEXT NOT NULL,
+    key_blob TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    added_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(hostname, port, key_type)
+);
+CREATE TABLE IF NOT EXISTS password_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS password_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    account TEXT NOT NULL DEFAULT '',
+    password_enc TEXT NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '',
+    group_id INTEGER REFERENCES password_groups(id) ON DELETE SET NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    auth_policy TEXT NOT NULL DEFAULT 'deny',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS password_access_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entry_id INTEGER NOT NULL,
+    ts INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    risk_level TEXT NOT NULL DEFAULT 'high',
+    source TEXT NOT NULL DEFAULT 'mcp'
+);
+CREATE INDEX IF NOT EXISTS idx_password_access_events_entry ON password_access_events(entry_id, ts DESC);
 CREATE TABLE IF NOT EXISTS port_forwards (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -215,7 +281,9 @@ CREATE TABLE IF NOT EXISTS port_forwards (
     remote_host TEXT NOT NULL,
     remote_port INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    auto_start INTEGER NOT NULL DEFAULT 0,
+    creator_fingerprint_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_port_forwards_via ON port_forwards(via_host_id);
 CREATE TABLE IF NOT EXISTS kube_configs (
@@ -295,7 +363,8 @@ CREATE TABLE IF NOT EXISTS mcp_grants (
     expires_at INTEGER NOT NULL,
     last_used_at INTEGER,
     request_id TEXT NOT NULL DEFAULT '',
-    auto_approved INTEGER NOT NULL DEFAULT 0
+    auto_approved INTEGER NOT NULL DEFAULT 0,
+    fingerprint_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_mcp_grants_expires ON mcp_grants(expires_at);
 CREATE TABLE IF NOT EXISTS mcp_auto_rules (
@@ -305,6 +374,9 @@ CREATE TABLE IF NOT EXISTS mcp_auto_rules (
     client_version TEXT NOT NULL DEFAULT '',
     allow_low_risk INTEGER NOT NULL DEFAULT 1,
     allow_high_risk INTEGER NOT NULL DEFAULT 0,
+    device_scope TEXT NOT NULL DEFAULT '[]',
+    commands_json TEXT NOT NULL DEFAULT '[]',
+    approval_key_hash TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
 );
@@ -323,6 +395,13 @@ CREATE INDEX IF NOT EXISTS idx_mcp_auto_rules_expires ON mcp_auto_rules(expires_
     bool has_kind_column = false;
     bool has_sudo_password_column = false;
     bool has_mac_column = false;
+    bool has_extra_ips_column = false;
+    bool has_address_probes_column = false;
+    bool has_address_jumps_column = false;
+    bool has_proxy_id_column = false;
+    bool has_address_proxies_column = false;
+    bool has_address_ports_column = false;
+    bool has_ignore_known_hosts_column = false;
     {
         Statement st(db_, "PRAGMA table_info(hosts)");
         while (st.step()) {
@@ -338,6 +417,13 @@ CREATE INDEX IF NOT EXISTS idx_mcp_auto_rules_expires ON mcp_auto_rules(expires_
             if (col == "kind") has_kind_column = true;
             if (col == "sudo_password_enc") has_sudo_password_column = true;
             if (col == "mac_address") has_mac_column = true;
+            if (col == "extra_ips") has_extra_ips_column = true;
+            if (col == "address_probes") has_address_probes_column = true;
+            if (col == "address_jumps") has_address_jumps_column = true;
+            if (col == "proxy_id") has_proxy_id_column = true;
+            if (col == "address_proxies") has_address_proxies_column = true;
+            if (col == "address_ports") has_address_ports_column = true;
+            if (col == "ignore_known_hosts") has_ignore_known_hosts_column = true;
         }
     }
     if (!has_group_column) {
@@ -373,6 +459,27 @@ CREATE INDEX IF NOT EXISTS idx_mcp_auto_rules_expires ON mcp_auto_rules(expires_
     if (!has_mac_column) {
         exec("ALTER TABLE hosts ADD COLUMN mac_address TEXT NOT NULL DEFAULT '';");
     }
+    if (!has_extra_ips_column) {
+        exec("ALTER TABLE hosts ADD COLUMN extra_ips TEXT NOT NULL DEFAULT '';");
+    }
+    if (!has_address_probes_column) {
+        exec("ALTER TABLE hosts ADD COLUMN address_probes TEXT NOT NULL DEFAULT '';");
+    }
+    if (!has_address_jumps_column) {
+        exec("ALTER TABLE hosts ADD COLUMN address_jumps TEXT NOT NULL DEFAULT '';");
+    }
+    if (!has_proxy_id_column) {
+        exec("ALTER TABLE hosts ADD COLUMN proxy_id INTEGER REFERENCES proxies(id) ON DELETE SET NULL;");
+    }
+    if (!has_address_proxies_column) {
+        exec("ALTER TABLE hosts ADD COLUMN address_proxies TEXT NOT NULL DEFAULT '';");
+    }
+    if (!has_address_ports_column) {
+        exec("ALTER TABLE hosts ADD COLUMN address_ports TEXT NOT NULL DEFAULT '';");
+    }
+    if (!has_ignore_known_hosts_column) {
+        exec("ALTER TABLE hosts ADD COLUMN ignore_known_hosts INTEGER NOT NULL DEFAULT 0;");
+    }
     exec("CREATE INDEX IF NOT EXISTS idx_hosts_mac ON hosts(mac_address);");
     // Rename the legacy "kubenet" kind to "kubernetes" in existing databases.
     exec("UPDATE hosts SET kind = 'kubernetes' WHERE kind = 'kubenet';");
@@ -399,12 +506,18 @@ CREATE INDEX IF NOT EXISTS idx_mcp_auto_rules_expires ON mcp_auto_rules(expires_
 
     bool has_auto_low_risk = false;
     bool has_auto_high_risk = false;
+    bool has_auto_device_scope = false;
+    bool has_auto_commands = false;
+    bool has_auto_approval_key = false;
     {
         Statement st(db_, "PRAGMA table_info(mcp_auto_rules)");
         while (st.step()) {
             const std::string col = st.text(1);
             if (col == "allow_low_risk") has_auto_low_risk = true;
             if (col == "allow_high_risk") has_auto_high_risk = true;
+            if (col == "device_scope") has_auto_device_scope = true;
+            if (col == "commands_json") has_auto_commands = true;
+            if (col == "approval_key_hash") has_auto_approval_key = true;
         }
     }
     if (!has_auto_low_risk) {
@@ -412,6 +525,69 @@ CREATE INDEX IF NOT EXISTS idx_mcp_auto_rules_expires ON mcp_auto_rules(expires_
     }
     if (!has_auto_high_risk) {
         exec("ALTER TABLE mcp_auto_rules ADD COLUMN allow_high_risk INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!has_auto_device_scope) {
+        exec("ALTER TABLE mcp_auto_rules ADD COLUMN device_scope TEXT NOT NULL DEFAULT '[]';");
+    }
+    if (!has_auto_commands) {
+        exec("ALTER TABLE mcp_auto_rules ADD COLUMN commands_json TEXT NOT NULL DEFAULT '[]';");
+    }
+    if (!has_auto_approval_key) {
+        exec("ALTER TABLE mcp_auto_rules ADD COLUMN approval_key_hash TEXT NOT NULL DEFAULT '';");
+    }
+
+    bool has_password_group_id = false;
+    bool has_password_auth_policy = false;
+    {
+        Statement st(db_, "PRAGMA table_info(password_entries)");
+        while (st.step()) {
+            const std::string col = st.text(1);
+            if (col == "group_id") has_password_group_id = true;
+            if (col == "auth_policy") has_password_auth_policy = true;
+        }
+    }
+    if (!has_password_group_id) {
+        exec("ALTER TABLE password_entries ADD COLUMN group_id INTEGER REFERENCES password_groups(id) ON DELETE SET NULL;");
+    }
+    if (!has_password_auth_policy) {
+        exec("ALTER TABLE password_entries ADD COLUMN auth_policy TEXT NOT NULL DEFAULT 'deny';");
+    }
+    exec("CREATE INDEX IF NOT EXISTS idx_password_entries_group ON password_entries(group_id);");
+
+    bool has_port_forward_auto_start = false;
+    bool has_port_forward_creator = false;
+    {
+        Statement st(db_, "PRAGMA table_info(port_forwards)");
+        while (st.step()) {
+            if (st.text(1) == "auto_start") has_port_forward_auto_start = true;
+            if (st.text(1) == "creator_fingerprint_hash") has_port_forward_creator = true;
+        }
+    }
+    if (!has_port_forward_auto_start) {
+        exec("ALTER TABLE port_forwards ADD COLUMN auto_start INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!has_port_forward_creator) {
+        exec("ALTER TABLE port_forwards ADD COLUMN creator_fingerprint_hash TEXT NOT NULL DEFAULT '';");
+    }
+    bool has_grant_fingerprint = false;
+    {
+        Statement st(db_, "PRAGMA table_info(mcp_grants)");
+        while (st.step()) {
+            if (st.text(1) == "fingerprint_hash") has_grant_fingerprint = true;
+        }
+    }
+    if (!has_grant_fingerprint) {
+        exec("ALTER TABLE mcp_grants ADD COLUMN fingerprint_hash TEXT NOT NULL DEFAULT '';");
+    }
+    {
+        bool has_ssh_mode = false;
+        Statement st(db_, "PRAGMA table_info(security_policies)");
+        while (st.step()) {
+            if (st.text(1) == "ssh_mode") has_ssh_mode = true;
+        }
+        if (!has_ssh_mode) {
+            exec("ALTER TABLE security_policies ADD COLUMN ssh_mode TEXT;");
+        }
     }
 }
 
@@ -447,4 +623,4 @@ void Transaction::commit() {
     active_ = false;
 }
 
-} // namespace km
+} // namespace keybox

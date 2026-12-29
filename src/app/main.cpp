@@ -1,6 +1,7 @@
 #include "core/crypto.h"
 #include "core/error.h"
 #include "core/service.h"
+#include "core/ssh_takeover.h"
 #include "gui.h"
 #include "server/api.h"
 
@@ -18,12 +19,12 @@
 
 namespace {
 
-km::ApiServer* g_server = nullptr;
+keybox::ApiServer* g_server = nullptr;
 
 #ifdef _WIN32
 void handle_signal(int) {
     if (g_server) g_server->stop();
-    km::terminate_gui();
+    keybox::terminate_gui();
 }
 #endif
 
@@ -43,11 +44,11 @@ bool parse_port_value(const std::string& raw, int& out) {
 }
 
 void print_usage() {
-    std::cout << "Keymaker — SSH 密钥管理工具\n\n"
-                 "用法: keymaker [选项]\n\n"
+    std::cout << "Keybox — SSH 密钥管理工具\n\n"
+                 "用法: keybox [选项]\n\n"
                  "选项:\n"
                  "  --port <N>            界面 / API 监听端口（默认 0，自动分配空闲端口）\n"
-                 "  --mcp-port <N>        MCP 固定监听端口（默认 17321，可用环境变量 KEYMAKER_MCP_PORT 覆盖；\n"
+                 "  --mcp-port <N>        MCP 固定监听端口（默认 17321，可用环境变量 KEYBOX_MCP_PORT 覆盖；\n"
                  "                        0 为自动分配空闲端口）\n"
                  "  --no-gui              不打开桌面窗口，仅启动本地服务（CTRL+C 退出）\n"
                  "  --data-dir <PATH>     数据目录（默认: 系统应用数据目录）\n"
@@ -56,7 +57,7 @@ void print_usage() {
                  "  --web-dir <PATH>      从磁盘加载前端资源（开发模式；默认使用内嵌资源）\n"
                  "  --kdf-iterations <N>  主密码 KDF 强度参数（历史 PBKDF2 迭代次数；默认 600000；\n"
                  "                        低于 10000 会降低新版 scrypt 强度，仅建议自动化测试使用）\n"
-                 "  --probe-interval <N>  定时探测主机存活的间隔秒数（默认 60，0 关闭）\n"
+                 "  --probe-interval <N>  定时探测主机存活的间隔秒数（默认 300，0 关闭）\n"
                  "  --version             显示版本\n"
                  "  --help                显示此帮助\n";
 }
@@ -64,12 +65,17 @@ void print_usage() {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 2) {
+        const std::string mode = argv[1];
+        if (mode == "--ssh-shim") return keybox::sshtakeover::run_shim_mode(argc, argv);
+        if (mode == "--ssh-askpass") return keybox::sshtakeover::run_askpass_mode(argc, argv);
+    }
     int port = 0;
-    int mcp_port = km::kDefaultMcpPort;
-    if (const char* env_mcp = std::getenv("KEYMAKER_MCP_PORT")) {
+    int mcp_port = keybox::kDefaultMcpPort;
+    if (const char* env_mcp = std::getenv("KEYBOX_MCP_PORT")) {
         const std::string raw = env_mcp;
         if (!raw.empty() && !parse_port_value(raw, mcp_port)) {
-            std::cerr << "环境变量 KEYMAKER_MCP_PORT 无效（需为 0 到 65535 的整数）\n";
+            std::cerr << "环境变量 KEYBOX_MCP_PORT 无效（需为 0 到 65535 的整数）\n";
             return 2;
         }
     }
@@ -79,7 +85,7 @@ int main(int argc, char** argv) {
     std::string kube_dir;
     std::string web_dir;
     uint32_t kdf_iterations = 600000;
-    uint32_t probe_interval_seconds = 60;
+    uint32_t probe_interval_seconds = 300;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -94,7 +100,7 @@ int main(int argc, char** argv) {
             print_usage();
             return 0;
         } else if (arg == "--version") {
-            std::cout << "keymaker 1.0.0\n";
+            std::cout << "keybox 1.0.0\n";
             return 0;
         } else if (arg == "--no-gui" || arg == "--headless") {
             no_gui = true;
@@ -154,18 +160,18 @@ int main(int argc, char** argv) {
 #endif
 
     try {
-        km::ServiceOptions options;
+        keybox::ServiceOptions options;
         options.data_dir = data_dir;
         options.ssh_dir = ssh_dir;
         options.kube_dir = kube_dir;
         options.kdf_iterations = kdf_iterations;
         options.host_probe_interval_ms = probe_interval_seconds * 1000u;
 
-        km::Service service(options);
+        keybox::Service service(options);
         service.start_sweeper();
 
-        const std::string token = km::crypto::random_hex(24);
-        km::ApiServer server(service, token, web_dir);
+        const std::string token = keybox::crypto::random_hex(24);
+        keybox::ApiServer server(service, token, web_dir);
         const int bound_port = server.bind("127.0.0.1", port, mcp_port);
         const int bound_mcp_port = server.mcp_port();
         const std::string url = "http://127.0.0.1:" + std::to_string(bound_port) + "/?token=" + token;
@@ -181,7 +187,7 @@ int main(int argc, char** argv) {
             int sig = 0;
             if (sigwait(&sigset, &sig) == 0) {
                 if (g_server) g_server->stop();
-                km::terminate_gui();
+                keybox::terminate_gui();
             }
         });
         auto shutdown_signals = [&signal_thread]() {
@@ -190,20 +196,20 @@ int main(int argc, char** argv) {
         };
 #endif
 
-        std::cout << "KEYMAKER_URL=" << url << "\n"
-                  << "KEYMAKER_MCP_URL=" << mcp_url << "\n"
-                  << "Keymaker 已启动\n"
+        std::cout << "KEYBOX_URL=" << url << "\n"
+                  << "KEYBOX_MCP_URL=" << mcp_url << "\n"
+                  << "Keybox 已启动\n"
                   << "  界面地址: http://127.0.0.1:" << bound_port << "/\n"
                   << "  MCP 端点: " << mcp_url << "\n"
                   << "  数据目录: " << service.data_dir() << "\n"
                   << "  SSH 目录: " << service.ssh_dir() << std::endl;
 
-#ifdef KEYMAKER_HAS_GUI
-        const char* env_no_gui = std::getenv("KEYMAKER_NO_GUI");
+#ifdef KEYBOX_HAS_GUI
+        const char* env_no_gui = std::getenv("KEYBOX_NO_GUI");
         const bool use_gui = !no_gui && !(env_no_gui && std::string(env_no_gui) == "1");
         if (use_gui) {
             std::thread server_thread([&] { server.listen_after_bind(); });
-            int rc = km::run_gui(url, "Keymaker · SSH 密钥管理", 1280, 840);
+            int rc = keybox::run_gui(url, "Keybox · SSH 密钥管理", 1280, 840);
             server.stop();
             if (server_thread.joinable()) server_thread.join();
             service.stop_sweeper();
@@ -223,7 +229,7 @@ int main(int argc, char** argv) {
         shutdown_signals();
         return rc;
 #endif
-    } catch (const km::Error& e) {
+    } catch (const keybox::Error& e) {
         std::cerr << "启动失败: " << e.what() << "\n";
         return 1;
     } catch (const std::exception& e) {

@@ -12,7 +12,7 @@
 #include <cstring>
 #include <vector>
 
-namespace km::crypto {
+namespace keybox::crypto {
 namespace {
 
 std::string b64_encode_impl(const uint8_t* data, size_t len, bool pad) {
@@ -224,7 +224,7 @@ std::string unseal(std::string_view sealed, const Key256& key) {
 }
 
 std::string seal_deterministic(std::string_view plaintext, const Key256& key) {
-    std::string material = "keymaker-det-v1:";
+    std::string material = "keybox-det-v1:";
     material.append(plaintext.data(), plaintext.size());
     std::string digest = sha256(material);
     crypto::secure_zero(material);
@@ -321,4 +321,4 @@ std::string generate_passphrase(size_t length) {
     return out;
 }
 
-} // namespace km::crypto
+} // namespace keybox::crypto

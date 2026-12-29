@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// End-to-end HTTP API test for Keymaker.
-// Usage: node tests/e2e_api.mjs   (KEYMAKER_BIN overrides the binary path)
+// End-to-end HTTP API test for Keybox.
+// Usage: node tests/e2e_api.mjs   (KEYBOX_BIN overrides the binary path)
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -12,13 +12,18 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
-const binary = process.env.KEYMAKER_BIN || path.join(root, 'build', 'keymaker');
+const binary = process.env.KEYBOX_BIN || path.join(root, 'build', 'keybox');
+// Tests must not depend on the host machine's macOS system proxy; proxy coverage uses an explicit fake proxy.
+process.env.KEYBOX_SYSTEM_PROXY = '0';
+delete process.env.KEYBOX_PROXY_URL;
 if (!fs.existsSync(binary)) {
-  console.error(`Keymaker binary not found at ${binary}. Build the project first.`);
+  console.error(`Keybox binary not found at ${binary}. Build the project first.`);
   process.exit(2);
 }
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'keymaker-e2e-'));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'keybox-e2e-'));
+let e2eBase = '';
+let e2eToken = '';
 const dataDir = path.join(tmp, 'data');
 const sshDir = path.join(tmp, 'ssh');
 const kubeDir = path.join(tmp, 'kube');
@@ -104,12 +109,12 @@ function freePort() {
   });
 }
 
-async function startSshd(dir) {
+async function startSshd(dir, fixedPort = 0) {
   if (!HAS_SSH_KEYGEN || process.platform === 'win32' || !fs.existsSync('/usr/sbin/sshd')) return null;
   const username = process.env.USER || process.env.LOGNAME || os.userInfo().username;
   if (!username) return null;
   fs.mkdirSync(dir, { recursive: true });
-  const port = await freePort();
+  const port = fixedPort || (await freePort());
   const hostKey = path.join(dir, 'hostkey');
   const authorized = path.join(dir, 'authorized_keys');
   const config = path.join(dir, 'sshd_config');
@@ -151,6 +156,7 @@ async function startSshd(dir) {
   return {
     port,
     username,
+    hostKey,
     authorized,
     logPath,
     proc,
@@ -168,6 +174,8 @@ async function startSshd(dir) {
     },
   };
 }
+
+let pretrustSshdHost = async () => {};
 
 
 async function main() {
@@ -237,12 +245,12 @@ async function main() {
     ].join('\n'),
   );
   fs.chmodSync(fakeKubectl, 0o755);
-  spawnEnv.KEYMAKER_KUBECTL = fakeKubectl;
+  spawnEnv.KEYBOX_KUBECTL = fakeKubectl;
   if (process.platform === 'darwin') {
     const fakeOpen = path.join(fakeBin, 'open');
     fs.writeFileSync(fakeOpen, `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(fakeOpenRecord)}\nexit 0\n`);
     fs.chmodSync(fakeOpen, 0o755);
-    delete spawnEnv.KEYMAKER_TERMINAL_APP;
+    delete spawnEnv.KEYBOX_TERMINAL_APP;
   }
   proc = spawn(binary, ['--no-gui', '--port', '0', '--mcp-port', '0', '--probe-interval', '0', '--data-dir', dataDir, '--ssh-dir', sshDir, '--kube-dir', kubeDir, '--kdf-iterations', '1000'], {
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -253,8 +261,8 @@ async function main() {
     const timer = setTimeout(() => reject(new Error(`server did not start in time:\n${stdout}`)), 8000);
     proc.stdout.on('data', (d) => {
       stdout += d.toString();
-      const m = stdout.match(/^KEYMAKER_URL=(.+)$/m);
-      const mm = stdout.match(/^KEYMAKER_MCP_URL=(.+)$/m);
+      const m = stdout.match(/^KEYBOX_URL=(.+)$/m);
+      const mm = stdout.match(/^KEYBOX_MCP_URL=(.+)$/m);
       if (m && mm) {
         clearTimeout(timer);
         resolve({ url: m[1].trim(), mcpUrl: mm[1].trim() });
@@ -268,6 +276,8 @@ async function main() {
   const parsed = new URL(url);
   const base = parsed.origin;
   const token = parsed.searchParams.get('token');
+  e2eBase = base;
+  e2eToken = token;
   const mcpParsed = new URL(mcpUrl);
   const mcpBase = mcpParsed.origin;
 
@@ -275,7 +285,7 @@ async function main() {
     const res = await fetch(origin + pathname, {
       method,
       headers: {
-        ...(auth ? { 'X-Keymaker-Token': token } : {}),
+        ...(auth ? { 'X-Keybox-Token': token } : {}),
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         ...headers,
       },
@@ -291,12 +301,32 @@ async function main() {
     return { status: res.status, json, text, headers: res.headers };
   }
   const raw = (method, pathname, opts) => rawAt(base, method, pathname, opts);
+  const autoKeyFor = (fp) => `e2e-auto-approval-key-00000000-${fp}`;
+  const addClientProof = (obj, noAutoKey) => {
+    if (!obj || typeof obj !== 'object' || typeof obj.fingerprint !== 'string' || noAutoKey) return obj;
+    if (obj.auto_approval_key !== undefined) return obj;
+    return { ...obj, auto_approval_key: autoKeyFor(obj.fingerprint) };
+  };
   const mcpRaw = (method, pathname, opts) => {
-    if (pathname === '/mcp/auth/request' && method === 'POST' && opts?.body && typeof opts.body === 'object' && !('fingerprint' in opts.body)) {
-      const fp = `e2e-fp-${String(opts.body.client_name || 'default').replace(/[^A-Za-z0-9_-]/g, '')}-0001`;
-      return rawAt(mcpBase, method, pathname, { ...opts, body: { ...opts.body, fingerprint: fp } });
+    let next = opts;
+    if (pathname === '/mcp/auth/request' && method === 'POST' && opts?.body && typeof opts.body === 'object') {
+      let body = opts.body;
+      if (!('fingerprint' in body)) {
+        const fp = `e2e-fp-${String(body.client_name || 'default').replace(/[^A-Za-z0-9_-]/g, '')}-0001`;
+        body = { ...body, fingerprint: fp };
+      }
+      body = addClientProof(body, opts.noAutoKey);
+      next = { ...opts, body };
+    } else if (pathname === '/mcp' && method === 'POST' && opts?.body?.method === 'initialize' && opts.body.params) {
+      let params = opts.body.params;
+      if (params.authorization && typeof params.authorization === 'object') {
+        params = { ...params, authorization: addClientProof(params.authorization, opts.noAutoKey) };
+      } else {
+        params = addClientProof(params, opts.noAutoKey);
+      }
+      next = { ...opts, body: { ...opts.body, params } };
     }
-    return rawAt(mcpBase, method, pathname, opts);
+    return rawAt(mcpBase, method, pathname, next);
   };
   const api = (method, pathname, body) => raw(method, `/api${pathname}`, { body });
   const data = (res) => {
@@ -304,6 +334,35 @@ async function main() {
     return res.json.data;
   };
   const errCode = (res) => res.json?.error?.code;
+  const waitHostKeyRequest = async (predicate, timeoutMs = 8000, callFn = api) => {
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+      const res = await callFn('GET', '/ssh/host-key-requests');
+      const list = res.json?.data?.requests || [];
+      const found = list.find(predicate);
+      if (found) return found;
+      await sleep(50);
+    }
+    return null;
+  };
+  pretrustSshdHost = async (fixture) => {
+    const existing = data(await api('GET', '/ssh/known-hosts')).known_hosts;
+    if (existing.some((e) => e.hostname === '127.0.0.1' && e.port === fixture.port)) return;
+    const tempHost = data(await api('POST', '/hosts', {
+      name: `__pretrust_${fixture.port}_${Date.now()}`, hostname: '127.0.0.1', port: fixture.port,
+      username: fixture.username, auth_type: 'password', password: 'Pretrust-Dummy-1!',
+    })).host;
+    try {
+      const sessionPromise = api('POST', '/ssh/sessions', { host_id: tempHost.id });
+      const req = await waitHostKeyRequest((r) => r.hostname === '127.0.0.1' && r.port === fixture.port && !r.mismatch);
+      if (req) {
+        await api('POST', `/ssh/host-key-requests/${req.id}/approve`, {});
+      }
+      await sessionPromise; // expected auth_failed after host key is trusted
+    } finally {
+      await api('DELETE', `/hosts/${tempHost.id}`).catch(() => {});
+    }
+  };
 
   // -------------------------------------------------------------------------
   step('static UI + token + host checks');
@@ -323,7 +382,7 @@ async function main() {
   eq(errCode(noToken), 'unauthorized', 'missing token error code');
   const badHost = await new Promise((resolve, reject) => {
     const req = http.request(
-      { host: '127.0.0.1', port: parsed.port, path: '/api/status', method: 'GET', headers: { Host: 'evil.example', 'X-Keymaker-Token': token } },
+      { host: '127.0.0.1', port: parsed.port, path: '/api/status', method: 'GET', headers: { Host: 'evil.example', 'X-Keybox-Token': token } },
       (res) => {
         res.resume();
         res.on('end', () => resolve({ status: res.statusCode }));
@@ -353,6 +412,105 @@ async function main() {
   eq(errCode(await api('GET', '/keys')), 'vault_locked', 'locked vault rejects /keys');
   eq((await api('POST', '/vault/unlock', { password: 'wrong-password' })).status, 401, 'wrong master -> 401');
   data(await api('POST', '/vault/unlock', { password: MASTER1 }));
+
+  const policyDefaults = data(await api('GET', '/security-policies'));
+  eq(policyDefaults.global.none, 'allow', 'default global no-risk policy allows read-only access');
+  eq(policyDefaults.global.low, 'approve', 'default global low-risk policy requires approval');
+  eq(policyDefaults.global.high, 'approve', 'default global high-risk policy requires approval');
+  eq(policyDefaults.ssh_global, 'approve', 'default global SSH takeover policy requires approval');
+  // Legacy MCP tests below assume all levels start in the manual approval flow.
+  data(await api('PUT', '/security-policies/global', { none: 'approve', low: 'approve', high: 'approve' }));
+
+  // -------------------------------------------------------------------------
+  step('account password vault');
+  {
+    const pvEmpty = data(await api('GET', '/passwords'));
+    eq(pvEmpty.entries.length, 0, 'password vault starts empty');
+    eq(data(await api('GET', '/password-groups')).groups.length, 0, 'password groups start empty');
+    eq(errCode(await api('POST', '/passwords', { name: 'missing-password' })), 'invalid_input', 'password vault requires password');
+    eq(errCode(await api('POST', '/passwords', { name: 'empty', password: '' })), 'invalid_input', 'password vault rejects empty password');
+    eq(errCode(await api('POST', '/passwords', { name: '   ', password: 'x' })), 'invalid_input', 'password vault rejects blank name');
+    eq(errCode(await api('POST', '/password-groups', { name: '   ' })), 'invalid_input', 'password group rejects blank name');
+    const gWork = data(await api('POST', '/password-groups', { name: '工作' })).group;
+    const gPersonal = data(await api('POST', '/password-groups', { name: '个人' })).group;
+    eq(errCode(await api('POST', '/password-groups', { name: '工作' })), 'group_exists', 'password group rejects duplicate name');
+    eq(data(await api('GET', '/password-groups')).groups.length, 2, 'password groups listed');
+
+    const pvSecret = 'E2E_PASSWORD_VAULT_SECRET_MARK!';
+    eq(errCode(await api('POST', '/passwords', { name: 'bad-group', password: 'x', group_id: 999999 })), 'not_found', 'password entry validates group');
+    eq(errCode(await api('POST', '/passwords', { name: 'bad-policy', password: 'x', auth_policy: 'always' })), 'invalid_input', 'password entry validates auth policy');
+    const pvCreated = data(await api('POST', '/passwords', {
+      name: '工作邮箱', account: 'alice@example.test', password: pvSecret, url: 'https://mail.example.test', group_id: gWork.id, notes: 'E2E_PASSWORD_VAULT_NOTE',
+    })).entry;
+    check(pvCreated.id > 0 && pvCreated.has_password === true, 'password entry created');
+    eq(pvCreated.auth_policy, 'deny', 'password entry auth policy defaults to deny');
+    eq(pvCreated.group_id, gWork.id, 'password entry stores group id');
+    eq(pvCreated.group?.name, '工作', 'password entry returns group metadata');
+    check(!('password' in pvCreated) && !JSON.stringify(pvCreated).includes(pvSecret), 'password entry API never returns plaintext password');
+    const pvList = data(await api('GET', '/passwords'));
+    eq(pvList.entries.length, 1, 'password entry listed in UI list even when denied');
+    eq(pvList.entries[0].auth_policy, 'deny', 'denied password entry keeps auth policy in UI list');
+    check(!JSON.stringify(pvList).includes(pvSecret), 'password list never returns plaintext password');
+    eq(data(await api('GET', `/passwords/${pvCreated.id}`)).entry.account, 'alice@example.test', 'password entry detail');
+    eq(errCode(await api('POST', `/passwords/${pvCreated.id}/reveal`, {})), 'reauth_required', 'password reveal requires secondary master-password confirmation');
+    eq(errCode(await api('POST', `/passwords/${pvCreated.id}/reveal`, { password: 'wrong-reveal-master' })), 'bad_password', 'password reveal rejects wrong master password');
+    const pvReveal = data(await api('POST', `/passwords/${pvCreated.id}/reveal`, { password: MASTER1 }));
+    eq(pvReveal.password, pvSecret, 'password reveal returns exact secret after re-auth');
+
+    const pvSecond = data(await api('POST', '/passwords', { name: '第二个账号', password: 'second-secret' })).entry;
+    check(pvSecond.group_id === null && pvSecond.group === null, 'password entry starts ungrouped');
+    const pvAssigned = data(await api('POST', `/password-groups/${gPersonal.id}/entries`, { entry_ids: [pvSecond.id, 999999] }));
+    eq(pvAssigned.assigned, 1, 'password group assignment moves entry');
+    eq(pvAssigned.skipped.length, 1, 'password group assignment skips missing entry');
+    eq(pvAssigned.group.entry_count, 1, 'password group counts moved entries');
+    eq(data(await api('GET', `/passwords/${pvSecond.id}`)).entry.group.name, '个人', 'password entry shows assigned group');
+    eq(errCode(await api('PATCH', `/password-groups/${gWork.id}`, { name: '个人' })), 'group_exists', 'password group rename rejects duplicate');
+    eq(data(await api('PATCH', `/password-groups/${gWork.id}`, { name: '办公' })).group.name, '办公', 'password group renamed');
+    eq(data(await api('GET', `/passwords/${pvCreated.id}`)).entry.group.name, '办公', 'renamed group reflected on entry');
+
+    if (DatabaseSync) {
+      const db = new DatabaseSync(path.join(dataDir, 'keybox.db'));
+      const row = db.prepare('SELECT name, account, password_enc, url, notes FROM password_entries WHERE id = ?').get(pvCreated.id);
+      const groupRow = db.prepare('SELECT name FROM password_groups WHERE id = ?').get(gWork.id);
+      db.close();
+      for (const [key, value] of Object.entries(row || {})) {
+        check(typeof value === 'string' && value.startsWith('v1:'), `password vault column ${key} encrypted at rest`);
+      }
+      const rawRow = JSON.stringify(row || {});
+      check(!rawRow.includes(pvSecret) && !rawRow.includes('alice@example.test') && !rawRow.includes('E2E_PASSWORD_VAULT_NOTE'), 'password vault ciphertext contains no plaintext markers');
+      check(typeof groupRow?.name === 'string' && groupRow.name.startsWith('v1:') && !groupRow.name.includes('办公'), 'password group name encrypted at rest');
+    }
+    const pvUpdated = data(await api('PATCH', `/passwords/${pvCreated.id}`, { account: 'alice+new@example.test', notes: 'updated' })).entry;
+    eq(pvUpdated.account, 'alice+new@example.test', 'password entry metadata updated');
+    eq(pvUpdated.group_id, gWork.id, 'metadata update preserves group');
+    eq(pvUpdated.auth_policy, 'deny', 'metadata update preserves auth policy');
+    eq(data(await api('PATCH', `/passwords/${pvCreated.id}`, { auth_policy: 'approve' })).entry.auth_policy, 'approve', 'password entry auth policy updates to approve');
+    const pvApproveList = data(await api('GET', '/passwords'));
+    eq(pvApproveList.entries.length, 2, 'password UI list continues to show all entries');
+    eq(pvApproveList.entries.find((e) => e.id === pvCreated.id).auth_policy, 'approve', 'approve entry policy reflected in UI list');
+    eq(data(await api('PATCH', `/passwords/${pvCreated.id}`, { auth_policy: 'allow' })).entry.auth_policy, 'allow', 'password entry auth policy updates to allow');
+    eq(data(await api('PATCH', `/passwords/${pvCreated.id}`, { auth_policy: 'deny' })).entry.auth_policy, 'deny', 'password entry auth policy updates to deny');
+    const pvDenyAgainList = data(await api('GET', '/passwords'));
+    eq(pvDenyAgainList.entries.length, 2, 'denied entries remain visible in UI list');
+    eq(pvDenyAgainList.entries.find((e) => e.id === pvCreated.id).auth_policy, 'deny', 'deny policy reflected in UI list');
+    check(!('password' in pvUpdated), 'password update response hides password');
+    eq(data(await api('POST', `/passwords/${pvCreated.id}/reveal`, { password: MASTER1 })).password, pvSecret, 'metadata update preserves password');
+    const pvSecret2 = 'E2E_PASSWORD_VAULT_NEW_SECRET!';
+    data(await api('PATCH', `/passwords/${pvCreated.id}`, { password: pvSecret2 }));
+    eq(data(await api('POST', `/passwords/${pvCreated.id}/reveal`, { password: MASTER1 })).password, pvSecret2, 'password update replaces secret');
+    const pvDelGroup = data(await api('DELETE', `/password-groups/${gPersonal.id}`));
+    eq(pvDelGroup.deleted, true, 'password group deleted');
+    eq(pvDelGroup.moved_entries, 1, 'deleting group moves entries to ungrouped');
+    eq(data(await api('GET', `/passwords/${pvSecond.id}`)).entry.group_id, null, 'entry ungrouped after group delete');
+    eq(data(await api('DELETE', `/passwords/${pvCreated.id}`)).deleted, true, 'password entry deleted');
+    eq(data(await api('DELETE', `/passwords/${pvSecond.id}`)).deleted, true, 'second password entry deleted');
+    eq(data(await api('DELETE', `/password-groups/${gWork.id}`)).deleted, true, 'remaining password group deleted');
+    const pvEmptyAfterDelete = data(await api('GET', '/passwords'));
+    eq(pvEmptyAfterDelete.entries.length, 0, 'password vault empty after delete');
+    eq(data(await api('GET', '/password-groups')).groups.length, 0, 'password groups empty after delete');
+    eq((await api('GET', `/passwords/${pvCreated.id}`)).status, 404, 'deleted password entry 404');
+    eq((await api('POST', `/passwords/${pvCreated.id}/reveal`, { password: MASTER1 })).status, 404, 'reveal deleted password entry 404');
+  }
 
   // -------------------------------------------------------------------------
   step('create / export / passphrase');
@@ -429,7 +587,7 @@ async function main() {
     eq(sudoHost.has_sudo_password, true, 'host sudo password flag returned');
     check(!JSON.stringify(sudoHost).includes('E2E-Sudo-Pass-1'), 'host API never returns sudo password');
     if (DatabaseSync) {
-      const db = new DatabaseSync(path.join(dataDir, 'keymaker.db'));
+      const db = new DatabaseSync(path.join(dataDir, 'keybox.db'));
       const row = db.prepare('SELECT sudo_password_enc FROM hosts WHERE id = ?').get(sudoHost.id);
       db.close();
       check(String(row.sudo_password_enc).startsWith('v1:') && !String(row.sudo_password_enc).includes('E2E-Sudo-Pass-1'), 'sudo password stored encrypted in vault');
@@ -474,23 +632,19 @@ async function main() {
   data(await api('PATCH', `/hosts/${host2.id}`, { password: 'Db-Secret-10' }));
   eq(data(await api('POST', `/hosts/${host2.id}/reveal-password`)).password, 'Db-Secret-10', 'host password updated');
 
-  // TCP probe against a local fake SSH banner
-  const bannerServer = net.createServer((socket) => {
-    socket.write('SSH-2.0-KeymakerE2E\r\n');
-    socket.end();
-  });
-  await new Promise((resolve) => bannerServer.listen(0, '127.0.0.1', resolve));
-  const probePort = bannerServer.address().port;
-  const probeHost = data(await api('POST', '/hosts', { name: 'Fake SSH', hostname: '127.0.0.1', port: probePort, username: 'tester', auth_type: 'password', password: 'pw' })).host;
+  // ICMP ping probe: reachability only, no TCP/SSH connection or login.
+  const probeHost = data(await api('POST', '/hosts', { name: 'Ping Target', hostname: '127.0.0.1', port: 22, username: 'tester', auth_type: 'password', password: 'pw' })).host;
   const probe = data(await api('POST', `/hosts/${probeHost.id}/test`));
-  eq(probe.ok, true, 'TCP probe succeeds');
-  eq(probe.banner, 'SSH-2.0-KeymakerE2E', 'TCP probe reads SSH banner');
-  check(probe.latency_ms >= 0, 'TCP probe latency reported');
-  eq(probe.host.activity, 'active', 'successful probe marks host active');
-  eq(data(await api('GET', '/hosts')).hosts.find((h) => h.id === probeHost.id).activity, 'active', 'host list reports active');
+  eq(probe.ok, true, 'ping probe succeeds');
+  eq(probe.banner, '', 'ping probe stores no SSH banner');
+  eq(probe.address, '127.0.0.1', 'ping probe reports alive address');
+  check(probe.latency_ms >= 0, 'ping probe latency reported');
+  eq(probe.host.last_connected_at, null, 'ping probe does not record manual connection history');
+  eq(probe.host.activity, 'never', 'ping probe does not mark host active');
+  eq(data(await api('GET', '/hosts')).hosts.find((h) => h.id === probeHost.id).activity, 'never', 'host list keeps probe-only host inactive');
   if (DatabaseSync) {
     const setLast = (id, ts) => {
-      const db = new DatabaseSync(path.join(dataDir, 'keymaker.db'));
+      const db = new DatabaseSync(path.join(dataDir, 'keybox.db'));
       db.prepare('UPDATE hosts SET last_connected_at = ? WHERE id = ?').run(ts, id);
       db.close();
     };
@@ -498,31 +652,33 @@ async function main() {
     setLast(host1.id, nowSec - 40 * 86400);
     let hostsAct = data(await api('GET', '/hosts')).hosts;
     eq(hostsAct.find((h) => h.id === host1.id).activity, 'history', 'host idle for 40 days is history');
-    eq(hostsAct.find((h) => h.id === probeHost.id).activity, 'active', 'recently probed host stays active');
+    eq(hostsAct.find((h) => h.id === probeHost.id).activity, 'never', 'probed-only host stays never-connected');
     setLast(host1.id, nowSec - 5 * 86400);
     hostsAct = data(await api('GET', '/hosts')).hosts;
     eq(hostsAct.find((h) => h.id === host1.id).activity, 'active', 'host connected 5 days ago is active');
   } else {
     console.log('  (node:sqlite unavailable; skipping history activity checks)');
   }
-  await new Promise((resolve) => bannerServer.close(resolve));
 
   // Probe state persists, failed probes disable connecting, endpoint changes reset the probe state.
   eq(probe.host.probe.status, 'ok', 'successful probe persists ok status');
-  eq(probe.host.probe.banner, 'SSH-2.0-KeymakerE2E', 'probe banner persisted');
+  eq(probe.host.probe.banner, '', 'ping probe stores an empty banner');
   eq(typeof probe.host.probe.latency_ms, 'number', 'probe latency persisted');
-  const failedProbe = data(await api('POST', `/hosts/${probeHost.id}/test`));
-  eq(failedProbe.ok, false, 'second probe fails once test server is stopped');
+  const deadHost = data(await api('POST', '/hosts', { name: 'Ping Failure', hostname: 'probe-fail.invalid', port: 22, username: 'tester', auth_type: 'password', password: 'pw' })).host;
+  const failedProbe = data(await api('POST', `/hosts/${deadHost.id}/test`));
+  eq(failedProbe.ok, false, 'probe fails for an unreachable target');
+  eq(failedProbe.banner, '', 'failed ping probe has no banner');
   eq(failedProbe.host.probe.status, 'failed', 'failed probe persisted');
   check(failedProbe.host.probe.error.length > 0, 'failed probe stores error message');
   eq(failedProbe.host.probe.at != null, true, 'failed probe timestamp stored');
-  eq(failedProbe.host.activity, 'active', 'recent successful probe keeps host active even after a later failure');
-  eq(errCode(await api('POST', `/hosts/${probeHost.id}/connect`, { print_only: true })), 'host_unreachable', 'connect blocked after failed probe');
-  eq(errCode(await api('POST', `/hosts/${probeHost.id}/connect`, {})), 'host_unreachable', 'terminal launch blocked after failed probe');
-  const moved = data(await api('PATCH', `/hosts/${probeHost.id}`, { port: 22 })).host;
-  eq(moved.probe.status, 'unknown', 'changing port resets probe state');
+  eq(failedProbe.host.last_connected_at, null, 'failed ping probe does not record history');
+  eq(failedProbe.host.activity, 'never', 'failed ping probe leaves activity untouched');
+  eq(errCode(await api('POST', `/hosts/${deadHost.id}/connect`, { print_only: true })), 'host_unreachable', 'connect blocked after failed probe');
+  eq(errCode(await api('POST', `/hosts/${deadHost.id}/connect`, {})), 'host_unreachable', 'terminal launch blocked after failed probe');
+  const moved = data(await api('PATCH', `/hosts/${deadHost.id}`, { hostname: '127.0.0.1', port: 22 })).host;
+  eq(moved.probe.status, 'unknown', 'changing endpoint resets probe state');
   eq(moved.probe.at, null, 'probe timestamp cleared on endpoint change');
-  eq(data(await api('POST', `/hosts/${probeHost.id}/connect`, { print_only: true })).command, 'ssh -l tester 127.0.0.1', 'connect allowed again after reset');
+  eq(data(await api('POST', `/hosts/${deadHost.id}/connect`, { print_only: true })).command, 'ssh -l tester 127.0.0.1', 'connect allowed again after reset');
 
   // -------------------------------------------------------------------------
   step('host groups');
@@ -687,6 +843,145 @@ async function main() {
     eq(web.uses_jump, false, 'target no longer uses jump');
     const cwAfter = data(await api('POST', `/hosts/${host1.id}/connect`, { print_only: true }));
     check(!cwAfter.command.includes(' -J '), 'connect command has no -J after jump hosts removed');
+  }
+
+  // -------------------------------------------------------------------------
+  step('per-address jump host overrides');
+  {
+    const mkJump = async (name, hostname) => data(await api('POST', '/hosts', {
+      name, hostname, username: 'ops', auth_type: 'password', password: 'JumpPass-1!', is_jump: true,
+    })).host;
+    const jumpA = await mkJump('ip-jump-a', '10.71.0.101');
+    const jumpB = await mkJump('ip-jump-b', '10.71.0.102');
+    const directTarget = data(await api('POST', '/hosts', {
+      name: 'ip-direct-target', hostname: '10.71.0.110', username: 'u', auth_type: 'password', password: 'TargetPass-1!',
+    })).host;
+    const target = data(await api('POST', '/hosts', {
+      name: 'multi-ip-target', hostname: '10.71.0.1', username: 'deploy', auth_type: 'password', password: 'TargetPass-2!',
+      extra_ips: ['10.71.0.2', '10.71.0.3'], jump_host_id: jumpA.id,
+      address_jumps: { '10.71.0.2': jumpB.id, '10.71.0.3': null },
+    })).host;
+    eq(target.jump_host_id, jumpA.id, 'host default jump retained');
+    eq(target.address_jumps['10.71.0.2'], jumpB.id, 'extra IP override jump stored');
+    eq(target.address_jumps['10.71.0.3'], null, 'extra IP direct override stored');
+    const addrOf = (host, address) => (host.addresses || []).find((a) => a.address === address);
+    eq(addrOf(target, '10.71.0.1').jump_host_id, jumpA.id, 'primary address uses host default jump');
+    eq(addrOf(target, '10.71.0.1').jump_source, 'host', 'primary address jump source reported');
+    eq(addrOf(target, '10.71.0.2').jump_host_id, jumpB.id, 'extra IP address uses its override jump');
+    eq(addrOf(target, '10.71.0.2').jump_source, 'address', 'extra IP override source reported');
+    eq(addrOf(target, '10.71.0.3').jump_host_id, null, 'direct override address has no jump');
+    eq(addrOf(target, '10.71.0.3').jump_source, 'direct', 'direct override source reported');
+
+    const cPrimary = data(await api('POST', `/hosts/${target.id}/connect`, { print_only: true, address: '10.71.0.1' }));
+    eq(cPrimary.jump?.spec, 'ops@10.71.0.101', 'connect via primary uses host default jump');
+    const cOverride = data(await api('POST', `/hosts/${target.id}/connect`, { print_only: true, address: '10.71.0.2' }));
+    eq(cOverride.jump?.spec, 'ops@10.71.0.102', 'connect via overridden IP uses its jump host');
+    check(cOverride.command.includes(' -J ops@10.71.0.102 '), 'connect command for overridden IP contains its jump');
+    const cDirect = data(await api('POST', `/hosts/${target.id}/connect`, { print_only: true, address: '10.71.0.3' }));
+    eq(cDirect.jump, null, 'direct-override IP connects without jump');
+    check(!cDirect.command.includes(' -J '), 'connect command for direct IP has no -J');
+
+    eq(errCode(await api('PATCH', `/hosts/${target.id}`, { address_jumps: { '10.71.0.99': jumpB.id } })), 'invalid_input', 'address jump rejects unknown address');
+    eq(errCode(await api('PATCH', `/hosts/${target.id}`, { address_jumps: { '10.71.0.2': directTarget.id } })), 'invalid_jump', 'address jump rejects non-jump host');
+    eq(errCode(await api('PATCH', `/hosts/${target.id}`, { address_jumps: { '10.71.0.2': target.id } })), 'jump_cycle', 'address jump rejects self cycle');
+    eq(errCode(await api('PATCH', `/hosts/${target.id}`, { address_jumps: { '10.71.0.2': 0 } })), 'invalid_input', 'address jump rejects invalid id');
+    eq(data(await api('GET', `/hosts/${jumpB.id}`)).jump_dependent_count, 1, 'jump dependency count includes address override');
+    eq(errCode(await api('PATCH', `/hosts/${jumpB.id}`, { is_jump: false })), 'jump_in_use', 'jump role cannot be removed while referenced by an IP override');
+
+    // Deleting the overridden jump host removes the mapping and falls back to the host default jump.
+    data(await api('DELETE', `/hosts/${jumpB.id}`));
+    const fallback = data(await api('GET', `/hosts/${target.id}`));
+    eq(Object.prototype.hasOwnProperty.call(fallback.address_jumps, '10.71.0.2'), false, 'deleted jump host removes address mapping');
+    eq(addrOf(fallback, '10.71.0.2').jump_host_id, jumpA.id, 'address falls back to host default jump after deletion');
+    eq(addrOf(fallback, '10.71.0.3').jump_source, 'direct', 'direct override survives jump host deletion');
+
+    data(await api('DELETE', `/hosts/${target.id}`));
+    data(await api('DELETE', `/hosts/${directTarget.id}`));
+    data(await api('DELETE', `/hosts/${jumpA.id}`));
+  }
+
+  // -------------------------------------------------------------------------
+  step('custom proxy servers and per-IP connection methods');
+  {
+    const proxySecret = 'E2E_PROXY_SECRET_7788';
+    const proxyHttp = data(await api('POST', '/proxies', {
+      name: 'E2E 公司 HTTP', type: 'http', host: 'proxy.e2e.test', port: 8080, username: 'alice', password: proxySecret,
+    })).proxy;
+    check(proxyHttp.id > 0 && proxyHttp.has_password === true, 'HTTP proxy created with password');
+    check(!JSON.stringify(proxyHttp).includes(proxySecret) && !('password' in proxyHttp), 'proxy API never returns password');
+    const proxySocks = data(await api('POST', '/proxies', {
+      name: 'E2E 本地 SOCKS', type: 'socks4a', host: '127.0.0.1', port: 1081, username: 'uid',
+    })).proxy;
+    eq(proxySocks.type, 'socks4a', 'SOCKS4a proxy protocol stored');
+    eq(proxySocks.has_password, false, 'password optional on proxy');
+    eq(data(await api('GET', '/proxies')).proxies.length, 2, 'multiple proxies listed');
+    check(!JSON.stringify(data(await api('GET', '/proxies'))).includes(proxySecret), 'proxy list never leaks password');
+    eq(errCode(await api('POST', '/proxies', { name: 'e2e 公司 http', type: 'http', host: 'x', port: 1 })), 'proxy_exists', 'proxy names are unique case-insensitively');
+    eq(errCode(await api('POST', '/proxies', { name: 'bad', type: 'ftp', host: 'x', port: 1 })), 'invalid_input', 'proxy rejects unsupported protocol');
+    eq(errCode(await api('POST', '/proxies', { name: 'bad', type: 'http', host: 'x', port: 0 })), 'invalid_input', 'proxy rejects invalid port');
+    const proxySocksUpdated = data(await api('PATCH', `/proxies/${proxySocks.id}`, {
+      name: 'E2E 本地 SOCKS5', type: 'socks5', port: 1080, password: 'socks-e2e-secret',
+    })).proxy;
+    eq(proxySocksUpdated.type, 'socks5', 'proxy protocol updated');
+    eq(proxySocksUpdated.port, 1080, 'proxy port updated');
+    eq(proxySocksUpdated.has_password, true, 'proxy password updated');
+    eq(data(await api('PATCH', `/proxies/${proxySocks.id}`, { password: '' })).proxy.has_password, true, 'empty password keeps existing secret');
+
+    const jumpHost = data(await api('POST', '/hosts', {
+      name: 'proxy-e2e-jump', hostname: '10.72.0.9', username: 'ops', auth_type: 'password', password: 'JumpPass-1!', is_jump: true,
+    })).host;
+    const target = data(await api('POST', '/hosts', {
+      name: 'proxy-method-target', hostname: '10.72.0.1', username: 'u', auth_type: 'password', password: 'TargetPass-1!',
+      extra_ips: ['10.72.0.2', '10.72.0.3'], jump_host_id: jumpHost.id,
+      address_proxies: { '10.72.0.2': proxySocks.id, '10.72.0.3': proxyHttp.id },
+      address_ports: { '10.72.0.2': 2222, '10.72.0.3': 2200 },
+    })).host;
+    const addrOf = (h, address) => (h.addresses || []).find((a) => a.address === address);
+    eq(addrOf(target, '10.72.0.1').route_mode, 'jump', 'primary address keeps default jump route');
+    eq(addrOf(target, '10.72.0.2').route_mode, 'proxy', 'extra IP route mode proxy');
+    eq(addrOf(target, '10.72.0.2').proxy_id, proxySocks.id, 'extra IP uses SOCKS proxy override');
+    eq(addrOf(target, '10.72.0.3').proxy_id, proxyHttp.id, 'extra IP uses HTTP proxy override');
+    eq(target.address_proxies['10.72.0.2'], proxySocks.id, 'host JSON exposes address_proxies');
+    eq(target.address_ports['10.72.0.2'], 2222, 'host JSON exposes address_ports');
+    eq(addrOf(target, '10.72.0.1').port, 22, 'primary address uses host port');
+    eq(addrOf(target, '10.72.0.2').port, 2222, 'extra IP has its own port');
+    eq(addrOf(target, '10.72.0.3').port, 2200, 'third IP has its own port');
+
+    const cJump = data(await api('POST', `/hosts/${target.id}/connect`, { print_only: true, address: '10.72.0.1' }));
+    eq(cJump.jump?.chain?.[0]?.host_id, jumpHost.id, 'primary address connects through jump host');
+    const cSocks = data(await api('POST', `/hosts/${target.id}/connect`, { print_only: true, address: '10.72.0.2' }));
+    eq(cSocks.jump, null, 'proxy-wrapped IP does not use jump host');
+    eq(cSocks.proxy?.id, proxySocks.id, 'connect response reports selected proxy');
+    check(!cSocks.command.includes(' -J '), 'proxy-wrapped IP connect command has no -J');
+    check(cSocks.command.includes(' -p 2222 '), 'extra IP connect command uses its own port');
+    check(cSocks.command.includes('ProxyCommand') && cSocks.command.includes('127.0.0.1:1080'), 'SOCKS proxy command generated');
+    const cHttp = data(await api('POST', `/hosts/${target.id}/connect`, { print_only: true, address: '10.72.0.3' }));
+    eq(cHttp.proxy?.id, proxyHttp.id, 'HTTP proxy selected for third IP');
+    check(cHttp.command.includes(' -p 2200 '), 'third IP connect command uses its own port');
+    check(cHttp.command.includes('nc -X connect') && cHttp.command.includes('proxy.e2e.test:8080'), 'HTTP CONNECT proxy command generated');
+
+    eq(errCode(await api('POST', '/hosts', {
+      name: 'both-routes', hostname: '10.72.0.4', username: 'u', auth_type: 'password', password: 'x',
+      jump_host_id: jumpHost.id, proxy_id: proxyHttp.id,
+    })), 'invalid_input', 'host default cannot be both jump and proxy');
+    eq(errCode(await api('PATCH', `/hosts/${target.id}`, { jump_host_id: jumpHost.id, proxy_id: proxyHttp.id })), 'invalid_input', 'update rejects both default jump and proxy');
+    eq(errCode(await api('PATCH', `/hosts/${target.id}`, { address_proxies: { '10.72.0.2': 999999 } })), 'not_found', 'address proxy validates proxy id');
+    eq(errCode(await api('PATCH', `/hosts/${target.id}`, { address_proxies: { '10.99.0.1': proxyHttp.id } })), 'invalid_input', 'address proxy validates host address');
+    eq(errCode(await api('PATCH', `/hosts/${target.id}`, {
+      address_jumps: { '10.72.0.2': jumpHost.id }, address_proxies: { '10.72.0.2': proxyHttp.id },
+    })), 'invalid_input', 'same IP cannot select both jump and proxy');
+    eq(errCode(await api('PATCH', `/hosts/${target.id}`, { address_ports: { '10.72.0.2': 0 } })), 'invalid_input', 'address port rejects invalid port');
+    eq(errCode(await api('PATCH', `/hosts/${target.id}`, { address_ports: { '10.99.0.1': 22 } })), 'invalid_input', 'address port rejects foreign address');
+
+    data(await api('DELETE', `/proxies/${proxySocks.id}`));
+    const afterSocksDel = data(await api('GET', `/hosts/${target.id}`));
+    eq(Object.prototype.hasOwnProperty.call(afterSocksDel.address_proxies, '10.72.0.2'), false, 'deleting proxy clears IP proxy mapping');
+    eq(addrOf(afterSocksDel, '10.72.0.2').route_mode, 'jump', 'IP falls back to host default jump after proxy deletion');
+    data(await api('DELETE', `/proxies/${proxyHttp.id}`));
+    const afterHttpDel = data(await api('GET', `/hosts/${target.id}`));
+    eq(addrOf(afterHttpDel, '10.72.0.3').route_mode, 'jump', 'second IP also falls back after proxy deletion');
+    data(await api('DELETE', `/hosts/${target.id}`));
+    data(await api('DELETE', `/hosts/${jumpHost.id}`));
   }
 
   // -------------------------------------------------------------------------
@@ -934,7 +1229,7 @@ async function main() {
       const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       try {
         const res = await fetch(`${base}/api/ssh/sessions/${sessionId}/stream`, {
-          headers: { 'X-Keymaker-Token': token, Accept: 'text/event-stream' },
+          headers: { 'X-Keybox-Token': token, Accept: 'text/event-stream' },
           signal: ctrl.signal,
         });
         if (!res.ok) return { status: res.status, output: '', exit: null, error: await res.text() };
@@ -969,6 +1264,41 @@ async function main() {
       }
     }
 
+    const knownPath = path.join(sshDir, 'known_hosts');
+    const knownFileBefore = fs.existsSync(knownPath) ? fs.readFileSync(knownPath, 'utf8') : null;
+    const findKnownDbEntry = async (hostname = '127.0.0.1', port = sshdFixture.port) => {
+      const entries = data(await api('GET', '/ssh/known-hosts')).known_hosts;
+      return entries.find((e) => e.hostname === hostname && e.port === port) || null;
+    };
+    eq((await api('POST', '/ssh/known-hosts', { hostname: '127.0.0.1', port: sshdFixture.port, key_type: 'ssh-ed25519', key_blob: 'AAAA' })).status, 404, 'known_hosts modification API is not exposed');
+    eq((await api('DELETE', '/ssh/known-hosts/1')).status, 404, 'known_hosts delete API is not exposed');
+    eq((await api('POST', '/ssh/host-keys/trust', { approval_id: 'x', fingerprint: 'y' })).status, 404, 'direct host key trust API is not exposed');
+
+    // Unknown host key holds the connection and asks the user via the host-key confirmation queue.
+    const unknownPromise = api('POST', '/ssh/sessions', { host_id: sshHost.id, cols: 100, rows: 30 });
+    const hostKeyReq = await waitHostKeyRequest((r) => r.hostname === '127.0.0.1' && r.port === sshdFixture.port);
+    check(Boolean(hostKeyReq), 'unknown host key creates a confirmation request');
+    eq(hostKeyReq.mismatch, false, 'unknown host key request is not flagged as mismatch');
+    eq(hostKeyReq.key_type, 'ssh-ed25519', 'host key request reports key type');
+    check(/^SHA256:/.test(hostKeyReq.fingerprint || ''), 'host key request reports SHA256 fingerprint');
+    check(!(await findKnownDbEntry()), 'unknown host key is not trusted automatically in known_hosts database');
+    check(knownFileBefore === (fs.existsSync(knownPath) ? fs.readFileSync(knownPath, 'utf8') : null), 'unknown host key does not touch system known_hosts file');
+    data(await api('POST', `/ssh/host-key-requests/${hostKeyReq.id}/deny`, {}));
+    const deniedUnknown = await unknownPromise;
+    eq(deniedUnknown.status, 403, 'denying host key aborts the connection');
+    eq(errCode(deniedUnknown), 'host_key_denied', 'denied host key error code');
+    check(!(await findKnownDbEntry()), 'denied host key is not stored in known_hosts database');
+
+    const confirmedPromise = api('POST', '/ssh/sessions', { host_id: sshHost.id, cols: 100, rows: 30 });
+    const hostKeyReq2 = await waitHostKeyRequest((r) => r.hostname === '127.0.0.1' && r.port === sshdFixture.port);
+    check(Boolean(hostKeyReq2), 'second connection creates a fresh confirmation request');
+    data(await api('POST', `/ssh/host-key-requests/${hostKeyReq2.id}/approve`, {}));
+    const confirmedSess = data(await confirmedPromise);
+    eq(confirmedSess.status, 'connected', 'approving host key lets the connection continue transparently');
+    data(await api('DELETE', `/ssh/sessions/${confirmedSess.id}`));
+    const dbKnown = await findKnownDbEntry();
+    check(Boolean(dbKnown) && dbKnown.key_type === 'ssh-ed25519' && dbKnown.fingerprint === hostKeyReq2.fingerprint, 'approved host key is stored in Keybox known_hosts database');
+    check(knownFileBefore === (fs.existsSync(knownPath) ? fs.readFileSync(knownPath, 'utf8') : null), 'approving host key does not touch system known_hosts file');
     const sessA = data(await api('POST', '/ssh/sessions', { host_id: sshHost.id, cols: 100, rows: 30 }));
     const sessB = data(await api('POST', '/ssh/sessions', { host_id: sshHost.id }));
     check(/^s[0-9a-f]+$/.test(sessA.id), 'session id generated');
@@ -977,6 +1307,8 @@ async function main() {
     eq(sessA.host_id, sshHost.id, 'session reports host id');
     const sessionsList = data(await api('GET', '/ssh/sessions')).sessions;
     check(sessionsList.some((s) => s.id === sessA.id) && sessionsList.some((s) => s.id === sessB.id), 'session list includes both tabs');
+    const sshHostAfterConnect = data(await api('GET', '/hosts')).hosts.find((h) => h.id === sshHost.id);
+    check(Boolean(sshHostAfterConnect) && typeof sshHostAfterConnect.last_connected_at === 'number', 'built-in SSH connection records last_connected_at for terminal history');
 
     eq((await api('POST', `/ssh/sessions/${sessA.id}/resize`, { cols: 120, rows: 40 })).status, 200, 'resize accepted');
     eq(errCode(await api('POST', `/ssh/sessions/${sessA.id}/input`, { data: '!!!not-base64!!!' })), 'invalid_input', 'invalid base64 input rejected');
@@ -997,25 +1329,57 @@ async function main() {
     eq(infoA.status, 'closed', 'session closes after remote shell exits');
     eq(infoA.exit_code, 0, 'session records exit code');
 
-    // known_hosts TOFU
-    const knownPath = path.join(sshDir, 'known_hosts');
-    check(fs.existsSync(knownPath), 'known_hosts written on first connect');
-    const knownText = fs.readFileSync(knownPath, 'utf8');
-    const hostspec = `[127.0.0.1]:${sshdFixture.port}`;
-    check(knownText.includes(`${hostspec} ssh-ed25519 `), 'known_hosts contains the session host key');
-    check((fs.statSync(knownPath).mode & 0o022) === 0, 'known_hosts is not group/world writable');
-    eq(knownText.split(hostspec).length - 1, 1, 'known_hosts has exactly one entry for the host');
+    // Explicitly trusted known_hosts database entry (host key stored once).
+    const knownEntries = data(await api('GET', '/ssh/known-hosts')).known_hosts;
+    eq(knownEntries.filter((e) => e.hostname === '127.0.0.1' && e.port === sshdFixture.port).length, 1, 'known_hosts database has exactly one entry for the host');
 
-    // host key mismatch is rejected
-    const otherKey = path.join(tmp, 'other-hostkey');
-    sshKeygenGenerate(otherKey, ['-t', 'ed25519', '-N', '']);
-    const otherPub = fs.readFileSync(`${otherKey}.pub`, 'utf8').trim().split(/\s+/);
-    const originalKnown = knownText;
-    fs.writeFileSync(knownPath, `${hostspec} ${otherPub[0]} ${otherPub[1]}\n`, { mode: 0o600 });
-    const mismatch = await api('POST', '/ssh/sessions', { host_id: sshHost.id });
-    eq(mismatch.status, 409, 'host key mismatch returns 409');
-    eq(errCode(mismatch), 'host_key_mismatch', 'host key mismatch error code');
-    fs.writeFileSync(knownPath, originalKnown, { mode: 0o600 });
+    // Host key mismatch also asks the user; host-level ignore_known_hosts skips verification.
+    {
+      const oldFixture = sshdFixture;
+      const oldAuthorized = fs.readFileSync(oldFixture.authorized, 'utf8');
+      const oldFingerprint = (await findKnownDbEntry())?.fingerprint || '';
+      oldFixture.stop();
+      await sleep(250);
+      let rotated = null;
+      for (let i = 0; i < 10 && !rotated; i += 1) {
+        rotated = await startSshd(path.join(tmp, `sshd-rotated-${i}`), oldFixture.port);
+        if (!rotated) await sleep(150);
+      }
+      check(Boolean(rotated), 'rotated sshd started on the same port with a new host key');
+      if (rotated) {
+        fs.writeFileSync(rotated.authorized, oldAuthorized, { mode: 0o600 });
+        sshdFixture = rotated;
+        const mismatchPromise = api('POST', '/ssh/sessions', { host_id: sshHost.id });
+        const mismatchReq = await waitHostKeyRequest((r) => r.hostname === '127.0.0.1' && r.port === rotated.port && r.mismatch);
+        check(Boolean(mismatchReq), 'host key mismatch creates a confirmation request');
+        eq(mismatchReq?.stored_fingerprint, oldFingerprint, 'mismatch request includes stored fingerprint');
+        check(mismatchReq?.fingerprint && mismatchReq.fingerprint !== oldFingerprint, 'mismatch request includes new fingerprint');
+        data(await api('POST', `/ssh/host-key-requests/${mismatchReq.id}/approve`, {}));
+        const rotatedSess = data(await mismatchPromise);
+        eq(rotatedSess.status, 'connected', 'approving mismatch stores new key and continues connection transparently');
+        data(await api('DELETE', `/ssh/sessions/${rotatedSess.id}`));
+        const newKnown = await findKnownDbEntry();
+        eq(newKnown?.fingerprint, mismatchReq.fingerprint, 'approved mismatch replaces stored host key fingerprint');
+      }
+    }
+
+    const ignoredHost = data(await api('POST', '/hosts', {
+      name: 'sshd-ignored-known', hostname: 'localhost', port: sshdFixture.port, username: sshdFixture.username,
+      auth_type: 'key', key_id: sshKey.id, ignore_known_hosts: true,
+    })).host;
+    eq(ignoredHost.ignore_known_hosts, true, 'host stores ignore_known_hosts');
+    const ignoredSess = data(await api('POST', '/ssh/sessions', { host_id: ignoredHost.id }));
+    eq(ignoredSess.status, 'connected', 'ignore_known_hosts skips host key verification');
+    data(await api('DELETE', `/ssh/sessions/${ignoredSess.id}`));
+    const unignoredHost = data(await api('PATCH', `/hosts/${ignoredHost.id}`, { ignore_known_hosts: false })).host;
+    eq(unignoredHost.ignore_known_hosts, false, 'ignore_known_hosts can be disabled');
+    const unignoredPromise = api('POST', '/ssh/sessions', { host_id: ignoredHost.id });
+    const ignoredReq = await waitHostKeyRequest((r) => r.hostname === 'localhost' && r.port === sshdFixture.port);
+    check(Boolean(ignoredReq), 'unknown host key enforced after disabling ignore_known_hosts');
+    if (ignoredReq) data(await api('POST', `/ssh/host-key-requests/${ignoredReq.id}/deny`, {}));
+    eq(errCode(await unignoredPromise), 'host_key_denied', 'denied unknown host key after disabling ignore_known_hosts');
+    check(!(await findKnownDbEntry('localhost', sshdFixture.port)), 'denied localhost host key is not stored');
+    data(await api('DELETE', `/hosts/${ignoredHost.id}`));
 
     data(await api('DELETE', `/ssh/sessions/${sessA.id}`));
     data(await api('DELETE', `/ssh/sessions/${sessB.id}`));
@@ -1078,8 +1442,8 @@ async function main() {
     const uploadRes = await fetch(`${base}/api/ssh/uploads`, {
       method: 'POST',
       headers: {
-        'X-Keymaker-Token': token,
-        'X-Keymaker-Filename': encodeURIComponent('拖放 文件.txt'),
+        'X-Keybox-Token': token,
+        'X-Keybox-Filename': encodeURIComponent('拖放 文件.txt'),
         'Content-Type': 'application/octet-stream',
       },
       body: droppedText,
@@ -1126,7 +1490,7 @@ async function main() {
     eq(errCode(await api('POST', `/ssh/sessions/${sessT.id}/transfers/download`, { local_dir: dlDir, items: [{ remote_path: path.join(remoteRoot, 'missing.bin') }] })), 'remote_path_error', 'missing remote download path rejected');
     const travUpload = await fetch(`${base}/api/ssh/uploads`, {
       method: 'POST',
-      headers: { 'X-Keymaker-Token': token, 'X-Keymaker-Filename': 'trav.txt', 'Content-Type': 'application/octet-stream' },
+      headers: { 'X-Keybox-Token': token, 'X-Keybox-Filename': 'trav.txt', 'Content-Type': 'application/octet-stream' },
       body: 'x',
     });
     const travStaged = (await travUpload.json()).data;
@@ -1145,12 +1509,11 @@ async function main() {
     eq(errCode(await api('GET', `/ssh/sessions/${sessT.id}/files`)), 'session_not_found', 'files endpoint fails after session closed');
 
     // ---- guard rails ----
-    const closedPort = await freePort();
     const badHost = data(
       await api('POST', '/hosts', {
         name: 'unreachable-host',
-        hostname: '127.0.0.1',
-        port: closedPort,
+        hostname: 'probe-fail.invalid',
+        port: sshdFixture.port,
         username: sshdFixture.username,
         auth_type: 'key',
         key_id: sshKey.id,
@@ -1161,6 +1524,70 @@ async function main() {
     const unreachable = await api('POST', '/ssh/sessions', { host_id: badHost.id });
     eq(unreachable.status, 409, 'probe-failed host blocks built-in sessions');
     eq(errCode(unreachable), 'host_unreachable', 'probe-failed host error code');
+
+    // ---- multi-IP host: probe all addresses, auto-select one alive, require choice when several are alive ----
+    const multiOne = data(
+      await api('POST', '/hosts', {
+        name: 'multi-one-alive',
+        hostname: '127.0.0.1',
+        extra_ips: ['dead-address.invalid'],
+        port: sshdFixture.port,
+        username: sshdFixture.username,
+        auth_type: 'key',
+        key_id: sshKey.id,
+      }),
+    ).host;
+    eq(multiOne.extra_ips.length, 1, 'host stores extra IPs');
+    eq(multiOne.addresses.length, 2, 'host exposes each address with probe state');
+    const oneProbe = data(await api('POST', `/hosts/${multiOne.id}/test`, {}));
+    eq(oneProbe.ok, true, 'multi-IP probe succeeds when one address is alive');
+    eq(oneProbe.address, '127.0.0.1', 'probe reports the auto-selected alive address');
+    eq(oneProbe.host.probe.status, 'ok', 'aggregate probe status is ok when any address is alive');
+    check(oneProbe.host.addresses.some((a) => a.address === 'dead-address.invalid' && a.probe.status === 'failed'), 'dead address probe is persisted');
+    check(oneProbe.host.addresses.some((a) => a.address === '127.0.0.1' && a.probe.status === 'ok'), 'alive address probe is persisted');
+    const oneCmd = data(await api('POST', `/hosts/${multiOne.id}/connect`, { print_only: true })).command;
+    check(oneCmd.endsWith('127.0.0.1') && !oneCmd.includes('dead-address.invalid'), 'system ssh command uses the sole alive address');
+    const oneSess = data(await api('POST', '/ssh/sessions', { host_id: multiOne.id }));
+    eq(oneSess.hostname, '127.0.0.1', 'built-in SSH auto-connects to the sole alive address');
+    data(await api('DELETE', `/ssh/sessions/${oneSess.id}`));
+
+    const multiMany = data(
+      await api('POST', '/hosts', {
+        name: 'multi-many-alive',
+        hostname: '127.0.0.1',
+        extra_ips: ['localhost'],
+        port: sshdFixture.port,
+        username: sshdFixture.username,
+        auth_type: 'key',
+        key_id: sshKey.id,
+      }),
+    ).host;
+    const manyProbe = data(await api('POST', `/hosts/${multiMany.id}/test`, {}));
+    eq(manyProbe.ok, true, 'multi-IP probe succeeds when several addresses are alive');
+    eq(manyProbe.addresses.filter((a) => a.ok).length, 2, 'both alive addresses are reported');
+    eq(manyProbe.host.addresses.filter((a) => a.probe.status === 'ok').length, 2, 'both alive addresses are persisted');
+    const needChoice = await api('POST', '/ssh/sessions', { host_id: multiMany.id });
+    eq(needChoice.status, 409, 'built-in SSH requires address choice when several IPs are alive');
+    eq(errCode(needChoice), 'multiple_addresses_alive', 'multiple alive addresses error code');
+    const needChoiceCmd = await api('POST', `/hosts/${multiMany.id}/connect`, { print_only: true });
+    eq(errCode(needChoiceCmd), 'multiple_addresses_alive', 'system SSH also requires address choice when several IPs are alive');
+    const chosenPromise = api('POST', '/ssh/sessions', { host_id: multiMany.id, address: 'localhost' });
+    const chosenReq = await waitHostKeyRequest((r) => r.hostname === 'localhost' && r.port === sshdFixture.port);
+    check(Boolean(chosenReq), 'hostname alias has an independent host-key confirmation entry');
+    data(await api('POST', `/ssh/host-key-requests/${chosenReq.id}/approve`, {}));
+    const chosenSess = data(await chosenPromise);
+    eq(chosenSess.hostname, 'localhost', 'chosen address is used for the built-in SSH session');
+    data(await api('DELETE', `/ssh/sessions/${chosenSess.id}`));
+    const chosenCmd = data(await api('POST', `/hosts/${multiMany.id}/connect`, { print_only: true, address: '127.0.0.1' }));
+    check(chosenCmd.command.endsWith('127.0.0.1'), 'chosen address is used for the system SSH command');
+    eq(errCode(await api('POST', '/ssh/sessions', { host_id: multiMany.id, address: '10.9.9.9' })), 'host_address_not_found', 'address not belonging to host is rejected');
+    eq(errCode(await api('PATCH', `/hosts/${multiMany.id}`, { extra_ips: ['127.0.0.1'] })), 'invalid_input', 'duplicate/primary extra IP rejected');
+    eq(errCode(await api('POST', '/hosts', { name: 'bad-extra', hostname: '127.0.0.1', extra_ips: ['bad ip'], port: 22, username: 'u', auth_type: 'key', key_id: sshKey.id })), 'invalid_input', 'invalid extra IP rejected');
+    const clearedExtra = data(await api('PATCH', `/hosts/${multiMany.id}`, { extra_ips: [] })).host;
+    eq(clearedExtra.extra_ips.length, 0, 'extra IPs can be cleared');
+    eq(clearedExtra.addresses.length, 1, 'cleared extra IPs leave only primary address');
+    data(await api('DELETE', `/hosts/${multiMany.id}`));
+    data(await api('DELETE', `/hosts/${multiOne.id}`));
 
     const jumpHost = data(
       await api('POST', '/hosts', {
@@ -1191,6 +1618,47 @@ async function main() {
     check(runJump.output.includes('E2E_JUMP_CHAIN_OK'), 'jump-chain terminal command output streamed');
     check(runJump.exit && runJump.exit.code === 0, 'jump-chain session exits cleanly');
     data(await api('DELETE', `/ssh/sessions/${jumpSess.id}`));
+
+    // ---- global jump host + same-intranet proxy bypass settings ----
+    {
+      const initialNet = data(await api('GET', '/network/settings'));
+      eq(initialNet.global_jump_host_id, null, 'network settings start without global jump host');
+      eq(initialNet.skip_proxy_for_local_network, false, 'intranet proxy bypass off by default');
+      check(Array.isArray(initialNet.local_networks), 'network settings report local networks');
+      eq(errCode(await api('PUT', '/network/settings', { global_jump_host_id: sshHost.id })), 'invalid_jump', 'global jump host must have jump role');
+      eq((await api('PUT', '/network/settings', { global_jump_host_id: 999999 })).status, 404, 'unknown global jump host -> 404');
+      eq(errCode(await api('PUT', '/network/settings', { skip_proxy_for_local_network: 'yes' })), 'invalid_input', 'skip proxy flag must be boolean');
+      const globalTarget = data(await api('POST', '/hosts', {
+        name: 'global-jump-target', hostname: '127.0.0.1', port: sshdFixture.port,
+        username: sshdFixture.username, auth_type: 'key', key_id: sshKey.id,
+      })).host;
+      const setGlobal = data(await api('PUT', '/network/settings', { global_jump_host_id: jumpHost.id, skip_proxy_for_local_network: false }));
+      eq(setGlobal.global_jump_host_id, jumpHost.id, 'global jump host stored');
+      check(Boolean(setGlobal.global_jump_host) && setGlobal.global_jump_host.name === 'jump-role-e2e', 'global jump host summary returned');
+      const targetWithGlobal = data(await api('GET', '/hosts')).hosts.find((h) => h.id === globalTarget.id);
+      eq(targetWithGlobal.uses_global_jump, true, 'host without explicit jump uses global jump host');
+      check(targetWithGlobal.uses_jump && targetWithGlobal.jump_chain.length >= 1 && targetWithGlobal.jump_chain[0].host_id === jumpHost.id, 'global jump included in effective chain');
+      const globalCmd = data(await api('POST', `/hosts/${globalTarget.id}/connect`, { print_only: true })).command;
+      check(globalCmd.includes('-J ') && globalCmd.includes(`${sshdFixture.username}@127.0.0.1:${sshdFixture.port}`), 'system SSH command uses global jump host');
+      const globalSess = data(await api('POST', '/ssh/sessions', { host_id: globalTarget.id }));
+      eq(globalSess.status, 'connected', 'built-in SSH connects through global jump host');
+      data(await api('DELETE', `/ssh/sessions/${globalSess.id}`));
+      const skipSettings = data(await api('PUT', '/network/settings', { skip_proxy_for_local_network: true }));
+      eq(skipSettings.skip_proxy_for_local_network, true, 'intranet proxy bypass enabled');
+      const targetSkipped = data(await api('GET', '/hosts')).hosts.find((h) => h.id === globalTarget.id);
+      eq(targetSkipped.global_jump_skipped, true, 'same-intranet host skips global jump proxy');
+      eq(targetSkipped.uses_jump, false, 'same-intranet host effective chain is direct');
+      const skippedCmd = data(await api('POST', `/hosts/${globalTarget.id}/connect`, { print_only: true })).command;
+      check(skippedCmd.includes('ProxyCommand=none') && !skippedCmd.includes(' -J '), 'system SSH command skips configured proxy for same-intranet host');
+      const skippedSess = data(await api('POST', '/ssh/sessions', { host_id: globalTarget.id }));
+      eq(skippedSess.status, 'connected', 'built-in SSH connects directly for same-intranet host');
+      data(await api('DELETE', `/ssh/sessions/${skippedSess.id}`));
+      eq(errCode(await api('PATCH', `/hosts/${jumpHost.id}`, { is_jump: false })), 'jump_in_use', 'global jump host cannot lose jump role while configured');
+      const cleared = data(await api('PUT', '/network/settings', { global_jump_host_id: null, skip_proxy_for_local_network: false }));
+      eq(cleared.global_jump_host_id, null, 'global jump host can be cleared');
+      data(await api('DELETE', `/hosts/${globalTarget.id}`));
+      globalThis.__sawNetworkSettingsAudit = true;
+    }
 
     // Kubernetes (K8s) host kind.
     const kubeHost = data(
@@ -1333,7 +1801,7 @@ async function main() {
     eq(data(await api('GET', '/ssh/sessions')).sessions.length, 1, 'session active before lock');
     const lockStreamCtrl = new AbortController();
     const lockStreamRes = await fetch(`${base}/api/ssh/sessions/${lockSess.id}/stream`, {
-      headers: { 'X-Keymaker-Token': token, Accept: 'text/event-stream' },
+      headers: { 'X-Keybox-Token': token, Accept: 'text/event-stream' },
       signal: lockStreamCtrl.signal,
     });
     eq(lockStreamRes.status, 200, 'SSE stream opened before lock');
@@ -1382,6 +1850,15 @@ async function main() {
       eq(mcpInfo.endpoint, `${mcpBase}/mcp`, 'MCP endpoint URL uses dedicated port');
       eq(mcpInfo.auth_request_url, `${mcpBase}/mcp/auth/request`, 'MCP auth request URL');
       eq(mcpInfo.auth_status_url, `${mcpBase}/mcp/auth/status`, 'MCP auth status URL');
+      const agentList = data(await api('GET', '/mcp/agents'));
+      eq(agentList.endpoint, mcpInfo.endpoint, 'MCP agent injection list reports endpoint');
+      const agentIds = agentList.agents.map((a) => a.id);
+      for (const wanted of ['claude-code', 'claude-desktop', 'cursor', 'vscode', 'copilot', 'windsurf', 'gemini', 'codex', 'qoder']) {
+        check(agentIds.includes(wanted), `MCP agent list includes ${wanted}`);
+      }
+      check(agentList.agents.every((a) => typeof a.config_path === 'string' && typeof a.injectable === 'boolean'), 'MCP agent list metadata shape');
+      eq(errCode(await api('POST', '/mcp/agents/inject', { agent_id: 'no-such-agent' })), 'not_found', 'MCP agent inject rejects unknown agent');
+      eq(errCode(await api('POST', '/mcp/agents/inject', { all_detected: false })), 'invalid_input', 'MCP agent inject rejects all_detected=false');
       eq((await raw('POST', '/mcp', { auth: false, body: { jsonrpc: '2.0', id: 1, method: 'ping' } })).status, 404, 'MCP endpoint not exposed on UI/API port');
       eq((await mcpRaw('GET', '/', { auth: false })).status, 404, 'MCP listener does not serve static UI');
       eq(errCode(await mcpRaw('GET', '/api/status', { auth: false })), 'not_found', 'MCP listener does not expose UI API');
@@ -1399,19 +1876,39 @@ async function main() {
       });
       eq(mcpBadHost.status, 403, 'non-loopback Host header rejected on MCP port');
       check(mcpBadHost.body.includes('forbidden_host'), 'MCP host check error code');
+      const mcpCrossOrigin = await mcpRaw('POST', '/mcp/auth/request', {
+        auth: false,
+        headers: { Origin: 'https://attacker.example' },
+        body: { client_name: 'csrf-agent', commands: ['list_hosts'], duration_seconds: 600 },
+      });
+      eq(mcpCrossOrigin.status, 403, 'MCP rejects browser Origin requests');
+      eq(errCode(mcpCrossOrigin), 'forbidden_origin', 'MCP cross-origin error code');
+      const mcpFetchSite = await mcpRaw('POST', '/mcp/auth/request', {
+        auth: false,
+        headers: { 'Sec-Fetch-Site': 'cross-site' },
+        body: { client_name: 'csrf-agent', commands: ['list_hosts'], duration_seconds: 600 },
+      });
+      eq(mcpFetchSite.status, 403, 'MCP rejects cross-site fetch metadata');
+      const mcpPlain = await mcpRaw('POST', '/mcp/auth/request', {
+        auth: false,
+        headers: { 'Content-Type': 'text/plain' },
+        body: { client_name: 'plain-agent', commands: ['list_hosts'], duration_seconds: 600 },
+      });
+      eq(mcpPlain.status, 415, 'MCP requires JSON content type');
+      eq(errCode(mcpPlain), 'unsupported_media_type', 'MCP plain content type error code');
 
       // /api/mcp endpoints require the UI token; /mcp itself does not use the UI token.
       eq((await raw('GET', '/api/mcp/info', { auth: false })).status, 401, 'MCP management API requires UI token');
       const mcpPost = (body, headers = {}) => mcpRaw('POST', '/mcp', { auth: false, body, headers });
       const toolCall = (tok, name, args, headerMode = 'bearer') => {
-        const headers = headerMode === 'bearer' ? { Authorization: `Bearer ${tok}` } : headerMode === 'session' ? { 'Mcp-Session-Id': tok } : { 'X-Keymaker-Mcp-Token': tok };
+        const headers = headerMode === 'bearer' ? { Authorization: `Bearer ${tok}` } : headerMode === 'session' ? { 'Mcp-Session-Id': tok } : { 'X-Keybox-Mcp-Token': tok };
         return mcpPost({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name, arguments: args } }, headers);
       };
       const toolText = (res) => res.json?.result?.content?.[0]?.text ?? '';
 
       // Unauthenticated / invalid token behavior.
       eq((await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/list' })).status, 401, 'MCP tools/list without token -> 401');
-      eq((await mcpPost({ jsonrpc: '2.0', id: 1, method: 'initialize' }, { Authorization: 'Bearer kmcp_invalid' })).status, 401, 'MCP initialize with invalid token -> 401 (no popup)');
+      eq((await mcpPost({ jsonrpc: '2.0', id: 1, method: 'initialize' }, { Authorization: 'Bearer keybox_mcp_invalid' })).status, 401, 'MCP initialize with invalid token -> 401 (no popup)');
       eq(data(await api('GET', '/mcp/requests')).requests.length, 0, 'invalid token did not create pending request');
       const notifRes = await mcpPost({ jsonrpc: '2.0', method: 'notifications/initialized' });
       eq(notifRes.status, 202, 'MCP notification acknowledged with 202');
@@ -1443,6 +1940,10 @@ async function main() {
       eq(errCode(shortFp), 'invalid_input', 'MCP auth request rejects too-short fingerprint');
       const nullFp = await rawAt(mcpBase, 'POST', '/mcp/auth/request', { auth: false, body: { client_name: 'null-fp-agent', fingerprint: null, commands: ['list_hosts'], duration_seconds: 600 } });
       eq(errCode(nullFp), 'invalid_input', 'MCP auth request rejects null fingerprint');
+      const weakProofSecret = 'SHORT_PROOF_SECRET';
+      const weakProof = await rawAt(mcpBase, 'POST', '/mcp/auth/request', { auth: false, body: { client_name: 'weak-proof-agent', fingerprint: 'weak-proof-agent-fp', auto_approval_key: weakProofSecret, commands: ['list_hosts'], duration_seconds: 600 } });
+      eq(errCode(weakProof), 'invalid_input', 'MCP auth request rejects weak auto_approval_key');
+      check(!weakProof.text.includes(weakProofSecret), 'weak proof validation error never echoes auto_approval_key');
       eq(data(await api('GET', '/mcp/requests')).requests.length, 0, 'rejected auth requests create no popup entry');
 
       // Bootstrap auth request + popup approval via UI API.
@@ -1463,24 +1964,28 @@ async function main() {
       eq(boot.status, 'pending', 'MCP auth request starts pending');
       eq(boot.commands.length, 7, 'MCP auth request returns explicit command list');
       eq(boot.duration_seconds, 1200, 'MCP auth request carries requested duration');
-      eq(boot.commands[1].host_name, 'sshd-local', 'MCP auth request enriches ssh command with host name');
+      check(!('host_name' in boot.commands[1]), 'MCP auth response does not disclose host labels before approval');
+      check(!('config_name' in boot.commands[5]) && !('config_filename' in boot.commands[5]), 'MCP auth response does not disclose kubeconfig labels before approval');
       eq(boot.commands[5].config_id, mcpKube.id, 'MCP auth request resolves kubectl config');
       const pending1 = data(await api('GET', '/mcp/requests')).requests;
       const pendingBoot = pending1.find((r) => r.id === boot.request_id);
       check(Boolean(pendingBoot) && pendingBoot.client_name === 'e2e-agent' && pendingBoot.message === 'e2e please', 'pending MCP request visible to UI popup');
       eq(pendingBoot.commands.length, 7, 'pending request exposes command list to popup');
+      eq(pendingBoot.commands[1].host_name, 'sshd-local', 'UI pending request still shows host label');
+      eq(pendingBoot.commands[5].config_filename, 'mcp-e2e.yaml', 'UI pending request still shows kubeconfig filename');
       eq(pendingBoot.duration_seconds, 1200, 'pending request exposes requested duration to popup');
       check(pendingBoot.scopes.includes('ssh') && pendingBoot.scopes.includes('kubernetes'), 'pending request derives scopes from commands');
       const pollPending = data(await mcpRaw('GET', `/mcp/auth/status?request_id=${boot.request_id}&poll_secret=${boot.poll_secret}`, { auth: false }));
       eq(pollPending.status, 'pending', 'MCP status poll pending before approval');
       eq(pollPending.commands.length, 7, 'MCP status poll exposes command list');
+      check(!('host_name' in pollPending.commands[1]) && !('config_filename' in pollPending.commands[5]), 'MCP status poll hides host and kubeconfig labels');
       eq(pollPending.duration_seconds, 1200, 'MCP status poll exposes requested duration');
       eq((await mcpRaw('GET', `/mcp/auth/status?request_id=${boot.request_id}&poll_secret=bad`, { auth: false })).status, 404, 'MCP status poll rejects wrong secret');
       eq(errCode(await api('POST', `/mcp/requests/${boot.request_id}/approve`, { ttl_seconds: 10 })), 'invalid_input', 'MCP approve rejects too-short TTL');
       // Approve without overriding TTL -> requested duration applies.
       const approved = data(await api('POST', `/mcp/requests/${boot.request_id}/approve`, {}));
       const agentToken = approved.grant.token;
-      check(/^kmcp_[0-9a-f]+$/.test(agentToken), 'MCP token issued');
+      check(/^keybox_mcp_[0-9a-f]+$/.test(agentToken), 'MCP token issued');
       eq(approved.grant.scopes.length, 2, 'MCP grant carries both scopes');
       eq(approved.grant.commands.length, 7, 'MCP grant stores approved command list');
       eq(approved.grant.duration_seconds, 1200, 'MCP grant uses requested duration by default');
@@ -1493,6 +1998,17 @@ async function main() {
       const grants1 = data(await api('GET', '/mcp/grants')).grants;
       const listedGrant = grants1.find((g) => g.id === approved.grant.id && g.token === agentToken);
       check(Boolean(listedGrant) && listedGrant.commands.length === 7 && listedGrant.duration_seconds === 1200, 'grant listed for UI management with commands and duration');
+      const originalGrantExpires = approved.grant.expires_at;
+      const extendedGrant = data(await api('POST', `/mcp/grants/${approved.grant.id}/extend`, { extend_seconds: 3600 }));
+      eq(extendedGrant.extended, true, 'grant TTL extension succeeds');
+      eq(extendedGrant.grant.expires_at, originalGrantExpires + 3600, 'grant TTL extension adds to current expiry');
+      check(extendedGrant.grant.duration_seconds >= 4800, 'grant duration reflects extended validity');
+      const listedExtendedGrant = data(await api('GET', '/mcp/grants')).grants.find((g) => g.id === approved.grant.id);
+      eq(listedExtendedGrant.expires_at, extendedGrant.grant.expires_at, 'extended grant expiry is persisted and listed');
+      eq(errCode(await api('POST', `/mcp/grants/${approved.grant.id}/extend`, {})), 'invalid_input', 'grant extension requires extend_seconds');
+      eq(errCode(await api('POST', `/mcp/grants/${approved.grant.id}/extend`, { extend_seconds: 10 })), 'invalid_input', 'grant extension rejects too-short duration');
+      eq(errCode(await api('POST', `/mcp/grants/${approved.grant.id}/extend`, { extend_seconds: 604800 })), 'invalid_input', 'grant extension cannot exceed 7-day remaining cap');
+      eq((await api('POST', '/mcp/grants/g_missing/extend', { extend_seconds: 60 })).status, 404, 'grant extension missing id -> 404');
 
       // MCP initialize + tools/list + tools/call via bearer token.
       const initRes = await mcpPost(
@@ -1500,19 +2016,29 @@ async function main() {
         { Authorization: `Bearer ${agentToken}` },
       );
       eq(initRes.status, 200, 'MCP initialize with token -> 200');
-      eq(initRes.json.result.serverInfo.name, 'keymaker', 'MCP server info');
+      eq(initRes.json.result.serverInfo.name, 'keybox', 'MCP server info');
       eq(initRes.json.result.protocolVersion, '2025-03-26', 'MCP negotiated protocol version');
+      check(typeof initRes.json.result.instructions === 'string' && /^Keybox MCP:/.test(initRes.json.result.instructions) && !/[\u4e00-\u9fff]/.test(initRes.json.result.instructions), 'MCP initialize instructions are concise English');
       eq(initRes.headers.get('mcp-session-id'), agentToken, 'MCP session header carries token');
-      eq(initRes.headers.get('x-keymaker-mcp-token'), agentToken, 'MCP custom token header set');
-      const expiresHeader = Number(initRes.headers.get('x-keymaker-mcp-token-expires'));
+      eq(initRes.headers.get('x-keybox-mcp-token'), agentToken, 'MCP custom token header set');
+      const expiresHeader = Number(initRes.headers.get('x-keybox-mcp-token-expires'));
       check(expiresHeader > Math.floor(Date.now() / 1000) + 600, 'MCP token expiry header set');
       eq((await mcpPost({ jsonrpc: '2.0', method: 'notifications/initialized' }, { 'Mcp-Session-Id': agentToken })).status, 202, 'MCP initialized notification accepted via session header');
       const listRes = await mcpPost({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { Authorization: `Bearer ${agentToken}` });
       eq(listRes.status, 200, 'MCP tools/list -> 200');
       const toolNames = listRes.json.result.tools.map((t) => t.name).sort();
       eq(JSON.stringify(toolNames), JSON.stringify(['kubectl', 'list_hosts', 'list_kube_configs', 'ssh_exec']), 'MCP tools/list exposes scoped tools');
-      const pingRes = await mcpPost({ jsonrpc: '2.0', id: 3, method: 'ping' }, { 'X-Keymaker-Mcp-Token': agentToken });
-      eq(pingRes.status, 200, 'MCP ping accepted via X-Keymaker-Mcp-Token header');
+      const cjk = /[\u4e00-\u9fff]/;
+      check(listRes.json.result.tools.every((t) => typeof t.description === 'string' && !cjk.test(t.description)), 'MCP tool descriptions are English');
+      let schemaChinese = false;
+      for (const t of listRes.json.result.tools) {
+        for (const p of Object.values(t.inputSchema?.properties || {})) {
+          if (typeof p?.description === 'string' && cjk.test(p.description)) schemaChinese = true;
+        }
+      }
+      check(!schemaChinese, 'MCP tool parameter descriptions are English');
+      const pingRes = await mcpPost({ jsonrpc: '2.0', id: 3, method: 'ping' }, { 'X-Keybox-Mcp-Token': agentToken });
+      eq(pingRes.status, 200, 'MCP ping accepted via X-Keybox-Mcp-Token header');
       check(Boolean(pingRes.json.result), 'MCP ping returns result');
       eq((await mcpPost({ jsonrpc: '2.0', id: 4, method: 'no/such' }, { Authorization: `Bearer ${agentToken}` })).json.error.code, -32601, 'MCP unknown method -> -32601');
 
@@ -1694,6 +2220,71 @@ async function main() {
       eq(data(await api('DELETE', `/mcp/grants/${kap.grant.id}`)).revoked, true, 'MCP grant revoked via UI API');
       eq((await mcpPost({ jsonrpc: '2.0', id: 6, method: 'ping' }, { Authorization: `Bearer ${kubeToken}` })).status, 401, 'revoked MCP token rejected');
 
+      // MCP persistent port forwarding: exact whitelist, real relay, and auto-recovery after vault lock/unlock.
+      const pfTarget = net.createServer((sock) => {
+        sock.on('error', () => {});
+        sock.end('MCP_PF_TARGET_OK\n');
+      });
+      await new Promise((resolve, reject) => {
+        pfTarget.once('error', reject);
+        pfTarget.listen(0, '127.0.0.1', resolve);
+      });
+      const pfTargetPort = pfTarget.address().port;
+      const pfLocalPort = await freePort();
+      const pfReadBanner = (port, timeoutMs = 4000) =>
+        new Promise((resolve) => {
+          const sock = net.connect({ host: '127.0.0.1', port });
+          let out = '';
+          let done = false;
+          const finish = (val) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            sock.destroy();
+            resolve(val);
+          };
+          const timer = setTimeout(() => finish(''), timeoutMs);
+          sock.on('connect', () => {});
+          sock.on('data', (d) => { out += d.toString(); });
+          sock.on('end', () => finish(out));
+          sock.on('error', () => finish(''));
+        });
+      const pfCommand = {
+        tool: 'port_forward',
+        via_host_id: sshHost.id,
+        local_port: pfLocalPort,
+        remote_host: '127.0.0.1',
+        remote_port: pfTargetPort,
+        name: 'mcp-persistent-e2e',
+      };
+      const pfCreatorFp = 'pf-creator-fp-0001';
+      const pfReq = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'pf-agent', fingerprint: pfCreatorFp, commands: [pfCommand], duration_seconds: 600 } }));
+      eq(pfReq.commands.length, 1, 'port_forward auth request normalized');
+      eq(pfReq.commands[0].tool, 'port_forward', 'port_forward command tool');
+      eq(pfReq.commands[0].via_host_id, sshHost.id, 'port_forward command carries via host id');
+      check(!('via_host_name' in pfReq.commands[0]), 'agent-facing port_forward request hides host label');
+      eq(data(await api('GET', '/mcp/requests')).requests.find((r) => r.id === pfReq.request_id).commands[0].via_host_name, 'sshd-local', 'UI pending port_forward request keeps host label');
+      eq(pfReq.commands[0].auto_start, true, 'port_forward command is persistent');
+      eq(pfReq.scopes[0], 'ssh', 'port_forward derives ssh scope');
+      const pfApproved = data(await api('POST', `/mcp/requests/${pfReq.request_id}/approve`, { ttl_seconds: 600 }));
+      const pfToken = pfApproved.grant.token;
+      const pfTools = await mcpPost({ jsonrpc: '2.0', id: 70, method: 'tools/list' }, { Authorization: `Bearer ${pfToken}` });
+      check(pfTools.json.result.tools.some((t) => t.name === 'port_forward'), 'MCP tools/list exposes port_forward');
+      const pfBadCall = await toolCall(pfToken, 'port_forward', { ...pfCommand, local_port: pfLocalPort + 1 });
+      eq(pfBadCall.json.error?.code, -32004, 'unlisted port_forward mapping rejected');
+      const pfCall = await toolCall(pfToken, 'port_forward', pfCommand);
+      eq(pfCall.json.result.isError, false, 'MCP port_forward call succeeds');
+      const pfCallOut = JSON.parse(toolText(pfCall));
+      check(Boolean(pfCallOut.forward) && pfCallOut.forward.auto_start === true, 'MCP port_forward stores persistent rule');
+      eq(pfCallOut.forward.name, 'mcp-persistent-e2e', 'MCP port_forward uses requested name');
+      eq(pfCallOut.persistent, true, 'MCP port_forward reports persistent');
+      eq(pfCallOut.runtime.running, true, 'MCP port_forward starts local listener');
+      eq(pfCallOut.runtime.persistent, true, 'MCP port_forward runtime is persistent');
+      const pfRuleId = pfCallOut.forward.id;
+      check((await pfReadBanner(pfLocalPort)).includes('MCP_PF_TARGET_OK'), 'MCP persistent port forward relays real traffic');
+      const pfRuleListed = data(await api('GET', '/port-forwards')).forwards.find((f) => f.id === pfRuleId);
+      check(Boolean(pfRuleListed) && pfRuleListed.auto_start === true, 'persistent port forward listed for UI');
+
       // Vault lock revokes all remaining grants and blocks new bootstrap requests while locked.
       data(await api('POST', '/vault/lock'));
       eq((await mcpPost({ jsonrpc: '2.0', id: 7, method: 'ping' }, { Authorization: `Bearer ${agentToken}` })).status, 401, 'vault lock revokes all MCP tokens');
@@ -1706,11 +2297,61 @@ async function main() {
       eq(lockedInit.json.error?.code, -32003, 'locked vault initialize denial JSON-RPC code');
       check(!lockedInit.text.includes('锁定') && !lockedInit.text.toLowerCase().includes('locked'), 'locked vault initialize denial does not expose lock state');
       eq(data(await api('POST', '/vault/unlock', { password: 'e2e-master-pass-2' })).unlocked, true, 'vault unlocks after MCP lock test');
+      let pfRecovered = null;
+      for (let i = 0; i < 120 && !pfRecovered; i += 1) {
+        const cur = data(await api('GET', '/port-forwards')).forwards.find((f) => f.id === pfRuleId);
+        if (cur && cur.runtime.running) pfRecovered = cur;
+        else await sleep(100);
+      }
+      check(Boolean(pfRecovered), 'persistent port forward auto-restarts after vault lock/unlock');
+      check((await pfReadBanner(pfLocalPort)).includes('MCP_PF_TARGET_OK'), 'recovered persistent port forward relays traffic');
+
+      // MCP port_forward_delete: exact whitelist + creator fingerprint match only.
+      const pfOtherReq = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'other-pf-agent', fingerprint: 'other-pf-fp-0001', commands: [{ tool: 'port_forward_delete', id: pfRuleId }], duration_seconds: 600 } }));
+      eq(pfOtherReq.commands[0].tool, 'port_forward_delete', 'port_forward_delete auth request normalized');
+      eq(pfOtherReq.commands[0].id, pfRuleId, 'port_forward_delete command carries rule id');
+      eq(pfOtherReq.commands[0].via_host_id, sshHost.id, 'port_forward_delete resolves via host id');
+      check(!('via_host_name' in pfOtherReq.commands[0]), 'agent-facing port_forward_delete hides host label');
+      eq(pfOtherReq.commands[0].name, 'mcp-persistent-e2e', 'port_forward_delete carries mapping snapshot');
+      eq(pfOtherReq.scopes[0], 'ssh', 'port_forward_delete derives ssh scope');
+      const pfOtherApproved = data(await api('POST', `/mcp/requests/${pfOtherReq.request_id}/approve`, { ttl_seconds: 600 }));
+      const pfOtherToken = pfOtherApproved.grant.token;
+      const pfOtherTools = await mcpPost({ jsonrpc: '2.0', id: 71, method: 'tools/list' }, { Authorization: `Bearer ${pfOtherToken}` });
+      check(pfOtherTools.json.result.tools.some((t) => t.name === 'port_forward_delete'), 'MCP tools/list exposes port_forward_delete');
+      const pfNonCreatorDelete = await toolCall(pfOtherToken, 'port_forward_delete', { id: pfRuleId });
+      eq(pfNonCreatorDelete.json.result.isError, true, 'non-creator delete returns tool error');
+      check(toolText(pfNonCreatorDelete).includes('forbidden_creator'), 'non-creator delete reports forbidden_creator');
+      check(data(await api('GET', '/port-forwards')).forwards.some((f) => f.id === pfRuleId), 'non-creator delete leaves mapping intact');
+
+      // A rule created from the UI has no MCP creator fingerprint and cannot be deleted through MCP.
+      const pfUiPort = await freePort();
+      const pfUiRule = data(await api('POST', '/port-forwards', { name: 'ui-created-pf', via_host_id: sshHost.id, local_port: pfUiPort, remote_host: '127.0.0.1', remote_port: pfTargetPort, auto_start: false })).forward;
+      const pfUiDeleteReq = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'pf-agent', fingerprint: pfCreatorFp, commands: [{ tool: 'port_forward_delete', id: pfUiRule.id }], duration_seconds: 600 } }));
+      const pfUiApproved = data(await api('POST', `/mcp/requests/${pfUiDeleteReq.request_id}/approve`, { ttl_seconds: 600 }));
+      const pfUiDeleteCall = await toolCall(pfUiApproved.grant.token, 'port_forward_delete', { id: pfUiRule.id });
+      eq(pfUiDeleteCall.json.result.isError, true, 'UI-created mapping cannot be deleted via MCP');
+      check(toolText(pfUiDeleteCall).includes('forbidden_creator'), 'UI-created mapping delete reports forbidden_creator');
+      check(data(await api('GET', '/port-forwards')).forwards.some((f) => f.id === pfUiRule.id), 'UI-created mapping stays intact');
+
+      const pfDeleteReq = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'pf-agent', fingerprint: pfCreatorFp, commands: [{ tool: 'port_forward_delete', id: pfRuleId }], duration_seconds: 600 } }));
+      const pfDeleteApproved = data(await api('POST', `/mcp/requests/${pfDeleteReq.request_id}/approve`, { ttl_seconds: 600 }));
+      const pfDeleteToken = pfDeleteApproved.grant.token;
+      const pfDeleteWrong = await toolCall(pfDeleteToken, 'port_forward_delete', { id: pfUiRule.id });
+      eq(pfDeleteWrong.json.error?.code, -32004, 'unlisted port_forward_delete mapping rejected');
+      const pfDeleteCall = await toolCall(pfDeleteToken, 'port_forward_delete', { id: pfRuleId });
+      eq(pfDeleteCall.json.result.isError, false, 'creator port_forward_delete succeeds');
+      const pfDeleteOut = JSON.parse(toolText(pfDeleteCall));
+      eq(pfDeleteOut.deleted, true, 'port_forward_delete reports deleted');
+      eq(pfDeleteOut.forward?.id, pfRuleId, 'port_forward_delete returns deleted mapping summary');
+      check(!data(await api('GET', '/port-forwards')).forwards.some((f) => f.id === pfRuleId), 'creator delete removes mapping rule');
+      check(!(await pfReadBanner(pfLocalPort, 400)).includes('MCP_PF_TARGET_OK'), 'creator delete stops local tunnel listener');
+      data(await api('DELETE', `/port-forwards/${pfUiRule.id}`));
+      await new Promise((resolve) => pfTarget.close(resolve));
 
       // Audit: metadata only, never secrets or command text.
       const mcpAudit = data(await api('GET', '/audit?limit=300')).entries;
       const mcpActions = new Set(mcpAudit.map((e) => e.action));
-      for (const act of ['mcp.authorize', 'mcp.deny', 'mcp.revoke', 'mcp.ssh_exec', 'mcp.kubectl']) {
+      for (const act of ['mcp.authorize', 'mcp.deny', 'mcp.revoke', 'mcp.ssh_exec', 'mcp.kubectl', 'mcp.port_forward', 'mcp.port_forward_delete']) {
         check(mcpActions.has(act), `audit contains ${act}`);
       }
       let mcpLeaked = false;
@@ -1907,7 +2548,7 @@ async function main() {
       check(pTempPath.includes(`${path.sep}tmp${path.sep}connect${path.sep}kube-`) && fs.existsSync(pTempPath), 'pod terminal temp kubeconfig exists while session runs');
       // SSE stream from the pod PTY.
       const podStreamCtrl = new AbortController();
-      const podStreamRes = await fetch(`${base}/api/kube/pod-sessions/${pSess.id}/stream`, { headers: { 'X-Keymaker-Token': token }, signal: podStreamCtrl.signal });
+      const podStreamRes = await fetch(`${base}/api/kube/pod-sessions/${pSess.id}/stream`, { headers: { 'X-Keybox-Token': token }, signal: podStreamCtrl.signal });
       eq(podStreamRes.status, 200, 'pod terminal SSE stream opened');
       let podOutput = '';
       let podExit = null;
@@ -1965,6 +2606,190 @@ async function main() {
       fs.rmSync(kubectlInteractiveFlag, { force: true });
     }
 
+    // -----------------------------------------------------------------------
+    step('system proxy transport (SOCKS5)');
+    {
+      const proxyTargets = [];
+      const socksServer = net.createServer((client) => {
+        let buf = Buffer.alloc(0);
+        let stage = 'greeting';
+        let upstream = null;
+        const onData = (chunk) => {
+          buf = Buffer.concat([buf, chunk]);
+          for (;;) {
+            if (stage === 'greeting') {
+              if (buf.length < 2) return;
+              const n = buf[1];
+              if (buf.length < 2 + n) return;
+              buf = buf.subarray(2 + n);
+              client.write(Buffer.from([0x05, 0x00]));
+              stage = 'request';
+              continue;
+            }
+            if (stage !== 'request') return;
+            if (buf.length < 4) return;
+            const atyp = buf[3];
+            let need = 0;
+            let host = '';
+            if (atyp === 1) {
+              need = 4 + 2;
+              if (buf.length < 4 + need) return;
+              host = [...buf.subarray(4, 8)].join('.');
+            } else if (atyp === 3) {
+              const len = buf[4];
+              need = 1 + len + 2;
+              if (buf.length < 4 + need) return;
+              host = buf.subarray(5, 5 + len).toString('utf8');
+            } else if (atyp === 4) {
+              need = 16 + 2;
+              if (buf.length < 4 + need) return;
+              host = 'ipv6';
+            } else {
+              client.destroy();
+              return;
+            }
+            const port = buf.readUInt16BE(4 + need - 2);
+            const rest = buf.subarray(4 + need);
+            buf = rest;
+            stage = 'piped';
+            client.removeListener('data', onData);
+            proxyTargets.push({ host, port });
+            upstream = net.connect({ host: '127.0.0.1', port: sshdFixture.port });
+            upstream.once('connect', () => {
+              client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+              if (rest.length) upstream.write(rest);
+              client.pipe(upstream);
+              upstream.pipe(client);
+            });
+            upstream.on('error', () => client.destroy());
+            client.on('error', () => upstream && upstream.destroy());
+            return;
+          }
+        };
+        client.on('data', onData);
+        client.on('error', () => {});
+      });
+      await new Promise((resolve, reject) => {
+        socksServer.once('error', reject);
+        socksServer.listen(0, '127.0.0.1', resolve);
+      });
+      const socksPort = socksServer.address().port;
+      const proxyDir = path.join(tmp, 'proxy-test');
+      const child = spawn(binary, ['--no-gui', '--port', '0', '--mcp-port', '0', '--probe-interval', '0', '--data-dir', path.join(proxyDir, 'data'), '--ssh-dir', path.join(proxyDir, 'ssh'), '--kube-dir', path.join(proxyDir, 'kube'), '--kdf-iterations', '1000'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...spawnEnv, KEYBOX_SYSTEM_PROXY: '0', KEYBOX_PROXY_URL: `socks5://127.0.0.1:${socksPort}` },
+      });
+      let log = '';
+      child.stderr.on('data', (d) => process.stderr.write(d));
+      try {
+        const inst = await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`proxy child did not start:\n${log}`)), 8000);
+          child.stdout.on('data', (d) => {
+            log += d.toString();
+            const m = log.match(/^KEYBOX_URL=(.+)$/m);
+            const mm = log.match(/^KEYBOX_MCP_URL=(.+)$/m);
+            if (m && mm) {
+              clearTimeout(timer);
+              const u = new URL(m[1].trim());
+              resolve({ base: u.origin, token: u.searchParams.get('token') });
+            }
+          });
+          child.on('exit', (code) => { clearTimeout(timer); reject(new Error(`proxy child exited ${code}:\n${log}`)); });
+        });
+        const call = async (method, pathname, body) => {
+          const res = await fetch(inst.base + '/api' + pathname, {
+            method,
+            headers: { 'X-Keybox-Token': inst.token, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+            body: body !== undefined ? JSON.stringify(body) : undefined,
+          });
+          const json = await res.json().catch(() => null);
+          return { status: res.status, json };
+        };
+        data(await call('POST', '/vault/setup', { password: 'proxy-master-pass-1' }));
+        const netSettings = data(await call('GET', '/network/settings'));
+        eq(netSettings.use_system_proxy, true, 'use_system_proxy defaults to enabled');
+        eq(netSettings.system_proxy.detected, true, 'system proxy endpoint detected');
+        eq(netSettings.system_proxy.type, 'socks5', 'system proxy type is socks5');
+        const proxyKey = data(await call('POST', '/keys', { name: 'proxy-ssh-key', type: 'ed25519' })).key;
+        fs.appendFileSync(sshdFixture.authorized, proxyKey.public_key + '\n');
+        const proxiedHost = data(await call('POST', '/hosts', {
+          name: 'proxy-intranet',
+          hostname: 'company-intranet.invalid',
+          port: sshdFixture.port,
+          username: sshdFixture.username,
+          auth_type: 'key',
+          key_id: proxyKey.id,
+        })).host;
+        const proxiedProbe = data(await call('POST', `/hosts/${proxiedHost.id}/test`, {}));
+        eq(proxiedProbe.ok, true, 'probe succeeds through SOCKS5 proxy');
+        eq(proxiedProbe.via_proxy, true, 'probe result reports proxy usage');
+        eq(proxiedProbe.banner, '', 'proxy probe does not read SSH banner');
+        check(proxiedProbe.host.probe.via_proxy === true, 'host probe state records proxy usage');
+        check(proxyTargets.some((t) => t.host === 'company-intranet.invalid' && t.port === sshdFixture.port), 'SOCKS5 proxy received unresolved intranet hostname');
+        const proxiedPromise = call('POST', '/ssh/sessions', { host_id: proxiedHost.id, cols: 80, rows: 24 });
+        const proxiedReq = await waitHostKeyRequest(
+          (r) => r.hostname === 'company-intranet.invalid' && r.port === sshdFixture.port,
+          8000,
+          call,
+        );
+        check(Boolean(proxiedReq), 'proxied SSH still requires explicit host-key confirmation');
+        data(await call('POST', `/ssh/host-key-requests/${proxiedReq.id}/approve`, {}));
+        const proxiedSess = data(await proxiedPromise);
+        eq(proxiedSess.status, 'connected', 'built-in SSH login succeeds through system proxy');
+        data(await call('DELETE', `/ssh/sessions/${proxiedSess.id}`));
+        const beforeLocal = proxyTargets.length;
+        const localHost = data(await call('POST', '/hosts', {
+          name: 'proxy-local-direct',
+          hostname: '127.0.0.1',
+          port: 22,
+          username: 'tester',
+          auth_type: 'key',
+          key_id: proxyKey.id,
+        })).host;
+        const localProbe = data(await call('POST', `/hosts/${localHost.id}/test`, {}));
+        eq(localProbe.ok, true, 'loopback host still probes directly');
+        eq(localProbe.via_proxy, false, 'loopback host bypasses system proxy');
+        eq(proxyTargets.length, beforeLocal, 'loopback probe did not touch the proxy');
+        const toggled = data(await call('PUT', '/network/settings', { use_system_proxy: false }));
+        eq(toggled.use_system_proxy, false, 'use_system_proxy can be disabled');
+        eq(errCode(await call('PUT', '/network/settings', { use_system_proxy: 'no' })), 'invalid_input', 'use_system_proxy requires boolean');
+
+        // Saved explicit proxies still work when system proxy is disabled and can be selected per host or per IP.
+        const savedProxy = data(await call('POST', '/proxies', {
+          name: 'saved-socks-e2e', type: 'socks5', host: '127.0.0.1', port: socksPort, username: 'u', password: 'saved-proxy-secret',
+        })).proxy;
+        const explicitHost = data(await call('POST', '/hosts', {
+          name: 'proxy-explicit-saved', hostname: 'company-explicit.invalid', port: sshdFixture.port,
+          username: sshdFixture.username, auth_type: 'key', key_id: proxyKey.id, proxy_id: savedProxy.id,
+        })).host;
+        eq(explicitHost.proxy_id, savedProxy.id, 'host stores explicit proxy id');
+        const beforeExplicit = proxyTargets.length;
+        const explicitProbe = data(await call('POST', `/hosts/${explicitHost.id}/test`, {}));
+        eq(explicitProbe.ok, true, 'probe succeeds through saved proxy with system proxy off');
+        eq(explicitProbe.via_proxy, true, 'saved proxy probe reports proxy usage');
+        check(proxyTargets.length > beforeExplicit && proxyTargets.slice(beforeExplicit).some((t) => t.host === 'company-explicit.invalid'), 'saved proxy receives target hostname');
+
+        const perIpHost = data(await call('POST', '/hosts', {
+          name: 'proxy-explicit-per-ip', hostname: '127.0.0.1', port: sshdFixture.port,
+          username: sshdFixture.username, auth_type: 'key', key_id: proxyKey.id,
+          extra_ips: ['saved-per-ip.invalid'], address_proxies: { 'saved-per-ip.invalid': savedProxy.id },
+        })).host;
+        const perIpProbe = data(await call('POST', `/hosts/${perIpHost.id}/test`, {}));
+        eq(perIpProbe.ok, true, 'per-IP explicit proxy probe succeeds');
+        const perIpResult = (perIpProbe.addresses || []).find((a) => a.address === 'saved-per-ip.invalid');
+        eq(perIpResult?.via_proxy, true, 'per-IP explicit proxy result reports proxy usage');
+        check(proxyTargets.some((t) => t.host === 'saved-per-ip.invalid'), 'per-IP saved proxy receives target hostname');
+      } finally {
+        try { child.kill('SIGTERM'); } catch {}
+        await new Promise((resolve) => {
+          const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(); }, 3000);
+          child.once('exit', () => { clearTimeout(t); resolve(); });
+          if (child.exitCode !== null) { clearTimeout(t); resolve(); }
+        });
+        await new Promise((resolve) => socksServer.close(resolve));
+      }
+    }
+
     sshdFixture.stop();
     sshdFixture = null;
   }
@@ -1976,6 +2801,7 @@ async function main() {
     if (!macSshd) {
       console.log('  (sshd unavailable, skipping host MAC connect checks)');
     } else {
+      if (macSshd !== sshdFixture) await pretrustSshdHost(macSshd);
       // Dismiss any requests created while earlier SSH-client steps connected multiple local hosts.
       for (const req of data(await api('GET', '/hosts/merge-requests')).requests) {
         await api('POST', `/hosts/merge-requests/${req.id}/dismiss`, {});
@@ -2090,7 +2916,7 @@ async function main() {
 
     // Vault content is sealed, never plaintext.
     if (DatabaseSync) {
-      const db = new DatabaseSync(path.join(dataDir, 'keymaker.db'));
+      const db = new DatabaseSync(path.join(dataDir, 'keybox.db'));
       const row = db.prepare('SELECT content_enc FROM kube_configs WHERE id = ?').get(kcfg.id);
       db.close();
       check(String(row.content_enc).startsWith('v1:'), 'kubeconfig stored as sealed ciphertext');
@@ -2334,6 +3160,351 @@ async function main() {
   }
 
   // -------------------------------------------------------------------------
+  step('kubeconfig local authentication plugins are blocked');
+  {
+    fs.mkdirSync(kubeDir, { recursive: true });
+    const pluginMarker = path.join(tmp, 'kube-exec-plugin-ran');
+    const pluginConfig = {
+      apiVersion: 'v1', kind: 'Config', 'current-context': 'plugin-ctx',
+      clusters: [{ name: 'plugin-cluster', cluster: { server: 'https://127.0.0.1:9' } }],
+      contexts: [{ name: 'plugin-ctx', context: { cluster: 'plugin-cluster', user: 'plugin-user' } }],
+      users: [{ name: 'plugin-user', user: { exec: {
+        apiVersion: 'client.authentication.k8s.io/v1beta1', command: '/bin/sh', args: ['-c', `printf executed > ${pluginMarker}`],
+      } } }],
+    };
+    fs.writeFileSync(path.join(kubeDir, 'local-plugin.json'), JSON.stringify(pluginConfig));
+    const pluginEntry = data(await api('POST', '/kube/configs/import', { filenames: ['local-plugin.json'] })).imported[0];
+    const blocked = await api('GET', `/kube/configs/${pluginEntry.id}/pods`);
+    eq(blocked.status, 409, 'kubeconfig local auth plugin rejected before kubectl');
+    eq(errCode(blocked), 'kube_local_auth_forbidden', 'kubeconfig local auth plugin error code');
+    eq(fs.existsSync(pluginMarker), false, 'kubeconfig exec plugin did not run');
+    data(await api('DELETE', `/kube/configs/${pluginEntry.id}`));
+    fs.rmSync(path.join(kubeDir, 'local-plugin.json'), { force: true });
+  }
+
+  // -------------------------------------------------------------------------
+  step('three-layer MCP security policies');
+  {
+    const pg = data(await api('POST', '/host-groups', { name: 'Policy E2E Group' })).group;
+    const devA = data(await api('POST', '/hosts', {
+      name: 'Policy Device A', hostname: '10.240.0.1', username: 'u', auth_type: 'password', password: 'PolicyPass-1!', group_id: pg.id,
+    })).host;
+    const devB = data(await api('POST', '/hosts', {
+      name: 'Policy Device B', hostname: '10.240.0.2', username: 'u', auth_type: 'password', password: 'PolicyPass-2!',
+    })).host;
+
+    eq(errCode(await api('PUT', '/security-policies/global', { none: 'bogus' })), 'invalid_input', 'global policy rejects invalid mode');
+    eq((await api('PUT', '/security-policies/groups/999999', { low: 'allow' })).status, 404, 'group policy rejects missing group');
+    eq((await api('PUT', '/security-policies/hosts/999999', { low: 'allow' })).status, 404, 'device policy rejects missing device');
+
+    let pol = data(await api('PUT', '/security-policies/global', { none: 'approve', low: 'deny', high: 'approve' }));
+    eq(pol.global.low, 'deny', 'global low-risk policy saved');
+    pol = data(await api('PUT', `/security-policies/groups/${pg.id}`, { low: 'allow' }));
+    eq(pol.groups.find((g) => g.id === pg.id).overrides.low, 'allow', 'group low-risk override saved');
+    eq(pol.groups.find((g) => g.id === pg.id).overrides.high, null, 'unspecified group level inherits');
+    pol = data(await api('PUT', `/security-policies/hosts/${devA.id}`, { high: 'deny' }));
+    const aState = pol.devices.find((d) => d.id === devA.id);
+    eq(aState.overrides.high, 'deny', 'device high-risk override saved');
+    eq(aState.effective.low, 'allow', 'device inherits group low-risk allow');
+    eq(aState.effective.none, 'approve', 'device inherits global no-risk approve');
+    eq(aState.effective.high, 'deny', 'device high-risk override beats global');
+    const bState = pol.devices.find((d) => d.id === devB.id);
+    eq(bState.effective.low, 'deny', 'ungrouped device inherits global low-risk deny');
+    eq(bState.effective.high, 'approve', 'ungrouped device inherits global high-risk approve');
+
+    eq(errCode(await api('PUT', '/security-policies/global', { ssh_mode: 'bogus' })), 'invalid_input', 'SSH policy rejects invalid mode');
+    eq(errCode(await api('PUT', '/security-policies/global', { ssh_mode: null })), 'invalid_input', 'global SSH policy cannot be cleared');
+    let sshPol = data(await api('PUT', '/security-policies/global', { ssh_mode: 'approve' }));
+    eq(sshPol.ssh_global, 'approve', 'global SSH policy saved');
+    sshPol = data(await api('PUT', `/security-policies/groups/${pg.id}`, { ssh_mode: 'allow' }));
+    let gSsh = sshPol.groups.find((g) => g.id === pg.id);
+    eq(gSsh.ssh_override, 'allow', 'group SSH override saved');
+    eq(gSsh.ssh_effective, 'allow', 'group SSH effective uses override');
+    sshPol = data(await api('PUT', `/security-policies/hosts/${devA.id}`, { ssh_mode: 'deny' }));
+    let aSsh = sshPol.devices.find((d) => d.id === devA.id);
+    eq(aSsh.ssh_override, 'deny', 'device SSH override saved');
+    eq(aSsh.ssh_effective, 'deny', 'device SSH override beats group');
+    eq(sshPol.devices.find((d) => d.id === devB.id).ssh_effective, 'approve', 'ungrouped device inherits global SSH policy');
+    sshPol = data(await api('PUT', `/security-policies/hosts/${devA.id}`, { ssh_mode: null }));
+    aSsh = sshPol.devices.find((d) => d.id === devA.id);
+    eq(aSsh.ssh_override, null, 'device SSH override cleared');
+    eq(aSsh.ssh_effective, 'allow', 'cleared device SSH override inherits group allow');
+    sshPol = data(await api('PUT', `/security-policies/groups/${pg.id}`, { ssh_mode: null }));
+    gSsh = sshPol.groups.find((g) => g.id === pg.id);
+    eq(gSsh.ssh_override, null, 'group SSH override cleared');
+    eq(gSsh.ssh_effective, 'approve', 'cleared group SSH override inherits global approve');
+    eq(sshPol.devices.find((d) => d.id === devA.id).ssh_effective, 'approve', 'clearing group SSH override restores global approve for device');
+
+    const policyFp = 'SECRET_POLICY_FP_0001';
+    const lowReqA = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: {
+      client_name: 'policy-agent', fingerprint: policyFp,
+      commands: [{ tool: 'ssh_exec', host_id: devA.id, command: 'rm -f /tmp/policy.tmp' }], duration_seconds: 300,
+    } }));
+    eq(lowReqA.risk.level, 'low', 'policy temp delete classified low risk');
+    eq(lowReqA.status, 'approved', 'group allow auto-approves low-risk command on device');
+    eq(lowReqA.auto_approved_by_policy, true, 'policy auto-approval flag set');
+    eq(lowReqA.auto_approval_risk_level, 'low', 'policy auto-approval risk level reported');
+    check(/^keybox_mcp_/.test(lowReqA.token || ''), 'policy auto-approval returns token');
+
+    const lowReqB = await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: {
+      client_name: 'policy-agent', fingerprint: policyFp,
+      commands: [{ tool: 'ssh_exec', host_id: devB.id, command: 'rm -f /tmp/policy.tmp' }], duration_seconds: 300,
+    } });
+    eq(lowReqB.status, 403, 'global low-risk deny blocks ungrouped device');
+    eq(errCode(lowReqB), 'policy_denied', 'policy deny error code');
+
+    const highReqA = await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: {
+      client_name: 'policy-agent', fingerprint: policyFp,
+      commands: [{ tool: 'ssh_exec', host_id: devA.id, command: 'systemctl restart nginx' }], duration_seconds: 300,
+    } });
+    eq(highReqA.status, 403, 'device high-risk deny overrides global allow');
+    eq(errCode(highReqA), 'policy_denied', 'device policy deny error code');
+
+    pol = data(await api('PUT', '/security-policies/global', { none: 'approve', low: 'deny', high: 'allow' }));
+    eq(pol.global.high, 'allow', 'global high-risk allow saved');
+    const highReqB = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: {
+      client_name: 'policy-agent', fingerprint: policyFp,
+      commands: [{ tool: 'ssh_exec', host_id: devB.id, command: 'systemctl restart nginx' }], duration_seconds: 300,
+    } }));
+    eq(highReqB.risk.level, 'high', 'policy high-risk command classified high');
+    eq(highReqB.status, 'approved', 'global high-risk allow auto-approves ungrouped device');
+    eq(highReqB.auto_approved_by_policy, true, 'high-risk policy auto-approval flag');
+    eq(highReqB.auto_approval_risk_level, 'high', 'high-risk policy auto-approval level');
+
+    pol = data(await api('PUT', `/security-policies/hosts/${devA.id}`, { high: null }));
+    eq(pol.devices.find((d) => d.id === devA.id).overrides.high, null, 'device override cleared');
+    const highReqA2 = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: {
+      client_name: 'policy-agent', fingerprint: policyFp,
+      commands: [{ tool: 'ssh_exec', host_id: devA.id, command: 'systemctl restart nginx' }], duration_seconds: 300,
+    } }));
+    eq(highReqA2.status, 'approved', 'cleared device override inherits global high-risk allow');
+    eq(highReqA2.auto_approved_by_policy, true, 'cleared device override auto-approved by inherited policy');
+
+    // Approval mode preserves the existing approval flow and requester auto-approval cycle.
+    data(await api('PUT', `/security-policies/groups/${pg.id}`, { low: null, none: null, high: null }));
+    data(await api('PUT', `/security-policies/hosts/${devA.id}`, { low: null, none: null, high: null }));
+    data(await api('PUT', '/security-policies/global', { none: 'approve', low: 'approve', high: 'approve' }));
+    const ruleFp = 'SECRET_POLICY_RULE_FP_0002';
+    const ruleCmd = { tool: 'ssh_exec', host_id: devA.id, command: 'systemctl restart nginx' };
+    const seed = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: {
+      client_name: 'policy-rule-agent', fingerprint: ruleFp, commands: [ruleCmd], duration_seconds: 600,
+    } }));
+    eq(seed.status, 'pending', 'approval policy keeps request pending without rule');
+    const approved = data(await api('POST', `/mcp/requests/${seed.request_id}/approve`, {
+      ttl_seconds: 600, auto_approve: true, auto_approve_seconds: 600, auto_approve_allow_low_risk: true, auto_approve_allow_high_risk: true,
+    }));
+    const autoRuleReq = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: {
+      client_name: 'policy-rule-agent', fingerprint: ruleFp, commands: [ruleCmd], duration_seconds: 300,
+    } }));
+    eq(autoRuleReq.status, 'approved', 'approval policy still allows same-requester auto-approval cycle');
+    eq(autoRuleReq.auto_rule_id, approved.auto_rule.id, 'approval-mode auto approval uses existing rule');
+    eq(autoRuleReq.auto_approval_risk_level, 'high', 'approval-mode auto approval reports high risk');
+
+    data(await api('PUT', '/security-policies/global', { none: 'approve', low: 'approve', high: 'deny' }));
+    const deniedOverride = await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: {
+      client_name: 'policy-rule-agent', fingerprint: ruleFp, commands: [ruleCmd], duration_seconds: 300,
+    } });
+    eq(deniedOverride.status, 403, 'deny policy overrides existing auto-approval rule');
+    eq(errCode(deniedOverride), 'policy_denied', 'deny overrides auto rule with policy_denied');
+
+    data(await api('DELETE', `/mcp/auto-rules/${approved.auto_rule.id}`));
+    for (const g of data(await api('GET', '/mcp/grants')).grants) {
+      if (g.client_name.startsWith('policy-')) data(await api('DELETE', `/mcp/grants/${g.id}`));
+    }
+    data(await api('PUT', '/security-policies/global', { none: 'approve', low: 'approve', high: 'approve' }));
+    data(await api('DELETE', `/hosts/${devA.id}`));
+    data(await api('DELETE', `/hosts/${devB.id}`));
+    data(await api('DELETE', `/host-groups/${pg.id}`));
+  }
+
+  // -------------------------------------------------------------------------
+  step('MCP list_hosts hides fully forbidden hosts');
+  {
+    const forbiddenHost = data(await api('POST', '/hosts', {
+      name: 'Forbidden Host E2E', hostname: '10.240.0.99', username: 'forbidden-u', auth_type: 'password', password: 'ForbiddenPass-1!',
+    })).host;
+    const visibleHost = data(await api('POST', '/hosts', {
+      name: 'Visible Host E2E', hostname: '10.240.0.98', username: 'visible-u', auth_type: 'password', password: 'VisiblePass-1!',
+    })).host;
+    data(await api('PUT', `/security-policies/hosts/${forbiddenHost.id}`, { none: 'deny', low: 'deny', high: 'deny' }));
+    const uiList = data(await api('GET', '/hosts'));
+    eq(uiList.hosts.some((h) => h.id === forbiddenHost.id), true, 'forbidden host remains visible in UI host list');
+    check(uiList.hosts.some((h) => h.id === visibleHost.id), 'visible host also listed in UI host list');
+
+    // MCP list_hosts must not expose the forbidden host, but keeps listing allowed hosts.
+    data(await api('PUT', '/security-policies/global', { none: 'allow', low: 'approve', high: 'approve' }));
+    const listFp = 'SECRET_HOST_LIST_FP_0001';
+    const listReq = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: {
+      client_name: 'host-list-agent', fingerprint: listFp, commands: [{ tool: 'list_hosts' }], duration_seconds: 300,
+    } }));
+    eq(listReq.status, 'approved', 'list_hosts policy allow auto-approves');
+    const listToken = listReq.token;
+    const listMcpHosts = async (rpcId) => {
+      const res = await mcpRaw('POST', '/mcp', { auth: false, headers: { Authorization: `Bearer ${listToken}` }, body: {
+        jsonrpc: '2.0', id: rpcId, method: 'tools/call', params: { name: 'list_hosts', arguments: {} },
+      } });
+      return JSON.parse(res.json?.result?.content?.[0]?.text || '{}');
+    };
+    const listedOut = await listMcpHosts(201);
+    eq((listedOut.hosts || []).some((h) => h.id === forbiddenHost.id), false, 'MCP list_hosts omits fully forbidden host');
+    eq((listedOut.hosts || []).some((h) => h.id === visibleHost.id), true, 'MCP list_hosts keeps allowed host');
+
+    // A single denied risk level does not fully forbid the host.
+    data(await api('PUT', `/security-policies/hosts/${forbiddenHost.id}`, { none: null, low: null, high: 'deny' }));
+    const partialOut = await listMcpHosts(202);
+    eq((partialOut.hosts || []).some((h) => h.id === forbiddenHost.id), true, 'partially denied host appears in MCP list_hosts');
+
+    for (const g of data(await api('GET', '/mcp/grants')).grants) {
+      if (g.client_name === 'host-list-agent') data(await api('DELETE', `/mcp/grants/${g.id}`));
+    }
+    data(await api('PUT', '/security-policies/global', { none: 'approve', low: 'approve', high: 'approve' }));
+    data(await api('DELETE', `/hosts/${forbiddenHost.id}`));
+    data(await api('DELETE', `/hosts/${visibleHost.id}`));
+  }
+
+  // -------------------------------------------------------------------------
+  step('MCP password vault retrieval (manual approval + ephemeral requester)');
+  {
+    const pwSecret = 'E2E_MCP_PASSWORD_SECRET_42!';
+    const pv = data(await api('POST', '/passwords', {
+      name: 'MCP 取密测试', account: 'mcp-agent@example.test', password: pwSecret, url: 'https://vault.e2e.test',
+    })).entry;
+    eq(pv.auth_policy, 'deny', 'password entry starts with MCP auth policy deny');
+    data(await api('PUT', '/security-policies/global', { none: 'allow', low: 'approve', high: 'allow' }));
+    const pwFp = 'SECRET_PASSWORD_E2E_FP_0001';
+    const pwClient = 'password-agent-e2e';
+    {
+      const defaultDenied = await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: {
+        client_name: pwClient, client_version: '1.0', fingerprint: 'SECRET_PASSWORD_E2E_DENY_FP',
+        auto_approval_key: autoKeyFor('SECRET_PASSWORD_E2E_DENY_FP'),
+        commands: [{ tool: 'get_password', id: pv.id }], duration_seconds: 600,
+      } });
+      eq(defaultDenied.status, 403, 'default deny policy rejects password retrieval');
+      eq(errCode(defaultDenied), 'policy_denied', 'default deny returns policy_denied');
+      const pvDenied = data(await api('GET', `/passwords/${pv.id}`)).entry;
+      eq(pvDenied.mcp_access.request_count, 1, 'password entry records denied default request');
+      const denyEvents = data(await api('GET', `/passwords/${pv.id}/access-events?limit=20`)).events;
+      check(denyEvents.some((e) => e.event === 'policy_denied'), 'password access event policy_denied recorded');
+      const nameDenied = await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: {
+        client_name: pwClient, client_version: '1.0', fingerprint: 'SECRET_PASSWORD_E2E_NAME_FP',
+        auto_approval_key: autoKeyFor('SECRET_PASSWORD_E2E_NAME_FP'),
+        commands: [{ tool: 'get_password', name: 'MCP 取密测试' }], duration_seconds: 600,
+      } });
+      eq(nameDenied.status, 400, 'denied password entry hidden from MCP name lookup');
+      eq(errCode(nameDenied), 'invalid_input', 'MCP password name lookup for denied entry is rejected');
+      check(!JSON.stringify(nameDenied).includes('MCP 取密测试'), 'MCP lookup rejection does not echo hidden entry name');
+    }
+    eq(data(await api('PATCH', `/passwords/${pv.id}`, { auth_policy: 'approve' })).entry.auth_policy, 'approve', 'password entry switched to approve policy');
+    let pwReq;
+    try {
+      pwReq = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: {
+        client_name: pwClient, client_version: '1.0', message: 'e2e audit password request', fingerprint: pwFp,
+        auto_approval_key: autoKeyFor(pwFp), commands: [{ tool: 'get_password', id: pv.id }], duration_seconds: 600,
+      } }));
+      eq(pwReq.status, 'pending', 'approve policy password retrieval stays pending even when global high=allow');
+      eq(pwReq.auto_approved, false, 'approve policy password retrieval is never auto-approved');
+      eq(pwReq.risk.level, 'high', 'password retrieval classified high risk');
+      check(pwReq.risk.reasons.some((r) => r.code === 'password_access'), 'password retrieval risk reason present');
+      check(!JSON.stringify(pwReq).includes(pwSecret), 'auth response never exposes password');
+      eq(errCode(await api('POST', `/mcp/requests/${pwReq.request_id}/approve`, { auto_approve: true, auto_approve_seconds: 600 })), 'invalid_input', 'password retrieval rejects auto approval rule');
+
+      const pwApproved = data(await api('POST', `/mcp/requests/${pwReq.request_id}/approve`, { ttl_seconds: 600 }));
+      eq(pwApproved.grant.client_name, '密码箱请求', 'password grant hides requester identity');
+      check(pwApproved.grant.scopes.includes('password'), 'password grant derives password scope');
+      const pwToken = pwApproved.grant.token;
+      check(/^keybox_mcp_/.test(pwToken), 'password retrieval manual approval issues token');
+      const listedGrants = data(await api('GET', '/mcp/grants')).grants;
+      const listedGrant = listedGrants.find((g) => g.id === pwApproved.grant.id);
+      check(Boolean(listedGrant), 'password grant listed');
+      if (listedGrant) {
+        eq(listedGrant.client_name, '密码箱请求', 'grant list hides password requester');
+        check(!JSON.stringify(listedGrant).includes(pwClient), 'grant list does not persist requester name');
+        check(!JSON.stringify(listedGrant).includes(pwFp), 'grant list does not expose requester fingerprint');
+      }
+
+      const toolsList = await mcpRaw('POST', '/mcp', { auth: false, headers: { Authorization: `Bearer ${pwToken}` }, body: {
+        jsonrpc: '2.0', id: 101, method: 'tools/list',
+      } });
+      check((toolsList.json?.result?.tools ?? []).some((t) => t.name === 'get_password'), 'password grant exposes get_password tool');
+
+      const getCall = await mcpRaw('POST', '/mcp', { auth: false, headers: { Authorization: `Bearer ${pwToken}` }, body: {
+        jsonrpc: '2.0', id: 102, method: 'tools/call', params: { name: 'get_password', arguments: { id: pv.id } },
+      } });
+      const getText = getCall.json?.result?.content?.[0]?.text || '';
+      const getOut = JSON.parse(getText);
+      eq(getOut.password, pwSecret, 'get_password returns the stored plaintext password once');
+      eq(getOut.ephemeral, true, 'get_password marks response ephemeral');
+      const reusedAfterGet = await mcpRaw('POST', '/mcp', { auth: false, headers: { Authorization: `Bearer ${pwToken}` }, body: {
+        jsonrpc: '2.0', id: 103, method: 'tools/call', params: { name: 'get_password', arguments: { id: pv.id } },
+      } });
+      eq(reusedAfterGet.status, 401, 'password grant is consumed immediately after one retrieval');
+
+      const pvAfter = data(await api('GET', `/passwords/${pv.id}`)).entry;
+      eq(pvAfter.mcp_access.request_count, 2, 'password entry records MCP request count');
+      eq(pvAfter.mcp_access.retrieved_count, 1, 'password entry records MCP retrieval count');
+      const events = data(await api('GET', `/passwords/${pv.id}/access-events?limit=20`)).events;
+      for (const eventName of ['requested', 'approved', 'retrieved']) {
+        check(events.some((e) => e.event === eventName), `password access event ${eventName} recorded`);
+      }
+
+      const reqLogs = data(await api('GET', '/audit/requests?limit=500')).entries;
+      const pwAuthLog = reqLogs.find((r) => r.source === 'mcp' && r.path === '/mcp/auth/request' &&
+        r.client === '密码箱请求' && (r.payload || '').includes('get_password'));
+      check(Boolean(pwAuthLog), 'request audit records password retrieval request');
+      if (pwAuthLog) {
+        eq(pwAuthLog.client, '密码箱请求', 'request audit uses non-identifying client label for password retrieval');
+        check(!(pwAuthLog.payload || '').includes(pwClient), 'request audit does not persist password requester name');
+        check(!(pwAuthLog.payload || '').includes(pwFp), 'request audit does not persist password requester fingerprint');
+        check(!(pwAuthLog.payload || '').includes(pwSecret), 'request audit never contains password secret');
+      }
+      const auditText = JSON.stringify(data(await api('GET', '/audit?limit=500')));
+      check(!auditText.includes(pwSecret), 'activity audit never contains password secret');
+
+      // Entry policy "allow" auto-approves while still keeping requester identity ephemeral.
+      eq(data(await api('PATCH', `/passwords/${pv.id}`, { auth_policy: 'allow' })).entry.auth_policy, 'allow', 'password entry switched to allow policy');
+      const allowFp = 'SECRET_PASSWORD_E2E_ALLOW_FP_0002';
+      const allowClient = 'password-allow-agent-e2e';
+      const allowReq = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: {
+        client_name: allowClient, client_version: '1.0', fingerprint: allowFp,
+        auto_approval_key: autoKeyFor(allowFp), commands: [{ tool: 'get_password', id: pv.id }], duration_seconds: 600,
+      } }));
+      eq(allowReq.status, 'approved', 'allow policy auto-approves password retrieval');
+      eq(allowReq.auto_approved, true, 'allow policy marks password request auto approved');
+      eq(allowReq.auto_approved_by_policy, true, 'allow policy marks auto_approved_by_policy');
+      eq(allowReq.client_name, '密码箱请求', 'allow policy response hides requester identity');
+      check(!JSON.stringify(allowReq).includes(allowClient), 'allow policy response does not expose requester name');
+      check(!JSON.stringify(allowReq).includes(allowFp), 'allow policy response does not expose requester fingerprint');
+      if (DatabaseSync) {
+        const db = new DatabaseSync(path.join(dataDir, 'keybox.db'));
+        const persisted = db.prepare("SELECT COUNT(*) AS n FROM mcp_grants WHERE commands_json LIKE '%get_password%'").get();
+        db.close();
+        eq(Number(persisted?.n ?? 0), 0, 'allow policy password grant is never persisted to mcp_grants');
+      }
+      const allowToken = allowReq.token;
+      const allowGet = await mcpRaw('POST', '/mcp', { auth: false, headers: { Authorization: `Bearer ${allowToken}` }, body: {
+        jsonrpc: '2.0', id: 104, method: 'tools/call', params: { name: 'get_password', arguments: { id: pv.id } },
+      } });
+      const allowOut = JSON.parse(allowGet.json?.result?.content?.[0]?.text || '{}');
+      eq(allowOut.password, pwSecret, 'allow policy get_password returns stored password');
+      const allowReuse = await mcpRaw('POST', '/mcp', { auth: false, headers: { Authorization: `Bearer ${allowToken}` }, body: {
+        jsonrpc: '2.0', id: 105, method: 'tools/call', params: { name: 'get_password', arguments: { id: pv.id } },
+      } });
+      eq(allowReuse.status, 401, 'allow policy password grant is consumed after one retrieval');
+      const pvAllowAfter = data(await api('GET', `/passwords/${pv.id}`)).entry;
+      eq(pvAllowAfter.mcp_access.request_count, 3, 'allow policy records MCP request count');
+      eq(pvAllowAfter.mcp_access.retrieved_count, 2, 'allow policy records MCP retrieval count');
+      const allReqLogs = data(await api('GET', '/audit/requests?limit=500')).entries;
+      check(!JSON.stringify(allReqLogs).includes(allowClient), 'request audit never persists allow-path requester name');
+      check(!JSON.stringify(allReqLogs).includes(allowFp), 'request audit never persists allow-path requester fingerprint');
+      const allAuditText = JSON.stringify(data(await api('GET', '/audit?limit=500')));
+      check(!allAuditText.includes(allowClient) && !allAuditText.includes(allowFp), 'activity audit never persists allow-path requester identity');
+    } finally {
+      data(await api('PUT', '/security-policies/global', { none: 'approve', low: 'approve', high: 'approve' }));
+      data(await api('DELETE', `/passwords/${pv.id}`));
+    }
+  }
+
+  // -------------------------------------------------------------------------
   step('MCP requester fingerprint auto authorization rules');
   {
     const autoClient = 'auto-e2e-agent';
@@ -2354,26 +3525,34 @@ async function main() {
     check(!('fingerprint' in approved.auto_rule) && !JSON.stringify(approved.auto_rule).includes('fingerprint'), 'auto rule JSON has no fingerprint field');
     const rules1 = data(await api('GET', '/mcp/auto-rules')).rules;
     check(rules1.some((r) => r.id === approved.auto_rule.id && r.client_name === autoClient), 'auto rule listed for UI management');
+    const originalRuleExpires = approved.auto_rule.expires_at;
+    const extendedRule = data(await api('POST', `/mcp/auto-rules/${approved.auto_rule.id}/extend`, { extend_seconds: 3600 }));
+    eq(extendedRule.extended, true, 'auto rule TTL extension succeeds');
+    eq(extendedRule.rule.expires_at, originalRuleExpires + 3600, 'auto rule TTL extension adds to current expiry');
+    const listedExtendedRule = data(await api('GET', '/mcp/auto-rules')).rules.find((r) => r.id === approved.auto_rule.id);
+    eq(listedExtendedRule.expires_at, extendedRule.rule.expires_at, 'extended auto rule expiry is persisted and listed');
+    eq(errCode(await api('POST', `/mcp/auto-rules/${approved.auto_rule.id}/extend`, { extend_seconds: 10 })), 'invalid_input', 'auto rule extension rejects too-short duration');
+    eq((await api('POST', '/mcp/auto-rules/arule_missing/extend', { extend_seconds: 60 })).status, 404, 'auto rule extension missing id -> 404');
     check(!JSON.stringify(rules1).includes(approved.grant.token), 'auto rule list never leaks tokens');
     check(!JSON.stringify(rules1).includes(autoFp), 'auto rule list never exposes fingerprint');
+    check(!JSON.stringify(rules1).includes('approval_key'), 'auto rule list never exposes approval key material');
+    const noProof = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, noAutoKey: true, body: { client_name: 'no-proof-agent', fingerprint: autoFp, commands: ['list_hosts'], duration_seconds: 300 } }));
+    eq(noProof.status, 'pending', 'matching fingerprint without client proof is not auto-approved');
+    eq(noProof.auto_approval_blocked_by_key, true, 'missing client proof block flagged');
+    check(!noProof.token, 'missing proof receives no automatic token');
+    eq(errCode(await api('POST', `/mcp/requests/${noProof.request_id}/approve`, { ttl_seconds: 300, auto_approve: true, auto_approve_seconds: 300 })), 'invalid_input', 'cannot enable auto rule for request without proof key');
+    data(await api('POST', `/mcp/requests/${noProof.request_id}/deny`, {}));
     const pendingAfterBoot = data(await api('GET', '/mcp/requests')).requests;
     check(!JSON.stringify(pendingAfterBoot).includes(autoFp), 'pending request list never exposes fingerprint');
 
-    // Same fingerprint is auto-approved immediately with the new command list.
+    // No-risk read-only requests are all auto-approved in the authorization cycle, even outside the seed command list.
     const auto2 = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: autoClient, client_version: '1.0', fingerprint: autoFp, commands: ['list_kube_configs'], duration_seconds: 300 } }));
-    eq(auto2.status, 'approved', 'same-fingerprint request auto-approved');
-    eq(auto2.auto_approved, true, 'auto-approved flag returned');
-    check(/^kmcp_/.test(auto2.token || ''), 'auto-approved request returns token directly');
-    eq(auto2.auto_rule_id, approved.auto_rule.id, 'auto-approved request references rule');
-    check(!JSON.stringify(auto2).includes(autoFp), 'auto-approved response never exposes fingerprint');
-    eq(data(await api('GET', '/mcp/requests')).requests.some((r) => r.client_name === autoClient), false, 'auto-approved request not queued for popup');
-    const autoPoll = data(await mcpRaw('GET', `/mcp/auth/status?request_id=${auto2.request_id}&poll_secret=${auto2.poll_secret}`, { auth: false }));
-    eq(autoPoll.status, 'approved', 'auto-approved request status poll approved');
-    eq(autoPoll.token, auto2.token, 'auto-approved status poll returns token');
-    check(!JSON.stringify(autoPoll).includes(autoFp), 'status poll never exposes fingerprint');
-    const autoTools = await mcpRaw('POST', '/mcp', { auth: false, body: { jsonrpc: '2.0', id: 12, method: 'tools/list' }, headers: { Authorization: `Bearer ${auto2.token}` } });
-    eq(JSON.stringify(autoTools.json.result.tools.map((t) => t.name)), JSON.stringify(['list_kube_configs']), 'auto-approved grant uses new command list');
-    check(!JSON.stringify(data(await api('GET', '/mcp/grants'))).includes(autoFp), 'grant list never exposes fingerprint');
+    eq(auto2.status, 'approved', 'no-risk read-only new command auto-approved within cycle');
+    eq(auto2.auto_approved, true, 'no-risk new command auto-approved flag');
+    eq(auto2.risk.level, 'none', 'no-risk request risk level none');
+    eq(auto2.auto_approval_risk_level, 'none', 'no-risk auto-approval risk level');
+    check(/^keybox_mcp_/.test(auto2.token || ''), 'no-risk read-only request receives token');
+    check(!JSON.stringify(auto2).includes(autoKeyFor(autoFp)), 'auto approval proof key is never echoed');
 
     // Same fingerprint with different client name/version is still auto-approved, but auto-grant TTL is capped at 24h.
     const sameFpRenamed = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'auto-e2e-renamed', client_version: '9.9', fingerprint: autoFp, commands: ['list_hosts'], duration_seconds: 7 * 86400 } }));
@@ -2397,7 +3576,7 @@ async function main() {
     // Unauthenticated initialize with the same fingerprint auto-approves immediately (no popup wait).
     const initAuto = await mcpRaw('POST', '/mcp', { auth: false, body: { jsonrpc: '2.0', id: 11, method: 'initialize', params: { protocolVersion: '2025-03-26', clientInfo: { name: 'auto-init-renamed', version: '2.0' }, commands: ['list_hosts'], duration_seconds: 600, fingerprint: autoFp } } });
     eq(initAuto.status, 200, 'auto-approved initialize returns 200 without popup');
-    check(/^kmcp_/.test(initAuto.headers.get('mcp-session-id') || ''), 'auto-approved initialize returns token header');
+    check(/^keybox_mcp_/.test(initAuto.headers.get('mcp-session-id') || ''), 'auto-approved initialize returns token header');
     eq(data(await api('GET', '/mcp/requests')).requests.length, 0, 'auto-approved initialize creates no pending popup request');
     check(!initAuto.text.includes(autoFp), 'initialize response never exposes fingerprint');
 
@@ -2418,22 +3597,22 @@ async function main() {
     eq(errCode(await api('POST', `/mcp/requests/${valReq.request_id}/approve`, { auto_approve: true, auto_approve_seconds: 600, auto_approve_allow_high_risk: 1 })), 'invalid_input', 'auto approve rejects non-boolean high-risk switch');
     data(await api('POST', `/mcp/requests/${valReq.request_id}/deny`, {}));
 
-    // Auto-approval risk filter switches (low-risk on / high-risk off, then reverse), with AI skipped when disabled.
+    // Auto-approval risk-level policy: no-risk read-only always auto; low/high controlled by switches.
     {
       const filterFp = 'SECRET_AUTO_FILTER_FP_0003';
       const fSeed = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 600 } }));
       const fRule = data(await api('POST', `/mcp/requests/${fSeed.request_id}/approve`, { ttl_seconds: 600, auto_approve: true, auto_approve_seconds: 600, auto_approve_allow_low_risk: true, auto_approve_allow_high_risk: false })).auto_rule;
       eq(fRule.allow_low_risk, true, 'filter rule low-risk switch on');
       eq(fRule.allow_high_risk, false, 'filter rule high-risk switch off');
-      const fLow = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 300 } }));
-      eq(fLow.status, 'approved', 'low-risk request auto-approved by low-risk switch');
+      const fNone = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 300 } }));
+      eq(fNone.status, 'approved', 'no-risk read-only request auto-approved within cycle');
+      eq(fNone.auto_approved, true, 'no-risk auto-approved flag');
+      eq(fNone.auto_approval_risk_level, 'none', 'no-risk auto-approval risk level');
+      const fLow = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 2 * 86400 } }));
+      eq(fLow.risk.level, 'low', 'long-but-under-7d duration classified low risk');
+      eq(fLow.status, 'approved', 'low-risk request auto-approved when low-risk switch on');
       eq(fLow.auto_approved, true, 'low-risk auto-approved flag');
       eq(fLow.auto_approval_risk_level, 'low', 'low-risk auto-approval risk level');
-      const fMed = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 2 * 86400 } }));
-      eq(fMed.status, 'pending', 'medium-risk request not auto-approved when high-risk switch off');
-      eq(fMed.auto_approval_blocked_by_filter, true, 'medium-risk filter block flagged');
-      eq(fMed.auto_approval_risk_level, 'medium', 'medium-risk effective level reported');
-      data(await api('POST', `/mcp/requests/${fMed.request_id}/deny`, {}));
       const fHigh = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 7 * 86400 } }));
       eq(fHigh.status, 'pending', 'high-risk request not auto-approved when high-risk switch off');
       eq(fHigh.auto_approval_blocked_by_filter, true, 'high-risk filter block flagged');
@@ -2444,9 +3623,13 @@ async function main() {
       const fRule2 = data(await api('POST', `/mcp/requests/${fSeed2.request_id}/approve`, { ttl_seconds: 600, auto_approve: true, auto_approve_seconds: 600, auto_approve_allow_low_risk: false, auto_approve_allow_high_risk: true })).auto_rule;
       eq(fRule2.allow_low_risk, false, 'updated filter rule low-risk switch off');
       eq(fRule2.allow_high_risk, true, 'updated filter rule high-risk switch on');
-      const fLow2 = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 300 } }));
+      const fNone2 = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 300 } }));
+      eq(fNone2.status, 'approved', 'no-risk read-only still auto-approved when low-risk switch off');
+      eq(fNone2.auto_approval_risk_level, 'none', 'no-risk level reported with low-risk switch off');
+      const fLow2 = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 2 * 86400 } }));
       eq(fLow2.status, 'pending', 'low-risk request held when low-risk switch off');
       eq(fLow2.auto_approval_blocked_by_filter, true, 'low-risk filter block flagged');
+      eq(fLow2.auto_approval_risk_level, 'low', 'low-risk level reported when blocked');
       data(await api('POST', `/mcp/requests/${fLow2.request_id}/deny`, {}));
       const fHigh2 = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'filter-agent', fingerprint: filterFp, commands: ['list_hosts'], duration_seconds: 7 * 86400 } }));
       eq(fHigh2.status, 'approved', 'high-risk request auto-approved when high-risk switch on');
@@ -2456,6 +3639,38 @@ async function main() {
       data(await api('DELETE', `/mcp/auto-rules/${fRule2.id}`));
       for (const g of data(await api('GET', '/mcp/grants')).grants) {
         if (g.client_name === 'filter-agent') data(await api('DELETE', `/mcp/grants/${g.id}`));
+      }
+    }
+
+    // Device scope: auto rules do not apply to commands targeting another host.
+    {
+      const scopeFp = 'SECRET_AUTO_SCOPE_FP_0006';
+      const scopeA = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'scope-agent', fingerprint: scopeFp, commands: [{ tool: 'ssh_exec', host_id: host1.id, command: 'echo scope-a' }], duration_seconds: 600 } }));
+      eq(scopeA.status, 'pending', 'device-scope seed request pending');
+      const scopeRule = data(await api('POST', `/mcp/requests/${scopeA.request_id}/approve`, { ttl_seconds: 600, auto_approve: true, auto_approve_seconds: 600, auto_approve_allow_low_risk: true, auto_approve_allow_high_risk: false })).auto_rule;
+      eq(JSON.stringify(scopeRule.device_scope), JSON.stringify([`ssh:${host1.id}`]), 'auto rule stores device scope');
+      const sameDevice = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'scope-agent', fingerprint: scopeFp, commands: [{ tool: 'ssh_exec', host_id: host1.id, command: 'echo scope-a' }], duration_seconds: 300 } }));
+      eq(sameDevice.status, 'approved', 'exact approved command on same device auto-approved');
+      const nestedDanger = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'scope-agent', fingerprint: scopeFp, commands: [{ tool: 'ssh_exec', host_id: host1.id, command: "sh -c 'rm -rf /'" }], duration_seconds: 300 } }));
+      eq(nestedDanger.risk.level, 'high', 'nested destructive shell classified high risk');
+      eq(nestedDanger.status, 'pending', 'nested dangerous command is not auto-approved');
+      eq(nestedDanger.auto_approval_blocked_by_filter, true, 'nested dangerous command blocked by high-risk filter');
+      data(await api('POST', `/mcp/requests/${nestedDanger.request_id}/deny`, {}));
+      const readOnlySameDevice = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'scope-agent', fingerprint: scopeFp, commands: [{ tool: 'ssh_exec', host_id: host1.id, command: 'cat /var/log/app.log' }], duration_seconds: 300 } }));
+      eq(readOnlySameDevice.risk.level, 'none', 'new read-only command on same device has no risk');
+      eq(readOnlySameDevice.status, 'approved', 'all read-only commands auto-approved on same device within cycle');
+      eq(readOnlySameDevice.auto_approval_risk_level, 'none', 'same-device read-only reports none risk');
+      const lowSameDevice = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'scope-agent', fingerprint: scopeFp, commands: [{ tool: 'ssh_exec', host_id: host1.id, command: 'rm -f /tmp/scope.tmp' }], duration_seconds: 300 } }));
+      eq(lowSameDevice.risk.level, 'low', 'temp delete classified low risk');
+      eq(lowSameDevice.status, 'approved', 'low-risk write auto-approved on same device with low switch on');
+      eq(lowSameDevice.auto_approval_risk_level, 'low', 'same-device low-risk auto-approval level');
+      const otherDevice = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'scope-agent', fingerprint: scopeFp, commands: [{ tool: 'ssh_exec', host_id: host2.id, command: 'echo scope-b' }], duration_seconds: 300 } }));
+      eq(otherDevice.status, 'pending', 'other-device request not auto-approved');
+      eq(otherDevice.auto_approval_blocked_by_device_scope, true, 'other-device block flagged');
+      data(await api('POST', `/mcp/requests/${otherDevice.request_id}/deny`, {}));
+      data(await api('DELETE', `/mcp/auto-rules/${scopeRule.id}`));
+      for (const g of data(await api('GET', '/mcp/grants')).grants) {
+        if (g.client_name === 'scope-agent') data(await api('DELETE', `/mcp/grants/${g.id}`));
       }
     }
 
@@ -2472,7 +3687,7 @@ async function main() {
       eq(data(await api('GET', '/mcp/requests')).requests.filter((r) => r.client_name === 'queue-agent').length, 0, 'queued matching request cleaned after approval');
       const qPoll = data(await mcpRaw('GET', `/mcp/auth/status?request_id=${qB.request_id}&poll_secret=${qB.poll_secret}`, { auth: false }));
       eq(qPoll.status, 'approved', 'queued request auto-approved under new rule');
-      check(/^kmcp_/.test(qPoll.token || ''), 'queued auto-approved request returns token');
+      check(/^keybox_mcp_/.test(qPoll.token || ''), 'queued auto-approved request returns token');
       data(await api('DELETE', `/mcp/auto-rules/${qApprove.auto_rule.id}`));
       for (const g of data(await api('GET', '/mcp/grants')).grants) {
         if (g.client_name === 'queue-agent') data(await api('DELETE', `/mcp/grants/${g.id}`));
@@ -2525,13 +3740,22 @@ async function main() {
       (risk?.reasons ?? []).some((r) => r.code === code && (index === undefined || r.command_index === index));
 
     const lowReq = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'risk-low-agent', commands: ['list_hosts'], duration_seconds: 600 } }));
-    eq(lowReq.risk.level, 'low', 'read-only request risk level low');
+    eq(lowReq.risk.level, 'none', 'read-only request risk level none');
     eq(lowReq.risk.high_count, 0, 'read-only request has no high risk reasons');
+    eq(lowReq.risk.low_count, 0, 'read-only request has no low risk reasons');
     eq(lowReq.risk.reasons.length, 0, 'read-only request has no risk reasons');
-    check(lowReq.risk.summary.includes('未发现明显高风险'), 'low-risk summary text');
+    check(lowReq.risk.summary.includes('只读访问'), 'no-risk summary text');
     const lowPending = data(await api('GET', '/mcp/requests')).requests.find((r) => r.id === lowReq.request_id);
-    eq(lowPending.risk.level, 'low', 'pending list carries low risk assessment');
+    eq(lowPending.risk.level, 'none', 'pending list carries no-risk assessment');
     data(await api('POST', `/mcp/requests/${lowReq.request_id}/deny`, {}));
+
+    const lowRiskReq = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'risk-write-agent', commands: [{ tool: 'ssh_exec', host_id: host1.id, command: 'rm -f /tmp/e2e.tmp' }, { tool: 'ssh_exec', host_id: host1.id, command: 'echo hi > /tmp/e2e.txt' }], duration_seconds: 600 } }));
+    eq(lowRiskReq.risk.level, 'low', 'temp writes/deletes classified low risk');
+    eq(lowRiskReq.risk.high_count, 0, 'low-risk writes have no high risk items');
+    check(lowRiskReq.risk.low_count >= 2, 'low-risk writes report low risk items');
+    check(hasRiskReason(lowRiskReq.risk, 'temp_delete', 0), 'temp delete reason reported');
+    check(hasRiskReason(lowRiskReq.risk, 'temp_write', 1), 'temp write reason reported');
+    data(await api('POST', `/mcp/requests/${lowRiskReq.request_id}/deny`, {}));
 
     const riskyCommands = [
       { tool: 'ssh_exec', host_id: host1.id, command: 'rm -rf /', sudo: false },
@@ -2542,7 +3766,7 @@ async function main() {
     const highReq = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'risk-high-agent', commands: riskyCommands, duration_seconds: 7 * 86400 } }));
     eq(highReq.risk.level, 'high', 'risky request risk level high');
     check(highReq.risk.high_count >= 4, 'risky request reports multiple high risk items');
-    check(highReq.risk.medium_count >= 2, 'risky request reports medium risk items');
+    check(highReq.risk.low_count >= 0, 'risky request carries low risk count');
     check(hasRiskReason(highReq.risk, 'critical_delete', 0), 'rm -rf / flagged as critical delete on command #1');
     check(hasRiskReason(highReq.risk, 'sudo', 1), 'sudo command flagged on command #2');
     check(hasRiskReason(highReq.risk, 'service_change', 1), 'systemctl restart flagged as service change');
@@ -2560,17 +3784,17 @@ async function main() {
     check(!hasRiskReason(grantHigh.risk, 'duration_7d'), 'shortened grant TTL drops long-duration reason');
     data(await api('DELETE', `/mcp/grants/${highApproved.grant.id}`));
 
-    const mediumCommands = [
+    const serviceHighCommands = [
       { tool: 'kubectl', config_id: riskKube.id, args: ['apply', '-f', 'deploy.yaml'] },
       { tool: 'ssh_exec', host_id: host1.id, command: 'kill -9 1234', sudo: false },
     ];
-    const mediumReq = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'risk-medium-agent', commands: mediumCommands, duration_seconds: 2 * 86400 } }));
-    eq(mediumReq.risk.level, 'medium', 'medium-risk request risk level medium');
-    eq(mediumReq.risk.high_count, 0, 'medium-risk request has no high risk items');
-    check(hasRiskReason(mediumReq.risk, 'kubectl_mutate', 0), 'medium request flagged kubectl mutation');
-    check(hasRiskReason(mediumReq.risk, 'kill_force', 1), 'medium request flagged kill -9');
-    check(hasRiskReason(mediumReq.risk, 'duration_long'), 'medium request flagged long duration');
-    data(await api('POST', `/mcp/requests/${mediumReq.request_id}/deny`, {}));
+    const serviceHighReq = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'risk-service-agent', commands: serviceHighCommands, duration_seconds: 2 * 86400 } }));
+    eq(serviceHighReq.risk.level, 'high', 'service disruption / cluster mutation request risk level high');
+    check(serviceHighReq.risk.high_count >= 2, 'service request has high risk items');
+    check(hasRiskReason(serviceHighReq.risk, 'kubectl_mutate', 0), 'kubectl apply flagged cluster mutation');
+    check(hasRiskReason(serviceHighReq.risk, 'kill_force', 1), 'kill -9 flagged high risk');
+    check(hasRiskReason(serviceHighReq.risk, 'duration_long'), 'long-but-under-7d duration flagged low risk');
+    data(await api('POST', `/mcp/requests/${serviceHighReq.request_id}/deny`, {}));
 
     data(await api('DELETE', `/kube/configs/${riskKube.id}`));
     fs.rmSync(path.join(kubeDir, riskKubeFile), { force: true });
@@ -2599,7 +3823,7 @@ async function main() {
     const mcpPostLock = (body) => mcpRaw('POST', '/mcp', { auth: false, body, headers: { Authorization: `Bearer ${lockTok}` } });
     eq((await mcpPostLock({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_hosts', arguments: {} } })).json.result.isError, false, 'MCP call works before UI lock');
 
-    // Seed a fingerprint auto-approval rule to verify locked UI requests are auto-approved when allowed.
+    // Seed a fingerprint auto-approval rule; UI lock must not affect auto approval.
     const lockAutoFp = 'UI_LOCK_AUTO_FP_0001';
     const lockAutoSeed = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'ui-lock-auto', client_version: '1.0', fingerprint: lockAutoFp, commands: ['list_hosts'], duration_seconds: 600 } }));
     const lockAutoRule = data(await api('POST', `/mcp/requests/${lockAutoSeed.request_id}/approve`, { ttl_seconds: 600, auto_approve: true, auto_approve_seconds: 600 })).auto_rule;
@@ -2608,11 +3832,16 @@ async function main() {
     const lockedSt = data(await api('POST', '/ui/lock', {}));
     eq(lockedSt.unlocked, true, 'UI lock keeps vault unlocked');
     eq(lockedSt.ui_locked, true, 'status reports ui_locked');
+    check(typeof lockedSt.mcp_pending_requests === 'number', 'locked status exposes pending MCP request count');
     const keysLocked = await api('GET', '/keys');
     eq(keysLocked.status, 423, 'UI lock blocks normal UI APIs');
     eq(errCode(keysLocked), 'ui_locked', 'UI lock error code');
     eq((await api('PUT', '/ui/settings', { auto_lock_seconds: 300 })).status, 423, 'UI lock blocks settings changes');
-    eq((await api('GET', '/mcp/requests')).status, 423, 'UI lock blocks MCP management APIs');
+    eq((await api('GET', '/mcp/grants')).status, 423, 'UI lock blocks other MCP management APIs');
+    eq((await api('GET', '/mcp/requests')).status, 423, 'UI lock blocks MCP approval queue API');
+    eq((await api('GET', '/hosts/merge-requests')).status, 423, 'UI lock blocks host merge queue');
+    eq((await api('GET', '/passwords')).status, 423, 'UI lock blocks password vault');
+    eq((await api('GET', '/audit')).status, 423, 'UI lock blocks audit logs');
     const stLocked = await api('GET', '/status');
     eq(stLocked.status, 200, 'status stays available while UI locked');
     eq(data(stLocked).ui_locked, true, 'locked status payload');
@@ -2626,38 +3855,80 @@ async function main() {
     check(mcpToolsDuring.json.result.tools.some((t) => t.name === 'list_hosts'), 'MCP tools/list works while UI locked');
     eq((await mcpPostLock({ jsonrpc: '2.0', id: 4, method: 'ping' })).status, 200, 'MCP ping works while UI locked');
 
-    // Locked UI is not exposed to agents: unmatched requests are denied, matching fingerprint auto-approves directly.
-    const newReqLocked = await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'blocked-agent', fingerprint: 'blocked-ui-fp-0001', commands: ['list_hosts'], duration_seconds: 600 } });
-    eq(newReqLocked.status, 403, 'unmatched MCP auth request denied while UI locked');
-    eq(errCode(newReqLocked), 'denied', 'locked UI MCP auth denial code');
-    check(!newReqLocked.text.includes('锁定') && !newReqLocked.text.toLowerCase().includes('locked') && !newReqLocked.text.includes('ui_locked'), 'locked UI denial does not expose lock state');
-    const initLocked = await mcpRaw('POST', '/mcp', { auth: false, body: { jsonrpc: '2.0', id: 5, method: 'initialize', params: { commands: ['list_hosts'], duration_seconds: 600, fingerprint: 'blocked-init-ui-fp-0001' } } });
-    eq(initLocked.status, 403, 'unmatched initialize denied while UI locked');
-    eq(initLocked.json.error?.code, -32003, 'locked UI initialize denial JSON-RPC code');
-    check(!initLocked.text.includes('锁定') && !initLocked.text.toLowerCase().includes('locked') && !initLocked.text.includes('ui_locked'), 'locked UI initialize denial does not expose lock state');
-    const autoLockedReq = await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'ui-lock-auto', client_version: '2.0', fingerprint: lockAutoFp, commands: ['list_hosts'], duration_seconds: 300 } });
-    eq(autoLockedReq.status, 200, 'matching fingerprint auto-approved while UI locked');
-    eq(autoLockedReq.json.ok, true, 'locked auto-approved envelope ok');
-    eq(autoLockedReq.json.data.status, 'approved', 'locked auto-approved status');
-    eq(autoLockedReq.json.data.auto_approved, true, 'locked auto-approved flag');
-    eq(autoLockedReq.json.data.auto_rule_id, lockAutoRule.id, 'locked auto-approved references rule');
-    check(/^kmcp_/.test(autoLockedReq.json.data.token || ''), 'locked auto-approved returns token');
-    check(!autoLockedReq.text.includes('锁定') && !autoLockedReq.text.toLowerCase().includes('locked') && !autoLockedReq.text.includes('ui_locked'), 'locked auto-approval response does not expose lock state');
-    const autoLockedTools = await mcpRaw('POST', '/mcp', { auth: false, body: { jsonrpc: '2.0', id: 51, method: 'tools/list' }, headers: { Authorization: `Bearer ${autoLockedReq.json.data.token}` } });
-    eq(autoLockedTools.status, 200, 'locked auto-approved token usable while UI locked');
-    check(autoLockedTools.json.result.tools.some((t) => t.name === 'list_hosts'), 'locked auto-approved token tools/list works');
-    const initAutoLocked = await mcpRaw('POST', '/mcp', { auth: false, body: { jsonrpc: '2.0', id: 52, method: 'initialize', params: { protocolVersion: '2025-03-26', clientInfo: { name: 'ui-lock-auto-init', version: '3.0' }, commands: ['list_hosts'], duration_seconds: 300, fingerprint: lockAutoFp } } });
-    eq(initAutoLocked.status, 200, 'matching fingerprint initialize auto-approved while UI locked');
-    check(/^kmcp_/.test(initAutoLocked.headers.get('mcp-session-id') || ''), 'locked auto-approved initialize returns token');
-    check(!initAutoLocked.text.includes('锁定') && !initAutoLocked.text.toLowerCase().includes('locked') && !initAutoLocked.text.includes('ui_locked'), 'locked auto-approved initialize does not expose lock state');
+    // Locked UI does not disclose lock state: new requests become pending and cannot be approved until unlock.
+    const newReqLocked = await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'pending-agent', fingerprint: 'pending-ui-fp-0001', commands: ['list_hosts'], duration_seconds: 600 } });
+    eq(newReqLocked.status, 200, 'unmatched MCP auth request becomes pending while UI locked');
+    eq(newReqLocked.json.data?.status, 'pending', 'locked UI MCP auth request status pending');
+    check(!newReqLocked.text.includes('锁定') && !newReqLocked.text.toLowerCase().includes('locked') && !newReqLocked.text.includes('ui_locked'), 'locked UI pending does not expose lock state');
+    const lockedApproveDeny = await api('POST', `/mcp/requests/${newReqLocked.json.data.request_id}/approve`, { ttl_seconds: 300 });
+    eq(lockedApproveDeny.status, 423, 'UI lock blocks MCP approval API');
+    eq(errCode(lockedApproveDeny), 'ui_locked', 'locked approval error code');
+    const lockedDeny = await api('POST', `/mcp/requests/${newReqLocked.json.data.request_id}/deny`, {});
+    eq(lockedDeny.status, 423, 'UI lock blocks MCP deny API');
+    eq(data(await api('GET', '/status')).mcp_pending_requests, 1, 'status exposes pending count while locked');
 
-    // Unlock with master password.
+    const autoLockedReq = await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'ui-lock-auto', client_version: '2.0', fingerprint: lockAutoFp, commands: ['list_hosts'], duration_seconds: 300 } });
+    eq(autoLockedReq.status, 200, 'matching fingerprint request while UI locked returns approved');
+    eq(autoLockedReq.json.data?.status, 'approved', 'auto approval works while UI locked');
+    eq(autoLockedReq.json.data?.auto_approved, true, 'auto approval issues grant while UI locked');
+    check(/^keybox_mcp_/.test(autoLockedReq.json.data?.token || ''), 'auto approval returns token while UI locked');
+    eq(autoLockedReq.json.data?.auto_rule_id, lockAutoRule.id, 'auto approval references rule while UI locked');
+    check(!autoLockedReq.text.includes('锁定') && !autoLockedReq.text.toLowerCase().includes('locked') && !autoLockedReq.text.includes('ui_locked'), 'auto approval response exposes no lock state');
+    const autoLockedTools = await mcpRaw('POST', '/mcp', { auth: false, body: { jsonrpc: '2.0', id: 51, method: 'tools/list' }, headers: { Authorization: `Bearer ${autoLockedReq.json.data.token}` } });
+    eq(autoLockedTools.status, 200, 'auto-approved token usable while UI locked');
+    check(autoLockedTools.json.result.tools.some((t) => t.name === 'list_hosts'), 'auto-approved token tools/list works while UI locked');
+    const autoInitLocked = await mcpRaw('POST', '/mcp', { auth: false, body: { jsonrpc: '2.0', id: 52, method: 'initialize', params: { protocolVersion: '2025-03-26', clientInfo: { name: 'ui-lock-auto-init', version: '3.0' }, commands: ['list_hosts'], duration_seconds: 300, fingerprint: lockAutoFp } } });
+    eq(autoInitLocked.status, 200, 'matching fingerprint initialize auto-approved while UI locked');
+    check(/^keybox_mcp_/.test(autoInitLocked.headers.get('mcp-session-id') || ''), 'auto-approved initialize returns token while UI locked');
+    eq(data(await api('GET', '/status')).mcp_pending_requests, 1, 'pending count excludes auto-approved request');
+
+    const initLockedPromise = mcpRaw('POST', '/mcp', { auth: false, body: { jsonrpc: '2.0', id: 5, method: 'initialize', params: { protocolVersion: '2025-03-26', clientInfo: { name: 'locked-init-waiter', version: '1.0' }, commands: ['list_hosts'], duration_seconds: 600, fingerprint: 'blocked-init-ui-fp-0001' } } });
+    let lockedPendingCount = 0;
+    for (let i = 0; i < 100; i++) {
+      lockedPendingCount = data(await api('GET', '/status')).mcp_pending_requests;
+      if (lockedPendingCount >= 2) break;
+      await sleep(50);
+    }
+    eq(lockedPendingCount, 2, 'unmatched initialize creates pending request while UI locked');
+
+    // Wrong password keeps UI locked and approvals blocked; correct password unlocks and exposes pending queue.
     eq(errCode(await api('POST', '/ui/unlock', { password: 'wrong-password' })), 'bad_password', 'wrong password rejected on UI unlock');
     eq((await api('GET', '/keys')).status, 423, 'still UI locked after wrong password');
     const uiUnlocked = data(await api('POST', '/ui/unlock', { password: 'e2e-master-pass-2' }));
     eq(uiUnlocked.unlocked, true, 'UI unlock keeps vault unlocked');
     eq(uiUnlocked.ui_locked, false, 'UI unlock clears ui_locked');
     eq((await api('GET', '/keys')).status, 200, 'UI APIs work again after UI unlock');
+    const pendingAfterUnlock = data(await api('GET', '/mcp/requests')).requests;
+    eq(pendingAfterUnlock.length, 2, 'pending requests remain queued until UI unlock');
+    const initLockedPending = pendingAfterUnlock.find((r) => r.client_name === 'locked-init-waiter');
+    check(Boolean(initLockedPending), 'initialize pending request visible after UI unlock');
+    if (initLockedPending) {
+      data(await api('POST', `/mcp/requests/${initLockedPending.id}/approve`, { ttl_seconds: 300 }));
+    }
+    const initLocked = await initLockedPromise;
+    eq(initLocked.status, 200, 'initialize approved after UI unlock succeeds');
+    check(/^keybox_mcp_/.test(initLocked.headers.get('mcp-session-id') || ''), 'initialize after UI unlock returns token');
+    check(!initLocked.text.includes('锁定') && !initLocked.text.toLowerCase().includes('locked') && !initLocked.text.includes('ui_locked'), 'initialize response does not expose lock state');
+
+    const lockedApproved = data(await api('POST', `/mcp/requests/${newReqLocked.json.data.request_id}/approve`, { ttl_seconds: 300 }));
+    const lockedCall = await mcpRaw('POST', '/mcp', { auth: false, body: { jsonrpc: '2.0', id: 41, method: 'tools/call', params: { name: 'list_hosts', arguments: {} } }, headers: { Authorization: `Bearer ${lockedApproved.grant.token}` } });
+    eq(lockedCall.status, 200, 'MCP call approved after UI unlock is accepted');
+    eq(lockedCall.json.result.isError, false, 'MCP call approved after UI unlock executes normally');
+    eq(data(await api('GET', '/mcp/grants')).grants.some((g) => g.request_id === autoLockedReq.json.data.request_id), true, 'auto-approved grant from locked UI persists');
+
+    // Auto approval stays active after unlocking as well.
+    const autoAfterUnlock = await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'ui-lock-auto', client_version: '2.0', fingerprint: lockAutoFp, commands: ['list_hosts'], duration_seconds: 300 } });
+    eq(autoAfterUnlock.status, 200, 'matching fingerprint auto-approved after UI unlock');
+    eq(autoAfterUnlock.json.data?.status, 'approved', 'auto-approved status after UI unlock');
+    eq(autoAfterUnlock.json.data?.auto_approved, true, 'auto-approved flag after UI unlock');
+    eq(autoAfterUnlock.json.data?.auto_rule_id, lockAutoRule.id, 'auto-approved references rule after UI unlock');
+    check(/^keybox_mcp_/.test(autoAfterUnlock.json.data?.token || ''), 'auto-approved returns token after UI unlock');
+    const autoAfterUnlockTools = await mcpRaw('POST', '/mcp', { auth: false, body: { jsonrpc: '2.0', id: 53, method: 'tools/list' }, headers: { Authorization: `Bearer ${autoAfterUnlock.json.data.token}` } });
+    eq(autoAfterUnlockTools.status, 200, 'auto-approved token usable after UI unlock');
+    check(autoAfterUnlockTools.json.result.tools.some((t) => t.name === 'list_hosts'), 'auto-approved token tools/list works after unlock');
+    const initAutoAfterUnlock = await mcpRaw('POST', '/mcp', { auth: false, body: { jsonrpc: '2.0', id: 54, method: 'initialize', params: { protocolVersion: '2025-03-26', clientInfo: { name: 'ui-lock-auto-init-2', version: '3.0' }, commands: ['list_hosts'], duration_seconds: 300, fingerprint: lockAutoFp } } });
+    eq(initAutoAfterUnlock.status, 200, 'matching fingerprint initialize auto-approved after UI unlock');
+    check(/^keybox_mcp_/.test(initAutoAfterUnlock.headers.get('mcp-session-id') || ''), 'auto-approved initialize returns token after UI unlock');
     eq(data(await api('GET', '/mcp/grants')).grants.some((g) => g.id === lockGrant.grant.id), true, 'MCP grant survives UI unlock');
     eq(errCode(await api('POST', '/ui/unlock-biometric', {})), 'invalid_state', 'biometric unlock requires locked UI');
 
@@ -2687,8 +3958,8 @@ async function main() {
         const timer = setTimeout(() => reject(new Error(`fixed MCP child did not start:\n${out}`)), 8000);
         child.stdout.on('data', (d) => {
           out += d.toString();
-          const m = out.match(/^KEYMAKER_MCP_URL=(.+)$/m);
-          const u = out.match(/^KEYMAKER_URL=(.+)$/m);
+          const m = out.match(/^KEYBOX_MCP_URL=(.+)$/m);
+          const u = out.match(/^KEYBOX_URL=(.+)$/m);
           if (m && u) {
             clearTimeout(timer);
             resolve({ mcpUrl: m[1].trim(), url: u[1].trim() });
@@ -2730,13 +4001,13 @@ async function main() {
     check(badFlag.err.includes('MCP 端口'), '--mcp-port error mentions MCP port');
 
     const badEnv = await new Promise((resolve) => {
-      const p = spawn(binary, ['--no-gui'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, KEYMAKER_MCP_PORT: 'abc' } });
+      const p = spawn(binary, ['--no-gui'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, KEYBOX_MCP_PORT: 'abc' } });
       let err = '';
       p.stderr.on('data', (d) => { err += d.toString(); });
       p.on('exit', (code) => resolve({ code, err }));
     });
-    eq(badEnv.code, 2, 'invalid KEYMAKER_MCP_PORT rejected');
-    check(badEnv.err.includes('KEYMAKER_MCP_PORT'), 'invalid env error mentions KEYMAKER_MCP_PORT');
+    eq(badEnv.code, 2, 'invalid KEYBOX_MCP_PORT rejected');
+    check(badEnv.err.includes('KEYBOX_MCP_PORT'), 'invalid env error mentions KEYBOX_MCP_PORT');
 
     const blocker = net.createServer();
     await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
@@ -2782,8 +4053,8 @@ async function main() {
         const timer = setTimeout(() => reject(new Error(`persist child did not start:\n${log}`)), 8000);
         child.stdout.on('data', (d) => {
           log += d.toString();
-          const m = log.match(/^KEYMAKER_URL=(.+)$/m);
-          const mm = log.match(/^KEYMAKER_MCP_URL=(.+)$/m);
+          const m = log.match(/^KEYBOX_URL=(.+)$/m);
+          const mm = log.match(/^KEYBOX_MCP_URL=(.+)$/m);
           if (m && mm) {
             clearTimeout(timer);
             const u = new URL(m[1].trim());
@@ -2804,7 +4075,7 @@ async function main() {
       const res = await fetch(origin + pathname, {
         method,
         headers: {
-          ...(auth ? { 'X-Keymaker-Token': inst.token } : {}),
+          ...(auth ? { 'X-Keybox-Token': inst.token } : {}),
           ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         },
         body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -2815,17 +4086,19 @@ async function main() {
       return { status: res.status, json, text, headers: res.headers };
     };
     const fpPersist = 'E2E_PERSIST_FINGERPRINT_001';
+    const proofPersist = 'E2E_PERSIST_AUTO_APPROVAL_KEY_0123456789abcdef';
     let first, second;
     try {
       first = await launch();
       const setup = await call(first, 'POST', '/api/vault/setup', { password: 'persist-master-pass-1' });
       eq(setup.status, 200, 'persist vault setup');
-      const req = data(await call(first, 'POST', '/mcp/auth/request', { client_name: 'persist-e2e', client_version: '1.0', fingerprint: fpPersist, commands: ['list_hosts'], duration_seconds: 3600 }, { auth: false, mcp: true }));
+      data(await call(first, 'PUT', '/api/security-policies/global', { none: 'approve', low: 'approve', high: 'approve' }));
+      const req = data(await call(first, 'POST', '/mcp/auth/request', { client_name: 'persist-e2e', client_version: '1.0', fingerprint: fpPersist, auto_approval_key: proofPersist, commands: ['list_hosts'], duration_seconds: 3600 }, { auth: false, mcp: true }));
       const ap = data(await call(first, 'POST', `/api/mcp/requests/${req.request_id}/approve`, { ttl_seconds: 3600, auto_approve: true, auto_approve_seconds: 900 }));
       const oldToken = ap.grant.token;
       const oldGrantId = ap.grant.id;
       const oldRuleId = ap.auto_rule.id;
-      check(/^kmcp_/.test(oldToken), 'persist grant token issued');
+      check(/^keybox_mcp_/.test(oldToken), 'persist grant token issued');
       await stopChild(first.child);
       first = null;
 
@@ -2846,11 +4119,11 @@ async function main() {
       eq(reused.status, 401, 'no token rejected after restart');
       const reusedRes = await fetch(`${second.mcpBase}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${oldToken}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }) });
       eq(reusedRes.status, 200, 'old MCP token works after restart');
-      const autoReq = data(await call(second, 'POST', '/mcp/auth/request', { client_name: 'persist-e2e-renamed', client_version: '2.0', fingerprint: fpPersist, commands: ['list_hosts'], duration_seconds: 300 }, { auth: false, mcp: true }));
+      const autoReq = data(await call(second, 'POST', '/mcp/auth/request', { client_name: 'persist-e2e-renamed', client_version: '2.0', fingerprint: fpPersist, auto_approval_key: proofPersist, commands: ['list_hosts'], duration_seconds: 300 }, { auth: false, mcp: true }));
       eq(autoReq.status, 'approved', 'persisted auto rule auto-approves after restart');
       eq(autoReq.auto_approved, true, 'persisted auto-approval marked');
       eq(autoReq.auto_rule_id, oldRuleId, 'persisted auto rule reused by fingerprint');
-      check(/^kmcp_/.test(autoReq.token || ''), 'persisted auto rule issues token after restart');
+      check(/^keybox_mcp_/.test(autoReq.token || ''), 'persisted auto rule issues token after restart');
       check(!JSON.stringify(autoReq).includes(fpPersist), 'fingerprint not exposed after restart');
       // Explicit revoke deletes persisted row; full vault lock clears remaining persisted approvals.
       const revoke = data(await call(second, 'DELETE', `/api/mcp/grants/${oldGrantId}`));
@@ -2920,15 +4193,6 @@ async function main() {
   // -------------------------------------------------------------------------
   step('periodic host liveness probing');
   {
-    const timerBanner = net.createServer((sock) => {
-      sock.write('SSH-2.0-KeymakerTimerE2E\r\n');
-      sock.end();
-    });
-    await new Promise((resolve, reject) => {
-      timerBanner.once('error', reject);
-      timerBanner.listen(0, '127.0.0.1', resolve);
-    });
-    const timerPort = timerBanner.address().port;
     const timerDir = path.join(tmp, 'timer-probe');
     const args = ['--no-gui', '--port', '0', '--mcp-port', '0', '--probe-interval', '1', '--data-dir', path.join(timerDir, 'data'), '--ssh-dir', path.join(timerDir, 'ssh'), '--kube-dir', path.join(timerDir, 'kube'), '--kdf-iterations', '1000'];
     const child = spawn(binary, args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -2940,8 +4204,8 @@ async function main() {
         const timer = setTimeout(() => reject(new Error(`timer child did not start:\n${log}`)), 8000);
         child.stdout.on('data', (d) => {
           log += d.toString();
-          const m = log.match(/^KEYMAKER_URL=(.+)$/m);
-          const mm = log.match(/^KEYMAKER_MCP_URL=(.+)$/m);
+          const m = log.match(/^KEYBOX_URL=(.+)$/m);
+          const mm = log.match(/^KEYBOX_MCP_URL=(.+)$/m);
           if (m && mm) {
             clearTimeout(timer);
             const u = new URL(m[1].trim());
@@ -2953,7 +4217,7 @@ async function main() {
       const call = async (method, pathname, body) => {
         const res = await fetch(inst.base + '/api' + pathname, {
           method,
-          headers: { 'X-Keymaker-Token': inst.token, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+          headers: { 'X-Keybox-Token': inst.token, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
           body: body !== undefined ? JSON.stringify(body) : undefined,
         });
         const json = await res.json().catch(() => null);
@@ -2964,7 +4228,7 @@ async function main() {
       const timerHost = data(await call('POST', '/hosts', {
         name: 'Timer Probe Host',
         hostname: '127.0.0.1',
-        port: timerPort,
+        port: 22,
         username: 'tester',
         auth_type: 'password',
         password: 'pw',
@@ -2976,14 +4240,43 @@ async function main() {
         if (cur && cur.probe.status === 'ok') { autoUp = cur; break; }
         await sleep(100);
       }
-      check(Boolean(autoUp), 'periodic timer probes host to ok');
+      check(Boolean(autoUp), 'periodic timer ping-probes host to ok');
       if (autoUp) {
-        eq(autoUp.probe.banner, 'SSH-2.0-KeymakerTimerE2E', 'periodic timer stores SSH banner');
+        eq(autoUp.probe.banner, '', 'periodic ping probe stores no banner');
         check(typeof autoUp.probe.latency_ms === 'number', 'periodic timer stores latency');
         check(typeof autoUp.probe.at === 'number', 'periodic timer stores probe time');
-        check(typeof autoUp.last_connected_at === 'number', 'periodic timer updates last_connected_at');
+        eq(autoUp.last_connected_at, null, 'periodic timer does not record manual connection history');
       }
-      await new Promise((resolve) => timerBanner.close(resolve));
+      const probeSettings = data(await call('GET', '/host-probe/settings'));
+      check(probeSettings.single_threaded === true, 'host probe settings report single-threaded scan');
+      eq(probeSettings.enabled, true, 'host probe enabled by default');
+      eq(probeSettings.active, true, 'host probe active with configured interval');
+      eq(probeSettings.interval_seconds, 1, 'host probe settings expose interval');
+      eq(errCode(await call('PUT', '/host-probe/settings', { enabled: 'no' })), 'invalid_input', 'host probe settings require boolean');
+      const timerHost2 = data(await call('POST', '/hosts', {
+        name: 'Timer Probe Host 2',
+        hostname: '127.0.0.1',
+        port: 22,
+        username: 'tester',
+        auth_type: 'password',
+        password: 'pw',
+      })).host;
+      const disabledProbe = data(await call('PUT', '/host-probe/settings', { enabled: false }));
+      eq(disabledProbe.enabled, false, 'host probe can be disabled in settings');
+      eq(disabledProbe.active, false, 'disabled host probe is inactive');
+      await sleep(1600);
+      const h2Disabled = data(await call('GET', '/hosts')).hosts.find((h) => h.id === timerHost2.id);
+      eq(h2Disabled.probe.status, 'unknown', 'disabled periodic scan does not probe hosts');
+      const reenabledProbe = data(await call('PUT', '/host-probe/settings', { enabled: true }));
+      eq(reenabledProbe.active, true, 'host probe can be re-enabled in settings');
+      let h2Up = null;
+      for (let i = 0; i < 60; i++) {
+        const cur = data(await call('GET', '/hosts')).hosts.find((h) => h.id === timerHost2.id);
+        if (cur && cur.probe.status === 'ok') { h2Up = cur; break; }
+        await sleep(100);
+      }
+      check(Boolean(h2Up), 're-enabled periodic scan resumes probing hosts');
+      await call('PATCH', `/hosts/${timerHost.id}`, { hostname: 'timer-offline.invalid' });
       let autoDown = null;
       for (let i = 0; i < 60; i++) {
         const hosts = data(await call('GET', '/hosts')).hosts;
@@ -2995,7 +4288,8 @@ async function main() {
       if (autoDown) {
         check(autoDown.probe.error.length > 0, 'periodic timer stores failure reason');
         eq(autoDown.probe.latency_ms, null, 'periodic timer clears latency on failure');
-        eq(autoDown.probe.banner, '', 'periodic timer clears banner on failure');
+        eq(autoDown.probe.banner, '', 'periodic timer keeps banner empty on failure');
+        eq(autoDown.last_connected_at, null, 'failed periodic ping does not record history');
       }
     } finally {
       try { child.kill('SIGTERM'); } catch {}
@@ -3032,12 +4326,49 @@ async function main() {
             } else {
               content = JSON.stringify({ verdict: 'allow', risk_level: 'low', summary: '只读或低风险操作', reasons: [] });
             }
+          } else if (hasExecTool && userText.includes('E2E_TOOL_SCRIPT_TRIGGER')) {
+            const scriptToolMessages = list.filter((m) => m.role === 'tool');
+            if (scriptToolMessages.length === 0) {
+              payloadObj = { model: 'e2e-ai-model', choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_script_1', type: 'function', function: { name: 'execute_command', arguments: JSON.stringify({ command: 'set -e\nfor i in 1 2; do\n  echo SCRIPT_$i\ndone', timeout_seconds: 30 }) } }] } }] };
+            } else {
+              content = '脚本执行完成。';
+            }
+          } else if (hasExecTool && userText.includes('E2E_TOOL_MULTI_TRIGGER')) {
+            const toolMessages = list.filter((m) => m.role === 'tool');
+            if (toolMessages.length === 0) {
+              payloadObj = { model: 'e2e-ai-model', choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_multi_1', type: 'function', function: { name: 'execute_command', arguments: JSON.stringify({ command: 'echo E2E_MULTI_ONE' }) } }] } }] };
+            } else if (toolMessages.length === 1) {
+              payloadObj = { model: 'e2e-ai-model', choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_multi_2', type: 'function', function: { name: 'execute_command', arguments: JSON.stringify({ command: 'echo E2E_MULTI_TWO' }) } }] } }] };
+            } else {
+              content = '多轮工具调用结果：E2E_MULTI_ONE E2E_MULTI_TWO';
+            }
+          } else if (hasExecTool && userText.includes('E2E_TOOL_TEXT_FORMAT_TRIGGER')) {
+            const toolMessages = list.filter((m) => m.role === 'tool');
+            if (toolMessages.length === 0) {
+              content = '<think>先分析输出格式</think>\n<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"echo E2E_TEXT_TOOL_OK\"}}</tool_call>';
+            } else {
+              content = '文本格式工具调用完成。';
+            }
+          } else if (hasExecTool && userText.includes('E2E_TOOL_FENCED_JSON_TRIGGER')) {
+            const toolMessages = list.filter((m) => m.role === 'tool');
+            if (toolMessages.length === 0) {
+              content = '```json\n{"name":"execute_command","arguments":{"command":"echo E2E_FENCED_TOOL_OK"}}\n```';
+            } else {
+              content = '围栏 JSON 工具调用完成。';
+            }
+          } else if (hasExecTool && userText.includes('E2E_TOOL_XML_TRIGGER')) {
+            const toolMessages = list.filter((m) => m.role === 'tool');
+            if (toolMessages.length === 0) {
+              content = '<function_calls><invoke name="execute_command"><parameter name="command">echo E2E_XML_TOOL_OK</parameter><parameter name="timeout_seconds">30</parameter></invoke></function_calls>';
+            } else {
+              content = 'XML 工具调用完成。';
+            }
           } else if (hasExecTool && last.role === 'tool') {
             content = String(last.content || '').includes('blocked_by_ai_review')
               ? '该命令已被安全预审核阻止，未执行。'
               : '命令执行完成。';
           } else if (hasExecTool && userText.includes('E2E_TOOL_BLOCK_TRIGGER')) {
-            payloadObj = { model: 'e2e-ai-model', choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_block_1', type: 'function', function: { name: 'execute_command', arguments: JSON.stringify({ command: 'rm -rf /tmp/keymaker-ai-tool-should-not-exist' }) } }] } }] };
+            payloadObj = { model: 'e2e-ai-model', choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_block_1', type: 'function', function: { name: 'execute_command', arguments: JSON.stringify({ command: 'rm -rf /tmp/keybox-ai-tool-should-not-exist' }) } }] } }] };
           } else if (hasExecTool && (userText.includes('E2E_TOOL_RUN_TRIGGER') || userText.includes('E2E_POD_TOOL_RUN_TRIGGER'))) {
             payloadObj = { model: 'e2e-ai-model', choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_run_1', type: 'function', function: { name: 'execute_command', arguments: JSON.stringify({ command: 'echo E2E_AI_TOOL_OUTPUT' }) } }] } }] };
           } else if (prompt.includes('请回复 OK') || prompt.includes('Reply with OK')) {
@@ -3065,6 +4396,8 @@ async function main() {
       eq(initialCfg.has_api_key, false, 'AI config starts without API key');
       eq((await api('PUT', '/ai/config', { enabled: true, base_url: '', model: '' })).status, 400, 'AI enable without endpoint rejected');
       eq((await api('PUT', '/ai/config', { base_url: 'ftp://example.com/v1', model: 'x' })).status, 400, 'AI invalid base URL rejected');
+      eq(errCode(await api('PUT', '/ai/config', { base_url: 'http://api.example.com/v1', model: 'x' })), 'invalid_input', 'AI non-loopback plaintext HTTP rejected');
+      eq(errCode(await api('PUT', '/ai/config', { base_url: 'http://localhost.evil.example/v1', model: 'x' })), 'invalid_input', 'AI loopback-looking hostname rejected');
       eq((await api('PUT', '/ai/config', { base_url: `http://127.0.0.1:${aiPort}/v1`, model: 'e2e-ai-model', timeout_seconds: 1 })).status, 400, 'AI invalid timeout rejected');
 
       const aiKeyMark = 'E2E_AI_KEY_SECRET_MARK';
@@ -3106,13 +4439,45 @@ async function main() {
       eq((await api('POST', '/ai/chat', { messages: [] })).status, 400, 'AI chat rejects empty messages');
       eq((await api('POST', '/ai/chat', { messages: [{ role: 'assistant', content: 'hi' }] })).status, 400, 'AI chat requires user message');
 
-      // Terminal assistant injected command-execution MCP tool: SSH success, AI review block, Pod path, validation.
+      // Terminal assistant injected command-execution MCP tool: SSH success, manual approval, denial, Pod path, validation.
       {
+        const chatWithToolApproval = async (params, decision = 'approve') => {
+          const approvalToken = `keybox_ai_${crypto.randomBytes(16).toString('hex')}`;
+          let done = false;
+          let approvals = 0;
+          const polling = (async () => {
+            while (!done) {
+              try {
+                const st = data(await api('GET', `/ai/tool-approvals?token=${encodeURIComponent(approvalToken)}`));
+                if (st.pending) {
+                  approvals += 1;
+                  data(await api('POST', '/ai/tool-approvals/decision', { token: approvalToken, id: st.pending.id, decision }));
+                }
+              } catch {
+                /* chat may finish between polls */
+              }
+              if (!done) await sleep(25);
+            }
+          })();
+          let res;
+          try {
+            res = await api('POST', '/ai/chat', { ...params, tool_approval_token: approvalToken });
+          } finally {
+            done = true;
+            await polling;
+          }
+          return { res, approvals };
+        };
+        const dataWithApproval = async (params, decision = 'approve') => {
+          const { res, approvals } = await chatWithToolApproval(params, decision);
+          return { body: data(res), approvals };
+        };
         const aiToolSshd = await startSshd(path.join(tmp, 'sshd-ai-tool'));
         let aiToolHost = null;
         let aiPodCfg = null;
         try {
           if (aiToolSshd) {
+            await pretrustSshdHost(aiToolSshd);
             const aiToolKey = data(await api('POST', '/keys', { name: 'e2e-ai-tool-key', type: 'ed25519' })).key;
             fs.writeFileSync(aiToolSshd.authorized, aiToolKey.public_key + '\n', { mode: 0o600 });
             aiToolHost = data(await api('POST', '/hosts', {
@@ -3124,11 +4489,12 @@ async function main() {
           aiPodCfg = data(await api('POST', '/kube/configs/import', { filenames: ['ai-tool-kube.yaml'] })).imported[0];
 
           if (aiToolHost) {
-            const toolChat = data(await api('POST', '/ai/chat', {
+            const { body: toolChat, approvals: toolApprovals } = await dataWithApproval({
               messages: [{ role: 'user', content: 'E2E_TOOL_RUN_TRIGGER 请运行检查命令' }],
               context: { kind: 'ssh', host_name: 'ai-tool-host', hostname: '127.0.0.1' },
               terminal_tool: { kind: 'ssh', host_id: aiToolHost.id },
-            }));
+            });
+            eq(toolApprovals, 0, 'AI-review auto-approved command executes without UI confirmation');
             check(toolChat.reply.includes('命令执行完成'), 'AI tool loop returns final assistant reply');
             eq(toolChat.tool_events.length, 1, 'AI tool loop reports one tool event');
             eq(toolChat.tool_events[0].name, 'execute_command', 'AI tool event name');
@@ -3139,12 +4505,110 @@ async function main() {
             check(Boolean(toolReq) && toolReq.body.includes('"tools"'), 'AI request injects execute_command tool schema');
             check(aiCaptured.some((c) => c.body.includes('"role":"tool"') && c.body.includes('"tool_call_id":"call_run_1"')), 'AI tool loop sends tool result back to model');
             check(aiCaptured.some((c) => c.body.includes('E2E_AI_TOOL_OUTPUT')), 'AI tool result contains command output');
+            check(aiCaptured.some((c) => c.body.includes('不要输出中间步骤') && c.body.includes('除非用户明确要求') && c.body.includes('连续多轮调用')), 'AI prompt focuses on results and supports multi-round tool use');
+            check(aiCaptured.some((c) => c.body.includes('完整的多行 shell 脚本') && c.body.includes('20 轮 / 60 次')), 'AI prompt documents script execution and larger command budget');
 
-            const blockedToolChat = data(await api('POST', '/ai/chat', {
+            const autoNoToken = data(await api('POST', '/ai/chat', {
+              messages: [{ role: 'user', content: 'E2E_TOOL_RUN_TRIGGER 自动审批无需弹窗' }],
+              context: { kind: 'ssh', host_name: 'ai-tool-host', hostname: '127.0.0.1' },
+              terminal_tool: { kind: 'ssh', host_id: aiToolHost.id },
+            }));
+            eq(autoNoToken.tool_events.length, 1, 'auto-approved command reports event');
+            eq(autoNoToken.tool_events[0].ok, true, 'auto-approved command executes without confirmation token');
+
+            // When automatic review is disabled there is no auto-approval, so model tool calls require explicit UI decisions.
+            data(await api('PUT', '/ai/config', { security_review_enabled: false }));
+            try {
+              const { body: skippedApproved, approvals: skippedApprovedCount } = await dataWithApproval({
+                messages: [{ role: 'user', content: 'E2E_TOOL_RUN_TRIGGER 无预审核时我会允许' }],
+                context: { kind: 'ssh', host_name: 'ai-tool-host', hostname: '127.0.0.1' },
+                terminal_tool: { kind: 'ssh', host_id: aiToolHost.id },
+              }, 'approve');
+              eq(skippedApprovedCount, 1, 'review-skipped command requires explicit approval');
+              eq(skippedApproved.tool_events[0].ok, true, 'approved review-skipped command executes');
+
+              const { body: deniedToolChat, approvals: deniedApprovals } = await dataWithApproval({
+                messages: [{ role: 'user', content: 'E2E_TOOL_RUN_TRIGGER 请运行命令但我会拒绝' }],
+                context: { kind: 'ssh', host_name: 'ai-tool-host', hostname: '127.0.0.1' },
+                terminal_tool: { kind: 'ssh', host_id: aiToolHost.id },
+              }, 'deny');
+              eq(deniedApprovals, 1, 'denied review-skipped command required a user decision');
+              eq(deniedToolChat.tool_events.length, 1, 'denied AI tool reports event');
+              eq(deniedToolChat.tool_events[0].ok, false, 'denied AI command is not executed');
+              eq(deniedToolChat.tool_events[0].error_code, 'user_denied', 'denied AI command error code');
+
+              const missingTokenChat = data(await api('POST', '/ai/chat', {
+                messages: [{ role: 'user', content: 'E2E_TOOL_RUN_TRIGGER 缺少确认令牌' }],
+                context: { kind: 'ssh', host_name: 'ai-tool-host' },
+                terminal_tool: { kind: 'ssh', host_id: aiToolHost.id },
+              }));
+              eq(missingTokenChat.tool_events.length, 1, 'missing approval token reports tool event');
+              eq(missingTokenChat.tool_events[0].ok, false, 'review-skipped command without token is not executed');
+              eq(missingTokenChat.tool_events[0].error_code, 'invalid_input', 'missing approval token error code');
+              eq(errCode(await api('GET', '/ai/tool-approvals?token=bad')), 'invalid_input', 'AI approval status rejects malformed token');
+              eq(errCode(await api('POST', '/ai/tool-approvals/decision', { token: 'keybox_ai_00000000000000000000000000000000', id: 'ait_missing', decision: 'approve' })), 'not_found', 'AI approval decision rejects unknown pending command');
+            } finally {
+              data(await api('PUT', '/ai/config', { security_review_enabled: true }));
+            }
+
+            const { body: scriptToolChat } = await dataWithApproval({
+              messages: [{ role: 'user', content: 'E2E_TOOL_SCRIPT_TRIGGER 请写脚本执行复杂任务' }],
+              context: { kind: 'ssh', host_name: 'ai-tool-host', hostname: '127.0.0.1' },
+              terminal_tool: { kind: 'ssh', host_id: aiToolHost.id },
+            });
+            eq(scriptToolChat.tool_events.length, 1, 'AI script tool reports one event');
+            eq(scriptToolChat.tool_events[0].ok, true, 'AI multi-line script executes successfully');
+            check(scriptToolChat.tool_events[0].output.includes('SCRIPT_1') && scriptToolChat.tool_events[0].output.includes('SCRIPT_2'), 'AI multi-line script returns loop output');
+            check(scriptToolChat.reply.includes('脚本执行完成'), 'AI script loop returns final reply');
+
+            const { body: textToolChat } = await dataWithApproval({
+              messages: [{ role: 'user', content: 'E2E_TOOL_TEXT_FORMAT_TRIGGER 请执行' }],
+              context: { kind: 'ssh', host_name: 'ai-tool-host', hostname: '127.0.0.1' },
+              terminal_tool: { kind: 'ssh', host_id: aiToolHost.id },
+            });
+            eq(textToolChat.tool_events.length, 1, 'AI text tool_call XML format parsed and executed');
+            check(textToolChat.tool_events[0].output.includes('E2E_TEXT_TOOL_OK'), 'AI text tool_call output returned');
+            eq(textToolChat.reply, '文本格式工具调用完成。', 'AI text tool_call final reply parsed cleanly');
+
+            const { body: fencedToolChat } = await dataWithApproval({
+              messages: [{ role: 'user', content: 'E2E_TOOL_FENCED_JSON_TRIGGER 请执行' }],
+              context: { kind: 'ssh', host_name: 'ai-tool-host', hostname: '127.0.0.1' },
+              terminal_tool: { kind: 'ssh', host_id: aiToolHost.id },
+            });
+            eq(fencedToolChat.tool_events.length, 1, 'AI fenced JSON tool call parsed and executed');
+            check(fencedToolChat.tool_events[0].output.includes('E2E_FENCED_TOOL_OK'), 'AI fenced JSON tool output returned');
+            eq(fencedToolChat.reply, '围栏 JSON 工具调用完成。', 'AI fenced JSON tool final reply');
+
+            const { body: xmlToolChat } = await dataWithApproval({
+              messages: [{ role: 'user', content: 'E2E_TOOL_XML_TRIGGER 请执行' }],
+              context: { kind: 'ssh', host_name: 'ai-tool-host', hostname: '127.0.0.1' },
+              terminal_tool: { kind: 'ssh', host_id: aiToolHost.id },
+            });
+            eq(xmlToolChat.tool_events.length, 1, 'AI function_calls/invoke XML tool call parsed and executed');
+            check(xmlToolChat.tool_events[0].output.includes('E2E_XML_TOOL_OK'), 'AI XML invoke tool output returned');
+            eq(xmlToolChat.reply, 'XML 工具调用完成。', 'AI XML invoke final reply');
+
+            const { body: multiToolChat, approvals: multiApprovals } = await dataWithApproval({
+              messages: [{ role: 'user', content: 'E2E_TOOL_MULTI_TRIGGER 请连续查询数据' }],
+              context: { kind: 'ssh', host_name: 'ai-tool-host', hostname: '127.0.0.1' },
+              terminal_tool: { kind: 'ssh', host_id: aiToolHost.id },
+            });
+            eq(multiApprovals, 0, 'auto-approved multi-round AI commands execute without per-command UI');
+            eq(multiToolChat.tool_events.length, 2, 'AI tool loop supports multiple rounds');
+            eq(multiToolChat.tool_events[0].ok, true, 'AI multi-round first command succeeds');
+            eq(multiToolChat.tool_events[1].ok, true, 'AI multi-round second command succeeds');
+            check(multiToolChat.tool_events[0].output.includes('E2E_MULTI_ONE'), 'AI multi-round first output returned');
+            check(multiToolChat.tool_events[1].output.includes('E2E_MULTI_TWO'), 'AI multi-round second output returned');
+            check(multiToolChat.reply.includes('多轮工具调用结果'), 'AI multi-round returns final assistant reply');
+            check(aiCaptured.some((c) => c.body.includes('"tool_call_id":"call_multi_1"') && c.body.includes('"tool_call_id":"call_multi_2"')), 'AI multi-round sends all tool results back to model');
+
+            const blockedResponse = await chatWithToolApproval({
               messages: [{ role: 'user', content: 'E2E_TOOL_BLOCK_TRIGGER 请清理临时目录' }],
               context: { kind: 'ssh', host_name: 'ai-tool-host' },
               terminal_tool: { kind: 'ssh', host_id: aiToolHost.id },
-            }));
+            });
+            const blockedToolChat = data(blockedResponse.res);
+            eq(blockedResponse.approvals, 0, 'AI-review-blocked command never reaches user execution prompt');
             eq(blockedToolChat.tool_events.length, 1, 'AI blocked tool still reports event');
             eq(blockedToolChat.tool_events[0].blocked, true, 'AI review blocks dangerous tool command');
             eq(blockedToolChat.tool_events[0].ok, false, 'AI blocked tool command is not executed');
@@ -3152,11 +4616,12 @@ async function main() {
           }
 
           if (aiPodCfg) {
-            const podToolChat = data(await api('POST', '/ai/chat', {
+            const { body: podToolChat, approvals: podApprovals } = await dataWithApproval({
               messages: [{ role: 'user', content: 'E2E_POD_TOOL_RUN_TRIGGER 请检查 Pod' }],
               context: { kind: 'pod', pod_cluster: 'ai-tool-cluster', pod_namespace: 'prod', pod_name: 'web-0', pod_container: 'app' },
               terminal_tool: { kind: 'pod', cluster_id: aiPodCfg.id, namespace: 'prod', pod: 'web-0', container: 'app' },
-            }));
+            });
+            eq(podApprovals, 0, 'auto-approved AI Pod command executes without UI confirmation');
             eq(podToolChat.tool_events.length, 1, 'AI Pod tool event reported');
             eq(podToolChat.tool_events[0].ok, true, 'AI Pod tool command executed');
             check(podToolChat.tool_events[0].output.includes('FAKE_KUBECTL_OK'), 'AI Pod tool returns kubectl exec output');
@@ -3165,10 +4630,10 @@ async function main() {
             check(!podToolChat.reply.includes('E2E_AI_TOOL_KUBE_SECRET'), 'AI Pod tool never exposes kubeconfig secret');
           }
 
-          const invalidToolTarget = await api('POST', '/ai/chat', {
+          const invalidToolTarget = (await chatWithToolApproval({
             messages: [{ role: 'user', content: 'hi' }],
             terminal_tool: { kind: 'pod', cluster_id: 1 },
-          });
+          })).res;
           eq(errCode(invalidToolTarget), 'invalid_input', 'AI terminal tool rejects malformed Pod target');
         } finally {
           if (aiToolSshd) aiToolSshd.stop();
@@ -3226,7 +4691,7 @@ async function main() {
 
       // Raw DB encryption check for AI config.
       if (DatabaseSync) {
-        const db = new DatabaseSync(path.join(dataDir, 'keymaker.db'));
+        const db = new DatabaseSync(path.join(dataDir, 'keybox.db'));
         const row = db.prepare('SELECT base_url, api_key_enc, model FROM ai_config WHERE id = 1').get();
         db.close();
         check(Boolean(row), 'AI config row stored in SQLite');
@@ -3264,6 +4729,7 @@ async function main() {
         client_name: 'REQ_AUDIT_MCP_CLIENT',
         client_version: '9.9',
         fingerprint: reqAuditFp,
+        auto_approval_key: 'REQ_AUDIT_AUTO_KEY_SECRET_0123456789abcdef',
         duration_seconds: 120,
         message: 'audit token=REQ_AUDIT_MESSAGE_SECRET',
         commands: [{ tool: 'ssh_exec', host_id: reqAuditHost.id, command: 'echo TOKEN=REQ_AUDIT_CMD_SECRET && deploy' }],
@@ -3305,6 +4771,7 @@ async function main() {
       check(!(reqMcpEntry.payload || '').includes('REQ_AUDIT_FP_SECRET_MARK_0001'), 'request audit redacts requester fingerprint');
       check(!(reqMcpEntry.payload || '').includes('REQ_AUDIT_CMD_SECRET'), 'request audit redacts command inline secret');
       check(!(reqMcpEntry.payload || '').includes('REQ_AUDIT_MESSAGE_SECRET'), 'request audit redacts message inline secret');
+      check(!(reqMcpEntry.payload || '').includes('REQ_AUDIT_AUTO_KEY_SECRET'), 'request audit redacts auto_approval_key');
     }
     const reqPollEntry = reqLogs.find((r) => r.source === 'mcp' && r.path === '/mcp/auth/status' && r.status === 404);
     check(Boolean(reqPollEntry), 'request audit records failed MCP status poll');
@@ -3316,9 +4783,9 @@ async function main() {
     const reqLogText = JSON.stringify(reqLogs);
     const requestSecrets = [
       'REQ_AUDIT_PASSWORD_MARK', 'REQ_AUDIT_SUDO_MARK', 'REQ_AUDIT_NOTE_SECRET', 'REQ_AUDIT_FP_SECRET_MARK_0001',
-      'REQ_AUDIT_CMD_SECRET', 'REQ_AUDIT_MESSAGE_SECRET', 'REQ_AUDIT_LOCK_PASS_MARK', 'REQ_AUDIT_POLL_SECRET_MARK',
+      'REQ_AUDIT_CMD_SECRET', 'REQ_AUDIT_MESSAGE_SECRET', 'REQ_AUDIT_AUTO_KEY_SECRET', 'REQ_AUDIT_LOCK_PASS_MARK', 'REQ_AUDIT_POLL_SECRET_MARK',
       'E2E_AI_KEY_SECRET_MARK', 'E2E_AI_TERM_SECRET_MARK', 'E2E_AI_CMD_SECRET_MARK', 'E2E_AI_FP_SECRET_MARK_0001',
-      'Changed-Pass-9', 'Db-Secret-10', 'ext-pass-1', 'e2e-master-pass-2', 'E2E_SUPER_SECRET_KUBE_TOKEN',
+      'Changed-Pass-9', 'Db-Secret-10', 'ext-pass-1', 'e2e-master-pass-2', 'E2E_SUPER_SECRET_KUBE_TOKEN', 'E2E_PASSWORD_VAULT_SECRET_MARK!', 'E2E_PASSWORD_VAULT_NEW_SECRET!',
       ...(globalThis.__mcpFingerprints || []),
     ];
     let reqLeaked = false;
@@ -3327,7 +4794,7 @@ async function main() {
     }
     check(!reqLeaked, 'request audit entries never contain raw secrets or fingerprints');
     if (DatabaseSync) {
-      const db = new DatabaseSync(path.join(dataDir, 'keymaker.db'));
+      const db = new DatabaseSync(path.join(dataDir, 'keybox.db'));
       const rows = db.prepare('SELECT source, method, path, query, operation, client, payload, error_code, error_message FROM request_log').all();
       db.close();
       check(rows.length > 0, 'request audit rows exist in SQLite');
@@ -3345,15 +4812,16 @@ async function main() {
   step('audit log');
   const audit = data(await api('GET', '/audit?limit=500')).entries;
   const actions = new Set(audit.map((e) => e.action));
-  const expectedActions = ['vault.setup', 'vault.unlock', 'vault.lock', 'vault.change_password', 'key.create', 'key.export', 'key.rotate', 'key.expire', 'host.create', 'host.update', 'host.import', 'host.password_revealed', 'key.passphrase_changed', 'key.passphrase_revealed', 'key.config_bind', 'port_forward.create', 'port_forward.update', 'port_forward.delete', 'kube_config.import', 'kube_config.update', 'kube_config.export', 'kube_config.delete', 'host_group.create', 'host_group.rename', 'host_group.assign', 'host_group.delete', 'host_group.jump', 'ai.config_update'];
+  const expectedActions = ['vault.setup', 'vault.unlock', 'vault.lock', 'vault.change_password', 'key.create', 'key.export', 'key.rotate', 'key.expire', 'host.create', 'host.update', 'host.import', 'host.password_revealed', 'key.passphrase_changed', 'key.passphrase_revealed', 'key.config_bind', 'port_forward.create', 'port_forward.update', 'port_forward.delete', 'kube_config.import', 'kube_config.update', 'kube_config.export', 'kube_config.delete', 'host_group.create', 'host_group.rename', 'host_group.assign', 'host_group.delete', 'host_group.jump', 'ai.config_update', 'password.create', 'password.update', 'password.revealed', 'password.delete', 'password_group.create', 'password_group.rename', 'password_group.assign', 'password_group.delete'];
   if (globalThis.__sawConnectAudit) expectedActions.push('host.connect');
   if (sshdFixtureRan) expectedActions.push('ssh.connect', 'ssh.upload', 'ssh.download');
-  if (globalThis.__sawMcpAudit) expectedActions.push('mcp.authorize', 'mcp.deny', 'mcp.revoke', 'mcp.ssh_exec', 'mcp.kubectl');
+  if (globalThis.__sawMcpAudit) expectedActions.push('mcp.authorize', 'mcp.deny', 'mcp.revoke', 'mcp.extend', 'mcp.ssh_exec', 'mcp.kubectl');
   if (globalThis.__sawKubeClusterAudit) expectedActions.push('kube_config.jump');
   if (globalThis.__sawKubeClusterAudit && process.platform === 'darwin') expectedActions.push('kube_config.pod_connect');
   if (globalThis.__sawUiLockAudit) expectedActions.push('ui.lock', 'ui.unlock', 'ui.settings');
-  if (globalThis.__sawMcpAutoAudit) expectedActions.push('mcp.auto_rule', 'mcp.auto_approve', 'mcp.auto_rule_revoke');
+  if (globalThis.__sawMcpAutoAudit) expectedActions.push('mcp.auto_rule', 'mcp.auto_rule_extend', 'mcp.auto_approve', 'mcp.auto_rule_revoke');
   if (globalThis.__sawHostMergeAudit) expectedActions.push('host.merge');
+  if (globalThis.__sawNetworkSettingsAudit) expectedActions.push('settings.network_update');
   for (const expected of expectedActions) {
     check(actions.has(expected), `audit contains ${expected}`);
   }
@@ -3382,6 +4850,255 @@ async function main() {
   const finalHosts = data(await api('GET', '/hosts')).hosts;
   eq(finalHosts.find((h) => h.id === host1.id).key_id, null, 'host unlinked when key deleted');
   eq(errCode(await api('DELETE', `/keys/${key2.id}`)), 'key_active', 'active key delete requires force');
+
+  // -------------------------------------------------------------------------
+  step('system ssh takeover (agent + askpass + approval + cleanup)');
+  {
+    const tkSshd = await startSshd(path.join(tmp, 'sshd-takeover'));
+    if (!tkSshd) {
+      console.log('  (sshd or ssh-keygen unavailable, skipping system ssh takeover checks)');
+    } else {
+      try {
+        await pretrustSshdHost(tkSshd);
+        const tkKnownHosts = path.join(tmp, 'takeover_known_hosts');
+        {
+          const [tkType, tkPub] = fs.readFileSync(`${tkSshd.hostKey}.pub`, 'utf8').trim().split(/\s+/);
+          fs.writeFileSync(tkKnownHosts, `[127.0.0.1]:${tkSshd.port} ${tkType} ${tkPub}\n`, { mode: 0o600 });
+        }
+        const tkKey = data(await api('POST', '/keys', { name: 'takeover-key', type: 'ed25519' })).key;
+        fs.appendFileSync(tkSshd.authorized, tkKey.public_key + '\n');
+        const tkHost = data(await api('POST', '/hosts', {
+          name: 'takeover-host', hostname: '127.0.0.1', port: tkSshd.port, username: tkSshd.username,
+          auth_type: 'key', key_id: tkKey.id,
+        })).host;
+        const exported = data(await api('POST', `/keys/${tkKey.id}/export`, { filename: 'takeover_export_key', overwrite: true }));
+        check(fs.existsSync(exported.deployment.path), 'takeover test exported a private key file before enabling');
+
+        const enabled = data(await api('POST', '/ssh-takeover/enable', {}));
+        eq(enabled.status.enabled, true, 'takeover enable status reports enabled');
+        check(enabled.removed_paths.includes(exported.deployment.path), 'takeover enable reports cleanup of exported private key');
+        check(!fs.existsSync(exported.deployment.path) && !fs.existsSync(`${exported.deployment.path}.pub`), 'exported private/public key files removed by takeover enable');
+        eq(data(await api('GET', '/status')).counts.deployments, 0, 'all deployment records cleaned when takeover enabled');
+        eq(data(await api('GET', `/keys/${tkKey.id}`)).deployments.length, 0, 'key no longer lists exported deployment');
+        const cfg = fs.readFileSync(path.join(sshDir, 'config'), 'utf8');
+        check(!cfg.includes('takeover_export_key'), 'ssh config no longer references exported private key path');
+        check(!cfg.includes('PRIVATE KEY'), 'ssh config contains no private key material');
+        const hostBlockRe = new RegExp(`Host ${tkHost.name}\\n(?:.*\\n)*?\\s+IdentityAgent (\\S+) # keybox-managed`);
+        const agentMatch = cfg.match(hostBlockRe);
+        check(Boolean(agentMatch), 'ssh config binds managed key host to Keybox IdentityAgent');
+        check(cfg.includes('IdentityFile none # keybox-managed'), 'ssh config suppresses default identities without storing key files');
+        check(!cfg.includes('IdentitiesOnly'), 'ssh config does not use IdentitiesOnly (which would hide agent identities)');
+        data(await api('PATCH', `/hosts/${tkHost.id}`, { ignore_known_hosts: true }));
+        const cfgIgnored = fs.readFileSync(path.join(sshDir, 'config'), 'utf8');
+        check(/Host takeover-host[\s\S]*?StrictHostKeyChecking no # keybox-managed/.test(cfgIgnored), 'ignore_known_hosts writes StrictHostKeyChecking no for system ssh');
+        check(/Host takeover-host[\s\S]*?UserKnownHostsFile \/dev\/null # keybox-managed/.test(cfgIgnored), 'ignore_known_hosts writes UserKnownHostsFile /dev/null for system ssh');
+        data(await api('PATCH', `/hosts/${tkHost.id}`, { ignore_known_hosts: false }));
+        check(!fs.readFileSync(path.join(sshDir, 'config'), 'utf8').includes('StrictHostKeyChecking no'), 'disabling ignore_known_hosts removes system ssh skip directives');
+        const st0 = data(await api('GET', '/ssh-takeover/status'));
+        check(st0.shell_integration_installed && fs.existsSync(st0.shim_path) && fs.existsSync(st0.askpass_path), 'takeover shell shim and askpass helper installed');
+        check(fs.readFileSync(st0.shim_path, 'utf8').includes('--ssh-shim'), 'shim points at keybox --ssh-shim mode');
+        const rcInstalled = ['.zshrc', '.bashrc', '.bash_profile', '.profile']
+          .map((f) => path.join(tmp, f))
+          .some((f) => fs.existsSync(f) && fs.readFileSync(f, 'utf8').includes('keybox ssh takeover'));
+        check(rcInstalled, 'takeover shell rc block installed under isolated home');
+
+        const waitPending = async (predicate, timeoutMs = 8000) => {
+          const started = Date.now();
+          while (Date.now() - started < timeoutMs) {
+            const list = data(await api('GET', '/ssh-takeover/requests')).requests;
+            const found = list.find(predicate);
+            if (found) return found;
+            await sleep(80);
+          }
+          return null;
+        };
+        const runSsh = (target) => new Promise((resolve) => {
+          const child = spawn('/usr/bin/ssh', [
+            '-F', path.join(sshDir, 'config'), '-o', `UserKnownHostsFile=${tkKnownHosts}`,
+            '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', target, 'echo TAKEOVER_E2E_OK',
+          ], { stdio: ['ignore', 'pipe', 'pipe'] });
+          let out = '';
+          let err = '';
+          let done = false;
+          const finish = (res) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve(res);
+          };
+          child.stdout.on('data', (d) => { out += d.toString(); });
+          child.stderr.on('data', (d) => { err += d.toString(); });
+          child.on('error', (e) => finish({ code: -1, out, err: err + e.message }));
+          child.on('exit', (code) => finish({ code, out, err }));
+          const timer = setTimeout(() => {
+            try { child.kill('SIGKILL'); } catch { /* ignore */ }
+            finish({ code: -2, out, err: err + ' timed out' });
+          }, 15000);
+        });
+
+        // First system ssh to the host: must wait for the in-app approval.
+        const firstSsh = runSsh(tkHost.name);
+        const pending1 = await waitPending((r) => r.host_id === tkHost.id);
+        check(Boolean(pending1), 'first system ssh on a host creates an approval request');
+        if (pending1) {
+          eq(pending1.auth_type, 'key', 'approval request reports key auth');
+          eq(pending1.host_name, tkHost.name, 'approval request reports host name');
+          eq(pending1.action, '公钥签名认证', 'approval request reports sign action');
+          data(await api('POST', `/ssh-takeover/requests/${pending1.id}/approve`, {}));
+        }
+        const sshRes1 = await firstSsh;
+        eq(sshRes1.code, 0, `first approved system ssh succeeds (${sshRes1.err.trim()})`);
+        check(sshRes1.out.includes('TAKEOVER_E2E_OK'), 'system ssh command executed via Keybox-signed key');
+
+        // Second ssh in the same terminal session: auto-approved, no pending request.
+        const secondSsh = runSsh(tkHost.name);
+        let strayPending = null;
+        for (let i = 0; i < 6; i += 1) {
+          await sleep(100);
+          const stray = data(await api('GET', '/ssh-takeover/requests')).requests.find((r) => r.host_id === tkHost.id);
+          if (stray) { strayPending = stray; break; }
+        }
+        if (strayPending) {
+          await api('POST', `/ssh-takeover/requests/${strayPending.id}/deny`, {});
+        }
+        const sshRes2 = await secondSsh;
+        check(!strayPending, 'second ssh in the same terminal session does not prompt again');
+        eq(sshRes2.code, 0, `second system ssh auto-approved in same terminal session (${sshRes2.err.trim()})`);
+        check(sshRes2.out.includes('TAKEOVER_E2E_OK'), 'second system ssh executes command');
+
+        // Password auth: askpass helper + same-session auto approval.
+        const pwPass = 'E2E-Takeover-Pass-1!';
+        const pwHost = data(await api('POST', '/hosts', {
+          name: 'takeover-pw-host', hostname: '127.0.0.2', port: tkSshd.port, username: tkSshd.username,
+          auth_type: 'password', password: pwPass,
+        })).host;
+        const cfgPw = fs.readFileSync(path.join(sshDir, 'config'), 'utf8');
+        check(/Host takeover-pw-host[\s\S]*?IdentityAgent none # keybox-managed/.test(cfgPw), 'password host config disables agent');
+        check(/Host takeover-pw-host[\s\S]*?PubkeyAuthentication no # keybox-managed/.test(cfgPw), 'password host config disables pubkey auth');
+        check(/Host takeover-pw-host[\s\S]*?PreferredAuthentications password,keyboard-interactive # keybox-managed/.test(cfgPw), 'password host config prefers password auth');
+        check(pwHost.key_id === null && pwHost.auth_type === 'password', 'password host stored without key');
+
+        const runAskpass = (host, prompt) => new Promise((resolve) => {
+          const child = spawn(st0.askpass_path, [prompt], {
+            env: {
+              ...process.env,
+              KEYBOX_TAKEOVER_SOCKET_DIR: st0.socket_dir,
+              KEYBOX_ASKPASS_HOST_ID: String(host.id),
+              KEYBOX_ASKPASS_TARGET: host.name,
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let out = '';
+          let err = '';
+          let done = false;
+          const finish = (res) => { if (done) return; done = true; clearTimeout(timer); resolve(res); };
+          child.stdout.on('data', (d) => { out += d.toString(); });
+          child.stderr.on('data', (d) => { err += d.toString(); });
+          child.on('error', (e) => finish({ code: -1, out, err: err + e.message }));
+          child.on('exit', (code) => finish({ code, out, err }));
+          const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } finish({ code: -2, out, err: err + ' timed out' }); }, 15000);
+        });
+        const pwFirst = runAskpass(pwHost, `${tkSshd.username}@127.0.0.2's password: `);
+        const pwPending = await waitPending((r) => r.host_id === pwHost.id);
+        check(Boolean(pwPending), 'first askpass password request creates an approval request');
+        if (pwPending) {
+          eq(pwPending.auth_type, 'password', 'approval request reports password auth');
+          eq(pwPending.action, '获取登录密码', 'approval request reports password action');
+          data(await api('POST', `/ssh-takeover/requests/${pwPending.id}/approve`, {}));
+        }
+        const pwRes1 = await pwFirst;
+        eq(pwRes1.code, 0, 'askpass helper returns password after approval');
+        eq(pwRes1.out.trim(), pwPass, 'askpass helper prints decrypted host password');
+        const pwRes2 = await runAskpass(pwHost, `${tkSshd.username}@127.0.0.2's password: `);
+        eq(pwRes2.code, 0, 'second askpass request succeeds');
+        eq(pwRes2.out.trim(), pwPass, 'second askpass request auto-approved in same terminal session');
+
+        // Denied request must not reveal the password.
+        const denyHost = data(await api('POST', '/hosts', {
+          name: 'takeover-deny-host', hostname: '127.0.0.3', port: tkSshd.port, username: tkSshd.username,
+          auth_type: 'password', password: 'E2E-Deny-Pass-2!',
+        })).host;
+        const denyAsk = runAskpass(denyHost, `${tkSshd.username}@127.0.0.3's password: `);
+        const denyPending = await waitPending((r) => r.host_id === denyHost.id);
+        check(Boolean(denyPending), 'password request for denied host creates approval request');
+        if (denyPending) {
+          data(await api('POST', `/ssh-takeover/requests/${denyPending.id}/deny`, {}));
+        }
+        const denyRes = await denyAsk;
+        check(denyRes.code !== 0, 'denied askpass request fails');
+        check(!denyRes.out.includes('E2E-Deny-Pass-2!'), 'denied askpass output contains no password');
+        check(!denyRes.err.includes('E2E-Deny-Pass-2!'), 'denied askpass stderr contains no password');
+
+        // SSH takeover security policy: deny blocks without prompting, allow bypasses approval.
+        let tkPol = data(await api('PUT', `/security-policies/hosts/${denyHost.id}`, { ssh_mode: 'deny' }));
+        const denyPolicyState = tkPol.devices.find((d) => d.id === denyHost.id);
+        eq(denyPolicyState.ssh_override, 'deny', 'takeover device SSH policy override saved');
+        eq(denyPolicyState.ssh_effective, 'deny', 'takeover device SSH policy effective deny');
+        const policyDenyRes = await runAskpass(denyHost, `${tkSshd.username}@127.0.0.3's password: `);
+        check(policyDenyRes.code !== 0, 'SSH policy deny fails askpass immediately');
+        check(policyDenyRes.err.includes('policy_denied'), 'SSH policy deny reports policy_denied');
+        check(!policyDenyRes.out.includes('E2E-Deny-Pass-2!'), 'SSH policy deny reveals no password');
+        check(!data(await api('GET', '/ssh-takeover/requests')).requests.some((r) => r.host_id === denyHost.id), 'SSH policy deny creates no approval request');
+
+        tkPol = data(await api('PUT', `/security-policies/hosts/${denyHost.id}`, { ssh_mode: 'allow' }));
+        eq(tkPol.devices.find((d) => d.id === denyHost.id).ssh_effective, 'allow', 'takeover device SSH policy effective allow');
+        const policyAllowRes = await runAskpass(denyHost, `${tkSshd.username}@127.0.0.3's password: `);
+        eq(policyAllowRes.code, 0, 'SSH policy allow succeeds without approval');
+        eq(policyAllowRes.out.trim(), 'E2E-Deny-Pass-2!', 'SSH policy allow returns password');
+        check(!data(await api('GET', '/ssh-takeover/requests')).requests.some((r) => r.host_id === denyHost.id), 'SSH policy allow creates no approval request');
+
+        tkPol = data(await api('PUT', `/security-policies/hosts/${denyHost.id}`, { ssh_mode: null }));
+        eq(tkPol.devices.find((d) => d.id === denyHost.id).ssh_override, null, 'takeover device SSH policy override cleared');
+        eq(tkPol.devices.find((d) => d.id === denyHost.id).ssh_effective, 'approve', 'takeover device SSH policy falls back to global approve');
+
+        // Shim decides whether to force SSH_ASKPASS based on the requested host auth type.
+        const fakeSsh = path.join(tmp, 'takeover-fake-ssh.sh');
+        fs.writeFileSync(fakeSsh, '#!/bin/sh\necho "ASKPASS=${SSH_ASKPASS:-} REQ=${SSH_ASKPASS_REQUIRE:-} HOST=${KEYBOX_ASKPASS_HOST_ID:-}"\n', { mode: 0o755 });
+        const shimEnv = { ...process.env, KEYBOX_TAKEOVER_SOCKET_DIR: st0.socket_dir, KEYBOX_TAKEOVER_STATE: st0.state_path, KEYBOX_TAKEOVER_ASKPASS: st0.askpass_path };
+        delete shimEnv.SSH_ASKPASS;
+        delete shimEnv.SSH_ASKPASS_REQUIRE;
+        delete shimEnv.KEYBOX_ASKPASS_HOST_ID;
+        const runShim = (args) => new Promise((resolve) => {
+          const child = spawn(binary, ['--ssh-shim', fakeSsh, ...args], { env: shimEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+          let out = '';
+          child.stdout.on('data', (d) => { out += d.toString(); });
+          child.on('exit', (code) => resolve({ code, out }));
+          child.on('error', () => resolve({ code: -1, out: '' }));
+        });
+        const shimPw = await runShim([pwHost.name]);
+        check(shimPw.out.includes(`ASKPASS=${st0.askpass_path}`) && shimPw.out.includes(`REQ=force`) && shimPw.out.includes(`HOST=${pwHost.id}`), 'shim enables askpass for Keybox password hosts');
+        const shimKey = await runShim([tkHost.name]);
+        check(shimKey.out.includes('ASKPASS= ') && !shimKey.out.includes('REQ=force'), 'shim leaves key-auth hosts untouched');
+
+        // Audit records takeover events without secrets.
+        const tkAudit = data(await api('GET', '/audit?limit=300')).entries;
+        const tkActions = new Set(tkAudit.map((e) => e.action));
+        for (const expected of ['ssh_takeover.apply', 'ssh_takeover.sign', 'ssh_takeover.password', 'ssh_takeover.approved', 'ssh_takeover.denied']) {
+          check(tkActions.has(expected), `takeover audit contains ${expected}`);
+        }
+        const tkOnlyAuditText = JSON.stringify(tkAudit.filter((e) => String(e.action || '').startsWith('ssh_takeover')));
+        check(!tkOnlyAuditText.includes(pwPass) && !tkOnlyAuditText.includes('E2E-Deny-Pass-2!') && !tkOnlyAuditText.includes(exported.deployment.path), 'takeover audit never contains passwords or exported key paths');
+
+        // Disable removes managed config directives, listeners, state and shell integration.
+        const disabled = data(await api('POST', '/ssh-takeover/disable', {}));
+        eq(disabled.status.enabled, false, 'takeover disable reports disabled');
+        const cfgDisabled = fs.readFileSync(path.join(sshDir, 'config'), 'utf8');
+        eq((cfgDisabled.match(/keybox-managed/g) || []).length, 0, 'disable removes Keybox-managed ssh config lines');
+        const leftSockets = fs.existsSync(st0.socket_dir) ? fs.readdirSync(st0.socket_dir).filter((f) => f.endsWith('.sock')) : [];
+        eq(leftSockets.length, 0, 'disable removes agent and askpass sockets');
+        check(!fs.existsSync(st0.shim_path) && !fs.existsSync(st0.askpass_path), 'disable removes shim and askpass scripts');
+        check(!fs.existsSync(st0.state_path), 'disable removes takeover host state file');
+        const rcLeft = ['.zshrc', '.bashrc', '.bash_profile', '.profile']
+          .map((f) => path.join(tmp, f))
+          .filter((f) => fs.existsSync(f))
+          .some((f) => fs.readFileSync(f, 'utf8').includes('keybox ssh takeover'));
+        check(!rcLeft, 'disable removes shell rc takeover block');
+        eq(data(await api('GET', '/status')).ssh_takeover_enabled, false, 'status reports takeover disabled');
+      } finally {
+        tkSshd.stop();
+      }
+    }
+  }
 }
 
 try {

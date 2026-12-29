@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(keymaker VERSION 1.0.0 LANGUAGES CXX)
+project(keybox VERSION 1.0.0 DESCRIPTION "Local-first SSH key and credential manager" LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,8 +13,8 @@ if(APPLE)
 endif()
 include_directories("${CMAKE_CURRENT_SOURCE_DIR}/src")
 
-option(KEYMAKER_BUILD_GUI "Build the native WebView window (disable for server-only builds)" ON)
-option(KEYMAKER_BUILD_TESTS "Build unit tests" ON)
+option(KEYBOX_BUILD_GUI "Build the native WebView window (disable for server-only builds)" ON)
+option(KEYBOX_BUILD_TESTS "Build unit tests" ON)
 
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(SQLite3 REQUIRED)
@@ -25,7 +25,7 @@ if(PkgConfig_FOUND)
   pkg_check_modules(LIBSSH2 QUIET IMPORTED_TARGET libssh2)
 endif()
 if(TARGET PkgConfig::LIBSSH2)
-  set(KEYMAKER_LIBSSH2_TARGET PkgConfig::LIBSSH2)
+  set(KEYBOX_LIBSSH2_TARGET PkgConfig::LIBSSH2)
 else()
   find_path(LIBSSH2_INCLUDE_DIR NAMES libssh2.h)
   find_library(LIBSSH2_LIBRARY NAMES ssh2 libssh2)
@@ -36,7 +36,7 @@ else()
   set_target_properties(LIBSSH2::LIBSSH2 PROPERTIES
     IMPORTED_LOCATION "${LIBSSH2_LIBRARY}"
     INTERFACE_INCLUDE_DIRECTORIES "${LIBSSH2_INCLUDE_DIR}")
-  set(KEYMAKER_LIBSSH2_TARGET LIBSSH2::LIBSSH2)
+  set(KEYBOX_LIBSSH2_TARGET LIBSSH2::LIBSSH2)
 endif()
 find_program(NODE_EXECUTABLE node)
 
@@ -56,23 +56,24 @@ if(EXISTS "${WEB_DIST}/index.html" AND NODE_EXECUTABLE)
     DEPENDS ${WEB_DIST_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_assets.mjs"
     COMMENT "Embedding web UI assets"
     VERBATIM)
-  message(STATUS "Keymaker: embedding web UI from ${WEB_DIST}")
+  message(STATUS "Keybox: embedding web UI from ${WEB_DIST}")
 else()
-  message(STATUS "Keymaker: web/dist not found - embedded UI is empty. Build it with scripts/build.sh or use --web-dir.")
+  message(STATUS "Keybox: web/dist not found - embedded UI is empty. Build it with scripts/build.sh or use --web-dir.")
   file(WRITE "${EMBED_CPP}"
 "#include \"embedded_assets.h\"
-namespace km::assets {
+namespace keybox::assets {
 const Asset* find(std::string_view) { return nullptr; }
 const Asset* find_or_spa(std::string_view) { return nullptr; }
 bool has_assets() { return false; }
-} // namespace km::assets
+} // namespace keybox::assets
 ")
 endif()
 
 # ---------------------------------------------------------------------------
 # Core library (C++17 + OpenSSL + SQLite)
 # ---------------------------------------------------------------------------
-add_library(keymaker_core STATIC
+add_library(keybox_core STATIC
+  src/core/agent_config.cpp
   src/core/ai.cpp
   src/core/app_attention.cpp
   src/core/bcrypt_pbkdf.cpp
@@ -84,60 +85,65 @@ add_library(keymaker_core STATIC
   src/core/mcp.cpp
   src/core/netprobe.cpp
   src/core/proc.cpp
+  src/core/proxy.cpp
   src/core/redact.cpp
   src/core/pod_terminal.cpp
   src/core/service.cpp
   src/core/ssh_client.cpp
   src/core/sshconfig.cpp
   src/core/sshkey.cpp
+  src/core/ssh_takeover.cpp
   src/core/terminal.cpp
 )
-target_include_directories(keymaker_core PUBLIC
+target_include_directories(keybox_core PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
   "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 if(TARGET SQLite3::SQLite3)
-  set(KEYMAKER_SQLITE_TARGET SQLite3::SQLite3)
+  set(KEYBOX_SQLITE_TARGET SQLite3::SQLite3)
 else()
-  set(KEYMAKER_SQLITE_TARGET SQLite::SQLite3)
+  set(KEYBOX_SQLITE_TARGET SQLite::SQLite3)
 endif()
-target_link_libraries(keymaker_core PUBLIC OpenSSL::Crypto ${KEYMAKER_SQLITE_TARGET} Threads::Threads ${KEYMAKER_LIBSSH2_TARGET} CURL::libcurl)
+target_link_libraries(keybox_core PUBLIC OpenSSL::Crypto ${KEYBOX_SQLITE_TARGET} Threads::Threads ${KEYBOX_LIBSSH2_TARGET} CURL::libcurl)
+if(WIN32)
+  target_link_libraries(keybox_core PUBLIC iphlpapi ws2_32)
+endif()
 if(APPLE)
-  target_sources(keymaker_core PRIVATE src/core/platform_auth.mm)
+  target_sources(keybox_core PRIVATE src/core/platform_auth.mm)
   set_source_files_properties(src/core/platform_auth.mm PROPERTIES LANGUAGE OBJCXX COMPILE_OPTIONS "-fobjc-arc;-Wno-deprecated-declarations")
-  target_link_libraries(keymaker_core PUBLIC "-framework LocalAuthentication" "-framework Security" "-framework Foundation")
+  target_link_libraries(keybox_core PUBLIC "-framework LocalAuthentication" "-framework LocalAuthenticationEmbeddedUI" "-framework Security" "-framework AppKit" "-framework Foundation" "-framework CFNetwork")
 else()
-  target_sources(keymaker_core PRIVATE src/core/platform_auth.cpp)
+  target_sources(keybox_core PRIVATE src/core/platform_auth.cpp)
 endif()
 if(MSVC)
-  target_compile_options(keymaker_core PRIVATE /W4 /utf-8)
+  target_compile_options(keybox_core PRIVATE /W4 /utf-8)
 else()
-  target_compile_options(keymaker_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  target_compile_options(keybox_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
 
 # ---------------------------------------------------------------------------
 # Local HTTP API server
 # ---------------------------------------------------------------------------
-add_library(keymaker_server STATIC
+add_library(keybox_server STATIC
   src/server/api.cpp
   "${EMBED_CPP}"
 )
-target_include_directories(keymaker_server PUBLIC
+target_include_directories(keybox_server PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src/server"
   "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
-target_link_libraries(keymaker_server PUBLIC keymaker_core)
+target_link_libraries(keybox_server PUBLIC keybox_core)
 
 # ---------------------------------------------------------------------------
 # Native WebView shell
 # ---------------------------------------------------------------------------
-set(KEYMAKER_GUI_TARGET "")
-if(KEYMAKER_BUILD_GUI)
+set(KEYBOX_GUI_TARGET "")
+if(KEYBOX_BUILD_GUI)
   if(APPLE)
-    add_library(keymaker_gui STATIC src/app/gui.cpp)
+    add_library(keybox_gui STATIC src/app/gui.cpp)
     set_source_files_properties(src/app/gui.cpp PROPERTIES LANGUAGE OBJCXX COMPILE_OPTIONS "-Wno-deprecated-declarations")
-    target_compile_definitions(keymaker_gui PUBLIC WEBVIEW_COCOA)
-    target_include_directories(keymaker_gui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
-    target_link_libraries(keymaker_gui PUBLIC "-framework WebKit" "-framework Cocoa" "-framework Foundation")
-    set(KEYMAKER_GUI_TARGET keymaker_gui)
+    target_compile_definitions(keybox_gui PUBLIC WEBVIEW_COCOA)
+    target_include_directories(keybox_gui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+    target_link_libraries(keybox_gui PUBLIC "-framework WebKit" "-framework Cocoa" "-framework Foundation")
+    set(KEYBOX_GUI_TARGET keybox_gui)
   elseif(WIN32)
     set(WEBVIEW2_SDK_DIR "" CACHE PATH "Path to the Microsoft.Web.WebView2 SDK (contains build/native)")
     if(NOT WEBVIEW2_SDK_DIR)
@@ -148,47 +154,47 @@ if(KEYMAKER_BUILD_GUI)
       FetchContent_MakeAvailable(webview2sdk)
       set(WEBVIEW2_SDK_DIR "${webview2sdk_SOURCE_DIR}")
     endif()
-    add_library(keymaker_gui STATIC src/app/gui.cpp)
-    target_compile_definitions(keymaker_gui PUBLIC WEBVIEW_EDGE UNICODE _UNICODE)
-    target_include_directories(keymaker_gui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
-    target_include_directories(keymaker_gui PRIVATE "${WEBVIEW2_SDK_DIR}/build/native/include")
+    add_library(keybox_gui STATIC src/app/gui.cpp)
+    target_compile_definitions(keybox_gui PUBLIC WEBVIEW_EDGE UNICODE _UNICODE)
+    target_include_directories(keybox_gui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+    target_include_directories(keybox_gui PRIVATE "${WEBVIEW2_SDK_DIR}/build/native/include")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|arm64|aarch64")
       set(WEBVIEW2_ARCH "arm64")
     else()
       set(WEBVIEW2_ARCH "x64")
     endif()
-    target_link_libraries(keymaker_gui PUBLIC
+    target_link_libraries(keybox_gui PUBLIC
       "${WEBVIEW2_SDK_DIR}/build/native/${WEBVIEW2_ARCH}/WebView2LoaderStatic.lib"
       ole32 oleaut32 user32 shell32 advapi32 version)
-    set(KEYMAKER_GUI_TARGET keymaker_gui)
+    set(KEYBOX_GUI_TARGET keybox_gui)
   elseif(UNIX)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(WEBKIT REQUIRED IMPORTED_TARGET webkit2gtk-4.1)
-    add_library(keymaker_gui STATIC src/app/gui.cpp)
-    target_compile_definitions(keymaker_gui PUBLIC WEBVIEW_GTK)
-    target_include_directories(keymaker_gui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
-    target_link_libraries(keymaker_gui PUBLIC PkgConfig::WEBKIT ${CMAKE_DL_LIBS})
-    set(KEYMAKER_GUI_TARGET keymaker_gui)
+    add_library(keybox_gui STATIC src/app/gui.cpp)
+    target_compile_definitions(keybox_gui PUBLIC WEBVIEW_GTK)
+    target_include_directories(keybox_gui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+    target_link_libraries(keybox_gui PUBLIC PkgConfig::WEBKIT ${CMAKE_DL_LIBS})
+    set(KEYBOX_GUI_TARGET keybox_gui)
   endif()
 endif()
 
 # ---------------------------------------------------------------------------
 # Executable
 # ---------------------------------------------------------------------------
-add_executable(keymaker src/app/main.cpp)
-target_link_libraries(keymaker PRIVATE keymaker_server)
-target_include_directories(keymaker PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/app")
-if(KEYMAKER_GUI_TARGET)
-  target_link_libraries(keymaker PRIVATE ${KEYMAKER_GUI_TARGET})
-  target_compile_definitions(keymaker PRIVATE KEYMAKER_HAS_GUI=1)
+add_executable(keybox src/app/main.cpp)
+target_link_libraries(keybox PRIVATE keybox_server)
+target_include_directories(keybox PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/app")
+if(KEYBOX_GUI_TARGET)
+  target_link_libraries(keybox PRIVATE ${KEYBOX_GUI_TARGET})
+  target_compile_definitions(keybox PRIVATE KEYBOX_HAS_GUI=1)
 endif()
 
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
-if(KEYMAKER_BUILD_TESTS)
+if(KEYBOX_BUILD_TESTS)
   enable_testing()
-  add_executable(keymaker_tests tests/test_core.cpp)
-  target_link_libraries(keymaker_tests PRIVATE keymaker_core)
-  add_test(NAME keymaker_core_tests COMMAND keymaker_tests)
+  add_executable(keybox_tests tests/test_core.cpp)
+  target_link_libraries(keybox_tests PRIVATE keybox_core)
+  add_test(NAME keybox_core_tests COMMAND keybox_tests)
 endif()

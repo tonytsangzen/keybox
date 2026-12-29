@@ -43,10 +43,10 @@ export function HostMergeGate({ unlocked, onChanged }: Props) {
     const onChangedEvent = () => {
       void poll();
     };
-    window.addEventListener('keymaker:hosts-changed', onChangedEvent);
+    window.addEventListener('keybox:hosts-changed', onChangedEvent);
     return () => {
       window.clearInterval(id);
-      window.removeEventListener('keymaker:hosts-changed', onChangedEvent);
+      window.removeEventListener('keybox:hosts-changed', onChangedEvent);
     };
   }, [unlocked, poll]);
 
@@ -73,7 +73,7 @@ export function HostMergeGate({ unlocked, onChanged }: Props) {
         message: `${target.duplicate_names.join('、')} 已合并到「${res.host.name}」，登录凭据、分组、跳板 / 端口映射 / kubeconfig 引用与备注已迁移`,
       });
       onChanged?.();
-      window.dispatchEvent(new Event('keymaker:hosts-changed'));
+      window.dispatchEvent(new Event('keybox:hosts-changed'));
     } catch (e) {
       handledRef.current.delete(target.id);
       toast({ kind: 'error', title: '合并主机失败', message: errorText(e, '请稍后重试') });
@@ -96,7 +96,7 @@ export function HostMergeGate({ unlocked, onChanged }: Props) {
         message: `保留「${target.host_name}」与「${target.duplicate_names.join('、')}」两台主机记录；本次运行期间不再提示这组相同 MAC 主机`,
       });
       onChanged?.();
-      window.dispatchEvent(new Event('keymaker:hosts-changed'));
+      window.dispatchEvent(new Event('keybox:hosts-changed'));
     } catch (e) {
       handledRef.current.delete(target.id);
       toast({ kind: 'error', title: '操作失败', message: errorText(e, '请稍后重试') });

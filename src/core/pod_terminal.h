@@ -9,7 +9,7 @@
 #include <memory>
 #include <string>
 
-namespace km::podterm {
+namespace keybox::podterm {
 
 // Built-in terminal sessions for Pods: runs `kubectl exec -it` on a local PTY and streams it to xterm.js
 // with the same SSE protocol as SSH terminal sessions.
@@ -40,4 +40,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace km::podterm
+} // namespace keybox::podterm

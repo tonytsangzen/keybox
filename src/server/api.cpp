@@ -1,5 +1,6 @@
 #include "api.h"
 
+#include "core/agent_config.h"
 #include "core/crypto.h"
 #include "core/error.h"
 #include "core/fsutil.h"
@@ -8,6 +9,7 @@
 #include "core/pod_terminal.h"
 #include "core/redact.h"
 #include "core/ssh_client.h"
+#include "core/ssh_takeover.h"
 #include "embedded_assets.h"
 
 #include <httplib.h>
@@ -19,6 +21,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <condition_variable>
+#include <map>
+#include <mutex>
 #include <regex>
 #include <unordered_set>
 #include <filesystem>
@@ -35,7 +40,7 @@
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
-namespace km {
+namespace keybox {
 namespace {
 
 using Request = httplib::Request;
@@ -66,8 +71,11 @@ void send_json(Response& res, int status, const json& body) {
     res.set_content(body.dump(-1, ' ', false, json::error_handler_t::replace), "application/json; charset=utf-8");
 }
 
-void send_error(Response& res, int status, const std::string& code, const std::string& message) {
-    send_json(res, status, {{"ok", false}, {"error", {{"code", code}, {"message", message}}}});
+void send_error(Response& res, int status, const std::string& code, const std::string& message,
+                const json& details = json()) {
+    json error = {{"code", code}, {"message", message}};
+    if (details.is_object() && !details.empty()) error["details"] = details;
+    send_json(res, status, {{"ok", false}, {"error", std::move(error)}});
 }
 
 json parse_body(const Request& req) {
@@ -122,9 +130,15 @@ bool is_quiet_poll_request(const Request& req) {
         "/api/keys",
         "/api/hosts",
         "/api/host-groups",
+        "/api/proxies",
         "/api/port-forwards",
+        "/api/passwords",
+        "/api/password-groups",
+        "/api/mcp/agents",
         "/api/ssh/scan",
         "/api/ssh/hosts/scan",
+        "/api/ssh/known-hosts",
+        "/api/ssh/host-key-requests",
         "/api/ssh/sessions",
         "/api/kube/scan",
         "/api/kube/configs",
@@ -136,6 +150,8 @@ bool is_quiet_poll_request(const Request& req) {
         "/api/mcp/grants",
         "/api/mcp/auto-rules",
         "/api/hosts/merge-requests",
+        "/api/ssh-takeover/status",
+        "/api/ssh-takeover/requests",
         "/mcp/auth/status",
     };
     if (quiet.count(req.path)) return true;
@@ -178,8 +194,48 @@ std::string sanitize_parsed_payload(const json& parsed) {
     return summary.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
+bool json_has_password_command(const json& commands) {
+    if (!commands.is_array()) return false;
+    for (const auto& c : commands) {
+        if (c.is_string() && c.get<std::string>() == "get_password") return true;
+        if (c.is_object() && c.value("tool", "") == "get_password") return true;
+    }
+    return false;
+}
+
+bool request_is_password_tool_op(const json& obj) {
+    if (!obj.is_object()) return false;
+    if (obj.contains("commands") && json_has_password_command(obj["commands"])) return true;
+    if (obj.contains("authorization") && obj["authorization"].is_object() &&
+        request_is_password_tool_op(obj["authorization"])) {
+        return true;
+    }
+    if (obj.value("method", "") == "tools/call" && obj.contains("params") && obj["params"].is_object()) {
+        const json& p = obj["params"];
+        if (p.contains("name") && p["name"].is_string() && p["name"].get<std::string>() == "get_password") return true;
+    }
+    return false;
+}
+
+void scrub_password_requester(json& obj) {
+    if (!obj.is_object()) return;
+    for (const char* key : {"client_name", "client_version", "fingerprint", "auto_approval_key", "message", "clientInfo"}) {
+        obj.erase(key);
+    }
+    if (obj.contains("authorization") && obj["authorization"].is_object()) scrub_password_requester(obj["authorization"]);
+    if (obj.contains("params") && obj["params"].is_object()) scrub_password_requester(obj["params"]);
+}
+
 std::string sanitize_request_payload(const Request& req, const json* parsed) {
-    if (parsed) return sanitize_parsed_payload(*parsed);
+    if (parsed) {
+        if (request_is_password_tool_op(*parsed)) {
+            json scrubbed = *parsed;
+            scrub_password_requester(scrubbed);
+            const json safe = redact::json_value(scrubbed, 500);
+            return safe.dump(-1, ' ', false, json::error_handler_t::replace);
+        }
+        return sanitize_parsed_payload(*parsed);
+    }
     const std::string content_type = lower_copy(req.get_header_value("Content-Type"));
     const bool streamed = req.path == "/api/ssh/uploads" || starts_with(content_type, "multipart/") ||
                           starts_with(content_type, "application/octet-stream");
@@ -217,8 +273,10 @@ void append_mcp_details(const Request& req, const json* parsed, RequestLogEntry&
     else if (req.path == "/mcp/auth/status") entry.operation = "auth.status";
     else if (req.path == "/mcp") entry.operation = "mcp";
     if (!parsed || !parsed->is_object()) return;
+    const bool password_op = request_is_password_tool_op(*parsed);
 
     auto pick_client = [&](const json& obj) {
+        if (password_op) return;
         if (!obj.is_object()) return;
         const json* name = obj.contains("client_name") && obj["client_name"].is_string() ? &obj["client_name"] : nullptr;
         const json* version = obj.contains("client_version") && obj["client_version"].is_string() ? &obj["client_version"] : nullptr;
@@ -235,6 +293,7 @@ void append_mcp_details(const Request& req, const json* parsed, RequestLogEntry&
     };
 
     pick_client(*parsed);
+    if (password_op) entry.client = "密码箱请求";
     if (req.path == "/mcp") {
         const std::string method = parsed->contains("method") && (*parsed)["method"].is_string()
                                        ? (*parsed)["method"].get<std::string>()
@@ -283,6 +342,12 @@ bool host_header_ok(const std::string& raw_host) {
     return h == "127.0.0.1" || h == "localhost" || h == "[::1]";
 }
 
+bool json_content_type_ok(const std::string& raw) {
+    std::string type = lower_copy(raw);
+    while (!type.empty() && (type.front() == ' ' || type.front() == '\t')) type.erase(type.begin());
+    return type.rfind("application/json", 0) == 0;
+}
+
 std::string mime_for_path(const std::string& path) {
     std::string ext = lower_copy(fs::path(path).extension().string());
     if (ext == ".html") return "text/html; charset=utf-8";
@@ -328,6 +393,118 @@ std::optional<ServedAsset> load_disk_asset(const std::string& web_dir, const std
 
 } // namespace
 
+bool ai_tool_approval_token_ok(const std::string& token) {
+    if (token.size() < 16 || token.size() > 128 || token.rfind("keybox_ai_", 0) != 0) return false;
+    for (unsigned char c : token) {
+        if (!std::isalnum(c) && c != '_' && c != '-') return false;
+    }
+    return true;
+}
+
+namespace {
+
+class AiToolApprovalGate {
+    struct Pending {
+        std::string id;
+        std::string command;
+        std::string status = "pending"; // pending | approved | denied | timeout | cancelled
+        int64_t expires_ms = 0;
+    };
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::map<std::string, std::shared_ptr<Pending>> pending_;
+    bool stopping_ = false;
+
+    static int64_t now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    }
+
+    void prune_locked() {
+        const int64_t now = now_ms();
+        for (auto it = pending_.begin(); it != pending_.end();) {
+            if (it->second->expires_ms <= now) {
+                it->second->status = "timeout";
+                it->second.reset();
+                it = pending_.erase(it);
+                cv_.notify_all();
+            } else {
+                ++it;
+            }
+        }
+    }
+
+public:
+    ~AiToolApprovalGate() { shutdown(); }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stopping_ = true;
+            for (auto& kv : pending_) {
+                if (kv.second) kv.second->status = "cancelled";
+            }
+            pending_.clear();
+        }
+        cv_.notify_all();
+    }
+
+    void wait_for_approval(const std::string& token, const std::string& command) {
+        auto item = std::make_shared<Pending>();
+        item->id = "ait_" + crypto::random_hex(8);
+        item->command = command;
+        item->expires_ms = now_ms() + 120000;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            prune_locked();
+            if (stopping_) throw Error("server_stopping", "服务正在停止，命令未执行", 503);
+            if (pending_.count(token)) throw Error("tool_approval_busy", "该会话已有待确认的 AI 命令", 409);
+            if (pending_.size() >= 32) throw Error("too_many_requests", "待确认的 AI 命令过多，请稍后重试", 429);
+            pending_[token] = item;
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return item->status != "pending"; });
+        auto it = pending_.find(token);
+        if (it != pending_.end() && it->second == item) pending_.erase(it);
+        const std::string status = item->status;
+        lk.unlock();
+        if (status == "approved") return;
+        if (status == "denied") throw Error("user_denied", "用户拒绝执行该命令，命令未执行", 403);
+        if (status == "timeout") throw Error("approval_timeout", "等待用户确认超时，命令未执行", 408);
+        throw Error("approval_cancelled", "服务停止，命令未执行", 503);
+    }
+
+    nlohmann::json pending_json(const std::string& token) {
+        std::lock_guard<std::mutex> lk(mu_);
+        prune_locked();
+        auto it = pending_.find(token);
+        if (it == pending_.end() || !it->second) return {{"pending", nullptr}};
+        const auto& p = *it->second;
+        return {{"pending",
+                 {{"id", p.id},
+                  {"command", p.command},
+                  {"expires_at", p.expires_ms},
+                  {"created_at", p.expires_ms - 120000}}}};
+    }
+
+    nlohmann::json decide(const std::string& token, const std::string& id, bool approve) {
+        std::lock_guard<std::mutex> lk(mu_);
+        prune_locked();
+        auto it = pending_.find(token);
+        if (it == pending_.end() || !it->second || it->second->id != id) {
+            throw Error("not_found", "待确认的 AI 命令不存在、已处理或已过期", 404);
+        }
+        it->second->status = approve ? "approved" : "denied";
+        pending_.erase(it);
+        cv_.notify_all();
+        return {{"id", id}, {"decision", approve ? "approved" : "denied"}};
+    }
+};
+
+} // namespace
+
 std::string url_decode(const std::string& in) {
     std::string out;
     out.reserve(in.size());
@@ -362,10 +539,12 @@ struct ApiServer::Impl {
     std::atomic<int> bound_mcp_port{0};
     sshclient::SshClientManager ssh;
     McpManager mcp;
+    SshTakeoverManager takeover;
     podterm::PodTerminalManager podterm;
+    AiToolApprovalGate ai_tool_gate;
 
     Impl(Service& svc, std::string tok, std::string dir)
-        : service(svc), token(std::move(tok)), web_dir(std::move(dir)), ssh(svc), mcp(svc, ssh), podterm(svc, ssh) {}
+        : service(svc), token(std::move(tok)), web_dir(std::move(dir)), ssh(svc), mcp(svc, ssh), takeover(svc), podterm(svc, ssh) {}
 
     using Handler = std::function<json(const Request&)>;
 
@@ -375,7 +554,7 @@ struct ApiServer::Impl {
                 json data = fn(req);
                 send_json(res, 200, {{"ok", true}, {"data", std::move(data)}});
             } catch (const Error& e) {
-                send_error(res, e.http_status, e.code, e.what());
+                send_error(res, e.http_status, e.code, e.what(), e.details);
             } catch (const json::exception& e) {
                 send_error(res, 400, "invalid_input", std::string("请求数据格式错误: ") + e.what());
             } catch (const std::exception& e) {
@@ -470,13 +649,13 @@ struct ApiServer::Impl {
             throw Error("invalid_input", "缺少字符串参数 command", 400);
         }
         const std::string command = args["command"].get<std::string>();
-        if (command.empty() || command.size() > 64 * 1024 || command.find('\0') != std::string::npos) {
-            throw Error("invalid_input", "command 为空、过长或包含非法字符", 400);
+        if (command.empty() || command.size() > 256 * 1024 || command.find('\0') != std::string::npos) {
+            throw Error("invalid_input", "command 为空、过长（最多 256KB）或包含非法字符", 400);
         }
-        int timeout_seconds = 30;
+        int timeout_seconds = 60;
         if (args.contains("timeout_seconds") && !args["timeout_seconds"].is_null()) {
             if (!args["timeout_seconds"].is_number()) throw Error("invalid_input", "timeout_seconds 必须为数字", 400);
-            timeout_seconds = std::clamp(static_cast<int>(args["timeout_seconds"].get<double>()), 1, 120);
+            timeout_seconds = std::clamp(static_cast<int>(args["timeout_seconds"].get<double>()), 1, 600);
         }
         const std::string kind = target.contains("kind") && target["kind"].is_string()
                                      ? [](std::string v) {
@@ -499,7 +678,7 @@ struct ApiServer::Impl {
                 target["host_id"].get<int64_t>() <= 0) {
                 throw Error("invalid_input", "SSH 目标缺少有效 host_id", 400);
             }
-            json out = ssh.exec_command(target["host_id"].get<int64_t>(), command, timeout_seconds * 1000, 64 * 1024, false);
+            json out = ssh.exec_command(target["host_id"].get<int64_t>(), command, timeout_seconds * 1000, 256 * 1024, false);
             out["ok"] = !out.value("timed_out", false) && out["exit_code"].is_number_integer() &&
                         out["exit_code"].get<int>() == 0;
             return out;
@@ -535,7 +714,7 @@ struct ApiServer::Impl {
             kargs.push_back("-c");
             kargs.push_back(command);
             const kubeops::RunOutcome outcome =
-                kubeops::run_kubectl(service, ssh, target["cluster_id"].get<int64_t>(), kargs, timeout_seconds * 1000, 64 * 1024);
+                kubeops::run_kubectl(service, ssh, target["cluster_id"].get<int64_t>(), kargs, timeout_seconds * 1000, 256 * 1024);
             const proc::Result& cmd = outcome.proc;
             json out;
             out["ok"] = !cmd.timed_out && cmd.exit_code == 0;
@@ -562,7 +741,7 @@ struct ApiServer::Impl {
                 return httplib::Server::HandlerResponse::Handled;
             }
             if (starts_with(req.path, "/api/")) {
-                std::string provided = req.get_header_value("X-Keymaker-Token");
+                std::string provided = req.get_header_value("X-Keybox-Token");
                 if (!crypto::constant_time_equal(provided, token)) {
                     send_error(res, 401, "unauthorized", "缺少或无效的访问令牌");
                     return httplib::Server::HandlerResponse::Handled;
@@ -572,7 +751,8 @@ struct ApiServer::Impl {
                     const bool allowed = path == "/api/status" || path == "/api/ui/lock" || path == "/api/ui/unlock" ||
                                          path == "/api/ui/unlock-biometric" || path == "/api/vault/lock";
                     if (!allowed) {
-                        send_error(res, 423, "ui_locked", "主界面已锁定，请先解锁主界面（已授权的 MCP 调用不受影响）");
+                        send_error(res, 423, "ui_locked",
+                                   "主界面已锁定，请先解锁主界面（已授权的 MCP 调用保持运行；新的 MCP 授权需解锁后处理）");
                         return httplib::Server::HandlerResponse::Handled;
                     }
                 }
@@ -581,15 +761,31 @@ struct ApiServer::Impl {
         });
 
         // ---- status & vault ----
-        svr.Get("/api/status", wrap([this](const Request&) { return service.status(); }));
+        svr.Get("/api/status", wrap([this](const Request&) {
+            json out = service.status();
+            out["mcp_pending_requests"] = mcp.pending_count();
+            out["ssh_takeover_pending_requests"] = takeover.pending_count();
+            return out;
+        }));
         svr.Post("/api/vault/setup", wrap([this](const Request& req) {
-            return service.setup_vault(require_password(parse_body(req)));
+            json out = service.setup_vault(require_password(parse_body(req)));
+            takeover.sync_bindings();
+            return out;
         }));
         svr.Post("/api/vault/unlock", wrap([this](const Request& req) {
-            return service.unlock_vault(require_password(parse_body(req)));
+            json out = service.unlock_vault(require_password(parse_body(req)));
+            takeover.sync_bindings();
+            return out;
         }));
-        svr.Post("/api/vault/unlock-biometric", wrap([this](const Request&) {
-            return service.unlock_vault_biometric();
+        svr.Post("/api/vault/unlock-biometric", wrap([this](const Request& req) {
+            const json body = parse_body(req);
+            if (body.contains("biometric_attestation") && !body["biometric_attestation"].is_null() &&
+                !body["biometric_attestation"].is_string()) {
+                throw Error("invalid_input", "biometric_attestation 必须为字符串", 400);
+            }
+            json out = service.unlock_vault_biometric(body.value("biometric_attestation", ""));
+            takeover.sync_bindings();
+            return out;
         }));
         svr.Post("/api/vault/biometric/enable", wrap([this](const Request&) {
             return service.vault_biometric_enable();
@@ -599,6 +795,8 @@ struct ApiServer::Impl {
         }));
         svr.Post("/api/vault/lock", wrap([this](const Request&) {
             json locked = service.lock_vault();
+            takeover.on_vault_locked();
+            ssh.cancel_pending_host_keys();
             mcp.revoke_all();
             podterm.close_all_sessions();
             ssh.stop_all_forwards();
@@ -612,10 +810,46 @@ struct ApiServer::Impl {
         }));
 
         // ---- UI-only lock, auto-lock setting, biometric unlock ----
-        svr.Post("/api/ui/lock", wrap([this](const Request&) { return service.lock_ui(); }));
+        svr.Post("/api/ui/lock", wrap([this](const Request&) {
+            json out = service.lock_ui();
+            takeover.on_ui_locked();
+            ssh.cancel_pending_host_keys();
+            out["mcp_pending_requests"] = mcp.pending_count();
+            out["ssh_takeover_pending_requests"] = takeover.pending_count();
+            return out;
+        }));
         svr.Post("/api/ui/unlock", wrap([this](const Request& req) { return service.unlock_ui(require_password(parse_body(req))); }));
-        svr.Post("/api/ui/unlock-biometric", wrap([this](const Request&) { return service.unlock_ui_biometric(); }));
+        svr.Post("/api/ui/unlock-biometric", wrap([this](const Request& req) {
+            const json body = parse_body(req);
+            if (body.contains("biometric_attestation") && !body["biometric_attestation"].is_null() &&
+                !body["biometric_attestation"].is_string()) {
+                throw Error("invalid_input", "biometric_attestation 必须为字符串", 400);
+            }
+            return service.unlock_ui_biometric(body.value("biometric_attestation", ""));
+        }));
         svr.Put("/api/ui/settings", wrap([this](const Request& req) { return service.set_auto_lock_seconds(parse_body(req)); }));
+        svr.Get("/api/network/settings", wrap([this](const Request&) { return service.get_network_settings(); }));
+        svr.Put("/api/network/settings", wrap([this](const Request& req) { return service.set_network_settings(parse_body(req)); }));
+        svr.Get("/api/proxies", wrap([this](const Request&) { return service.list_proxies(); }));
+        svr.Post("/api/proxies", wrap([this](const Request& req) { return service.create_proxy(parse_body(req)); }));
+        svr.Patch(R"(/api/proxies/(\d+))", wrap([this](const Request& req) {
+            return service.update_proxy(match_id(req, 1), parse_body(req));
+        }));
+        svr.Delete(R"(/api/proxies/(\d+))", wrap([this](const Request& req) {
+            return service.delete_proxy(match_id(req, 1));
+        }));
+        svr.Get("/api/host-probe/settings", wrap([this](const Request&) { return service.get_host_probe_settings(); }));
+        svr.Put("/api/host-probe/settings", wrap([this](const Request& req) { return service.set_host_probe_settings(parse_body(req)); }));
+        svr.Get("/api/ssh-takeover/status", wrap([this](const Request&) { return takeover.status(); }));
+        svr.Post("/api/ssh-takeover/enable", wrap([this](const Request&) { return takeover.enable(); }));
+        svr.Post("/api/ssh-takeover/disable", wrap([this](const Request&) { return takeover.disable(); }));
+        svr.Get("/api/ssh-takeover/requests", wrap([this](const Request&) { return takeover.list_pending_requests(); }));
+        svr.Post(R"(/api/ssh-takeover/requests/([A-Za-z0-9_-]+)/approve)", wrap([this](const Request& req) {
+            return takeover.approve_request(req.matches[1].str());
+        }));
+        svr.Post(R"(/api/ssh-takeover/requests/([A-Za-z0-9_-]+)/deny)", wrap([this](const Request& req) {
+            return takeover.deny_request(req.matches[1].str());
+        }));
 
         // ---- keys ----
         svr.Get("/api/keys", wrap([this](const Request&) { return service.list_keys(); }));
@@ -658,13 +892,22 @@ struct ApiServer::Impl {
 
         // ---- ~/.ssh ----
         svr.Get("/api/ssh/scan", wrap([this](const Request&) { return service.scan_ssh_dir(); }));
+        svr.Get("/api/ssh/known-hosts", wrap([this](const Request&) { return service.list_known_hosts(); }));
         svr.Post("/api/ssh/import", wrap([this](const Request& req) { return service.import_keys(parse_body(req)); }));
         svr.Get("/api/ssh/hosts/scan", wrap([this](const Request&) { return service.scan_ssh_hosts(); }));
-        svr.Post("/api/ssh/hosts/import", wrap([this](const Request& req) { return service.import_ssh_hosts(parse_body(req)); }));
+        svr.Post("/api/ssh/hosts/import", wrap([this](const Request& req) {
+            json out = service.import_ssh_hosts(parse_body(req));
+            takeover.sync_bindings();
+            return out;
+        }));
 
         // ---- hosts ----
         svr.Get("/api/hosts", wrap([this](const Request&) { return service.list_hosts(); }));
-        svr.Post("/api/hosts", wrap([this](const Request& req) { return service.create_host(parse_body(req)); }));
+        svr.Post("/api/hosts", wrap([this](const Request& req) {
+            json out = service.create_host(parse_body(req));
+            takeover.sync_bindings();
+            return out;
+        }));
         svr.Post(R"(/api/hosts/(\d+)/reveal-password)", wrap([this](const Request& req) {
             return service.reveal_host_password(match_id(req, 1));
         }));
@@ -676,6 +919,7 @@ struct ApiServer::Impl {
                     if (idv.is_number_integer()) ssh.stop_forwards_for_host(idv.get<int64_t>());
                 }
             }
+            takeover.sync_bindings();
             return out;
         }));
         svr.Post(R"(/api/hosts/merge-requests/([A-Za-z0-9_-]+)/dismiss)", wrap([this](const Request& req) {
@@ -691,12 +935,15 @@ struct ApiServer::Impl {
             return service.get_host(match_id(req, 1));
         }));
         svr.Patch(R"(/api/hosts/(\d+))", wrap([this](const Request& req) {
-            return service.update_host(match_id(req, 1), parse_body(req));
+            json out = service.update_host(match_id(req, 1), parse_body(req));
+            takeover.sync_bindings();
+            return out;
         }));
         svr.Delete(R"(/api/hosts/(\d+))", wrap([this](const Request& req) {
             const int64_t hid = match_id(req, 1);
             json out = service.delete_host(hid);
             ssh.stop_forwards_for_host(hid);
+            takeover.sync_bindings();
             return out;
         }));
 
@@ -736,6 +983,18 @@ struct ApiServer::Impl {
             return service.delete_host_group(match_id(req, 1));
         }));
 
+        // ---- three-layer security policies (global / group / host-device) ----
+        svr.Get("/api/security-policies", wrap([this](const Request&) { return service.get_security_policies(); }));
+        svr.Put("/api/security-policies/global", wrap([this](const Request& req) {
+            return service.save_global_security_policy(parse_body(req));
+        }));
+        svr.Put(R"(/api/security-policies/groups/(\d+))", wrap([this](const Request& req) {
+            return service.save_group_security_policy(match_id(req, 1), parse_body(req));
+        }));
+        svr.Put(R"(/api/security-policies/hosts/(\d+))", wrap([this](const Request& req) {
+            return service.save_host_security_policy(match_id(req, 1), parse_body(req));
+        }));
+
 
 
         // ---- built-in SSH client ----
@@ -752,6 +1011,13 @@ struct ApiServer::Impl {
             return json{{"cancelled", ssh.cancel_connect(id)}};
         }));
         svr.Get("/api/ssh/sessions", wrap([this](const Request&) { return ssh.list_sessions(); }));
+        svr.Get("/api/ssh/host-key-requests", wrap([this](const Request&) { return ssh.list_host_key_requests(); }));
+        svr.Post(R"(/api/ssh/host-key-requests/([A-Za-z0-9_-]+)/approve)", wrap([this](const Request& req) {
+            return ssh.approve_host_key_request(req.matches[1].str());
+        }));
+        svr.Post(R"(/api/ssh/host-key-requests/([A-Za-z0-9_-]+)/deny)", wrap([this](const Request& req) {
+            return ssh.deny_host_key_request(req.matches[1].str());
+        }));
         svr.Get(R"(/api/ssh/sessions/([A-Za-z0-9_-]+)/stream)", [this](const Request& req, Response& res) {
             const std::string id = req.matches[1].str();
             uint64_t sub = 0;
@@ -840,7 +1106,7 @@ struct ApiServer::Impl {
             std::ofstream out;
 #endif
             try {
-                const std::string filename = url_decode(req.get_header_value("X-Keymaker-Filename"));
+                const std::string filename = url_decode(req.get_header_value("X-Keybox-Filename"));
                 if (filename.empty()) throw Error("invalid_input", "缺少上传文件名", 400);
                 const std::string dir = ssh.upload_temp_dir();
                 std::string dir_err;
@@ -1004,6 +1270,44 @@ struct ApiServer::Impl {
             return service.delete_kube_config(id);
         }));
 
+        // ---- account password vault ----
+        svr.Get("/api/passwords", wrap([this](const Request&) { return service.list_password_entries(); }));
+        svr.Post("/api/passwords", wrap([this](const Request& req) { return service.create_password_entry(parse_body(req)); }));
+        svr.Post(R"(/api/passwords/(\d+)/reveal)", wrap([this](const Request& req) {
+            const json body = parse_body(req);
+            std::string password;
+            if (body.is_object() && body.contains("password") && body["password"].is_string()) {
+                password = body["password"].get<std::string>();
+            }
+            return service.reveal_password_entry(match_id(req, 1), password);
+        }));
+        svr.Get(R"(/api/passwords/(\d+)/access-events)", wrap([this](const Request& req) {
+            const int limit = req.has_param("limit") ? std::max(1, std::min(500, std::atoi(req.get_param_value("limit").c_str()))) : 100;
+            return service.list_password_access_events(match_id(req, 1), limit);
+        }));
+        svr.Get(R"(/api/passwords/(\d+))", wrap([this](const Request& req) {
+            return service.get_password_entry(match_id(req, 1));
+        }));
+        svr.Patch(R"(/api/passwords/(\d+))", wrap([this](const Request& req) {
+            return service.update_password_entry(match_id(req, 1), parse_body(req));
+        }));
+        svr.Delete(R"(/api/passwords/(\d+))", wrap([this](const Request& req) {
+            return service.delete_password_entry(match_id(req, 1));
+        }));
+        svr.Get("/api/password-groups", wrap([this](const Request&) { return service.list_password_groups(); }));
+        svr.Post("/api/password-groups", wrap([this](const Request& req) {
+            return service.create_password_group(parse_body(req));
+        }));
+        svr.Patch(R"(/api/password-groups/(\d+))", wrap([this](const Request& req) {
+            return service.rename_password_group(match_id(req, 1), parse_body(req));
+        }));
+        svr.Delete(R"(/api/password-groups/(\d+))", wrap([this](const Request& req) {
+            return service.delete_password_group(match_id(req, 1));
+        }));
+        svr.Post(R"(/api/password-groups/(\d+)/entries)", wrap([this](const Request& req) {
+            return service.assign_password_entries_to_group(match_id(req, 1), parse_body(req));
+        }));
+
         // ---- SSH port forwarding ----
         svr.Get("/api/port-forwards", wrap([this](const Request&) {
             json out = service.list_port_forwards();
@@ -1023,7 +1327,16 @@ struct ApiServer::Impl {
             return ssh.start_port_forward(row);
         }));
         svr.Post(R"(/api/port-forwards/(\d+)/stop)", wrap([this](const Request& req) {
-            return ssh.stop_port_forward(match_id(req, 1));
+            const int64_t id = match_id(req, 1);
+            try {
+                json rule = service.get_port_forward(id);
+                if (rule.value("auto_start", false)) {
+                    service.update_port_forward(id, {{"auto_start", false}});
+                }
+            } catch (const Error& e) {
+                if (e.code != "not_found") throw;
+            }
+            return ssh.stop_port_forward(id);
         }));
         svr.Get(R"(/api/port-forwards/(\d+))", wrap([this](const Request& req) {
             const int64_t id = match_id(req, 1);
@@ -1046,6 +1359,48 @@ struct ApiServer::Impl {
 
         // ---- MCP management (UI session token protected; MCP endpoint itself runs on its own fixed port) ----
         svr.Get("/api/mcp/info", wrap([this](const Request&) { return mcp.info(); }));
+        svr.Get("/api/mcp/agents", wrap([this](const Request&) {
+            const std::string endpoint = mcp.endpoint_url();
+            if (endpoint.empty()) throw Error("mcp_not_ready", "MCP 端点尚未就绪", 503);
+            return agent_config::list_agents(endpoint);
+        }));
+        svr.Post("/api/mcp/agents/inject", wrap([this](const Request& req) {
+            const json body = parse_body(req);
+            if (!body.is_object()) throw Error("invalid_input", "请求参数必须为 JSON 对象", 400);
+            const std::string endpoint = mcp.endpoint_url();
+            if (endpoint.empty()) throw Error("mcp_not_ready", "MCP 端点尚未就绪", 503);
+            auto audit_result = [&](const json& r) {
+                if (!r.value("ok", false)) return;
+                try {
+                    service.record_audit("mcp.agent_inject", "mcp", std::nullopt, r.value("name", ""),
+                                         std::string(r.value("changed", false) ? "写入" : "确认") +
+                                             " MCP Agent 配置：" + r.value("config_path", ""));
+                } catch (...) {
+                }
+            };
+            if (body.contains("all_detected") && !body["all_detected"].is_null()) {
+                if (!body["all_detected"].is_boolean()) throw Error("invalid_input", "all_detected 必须为布尔值", 400);
+                if (!body["all_detected"].get<bool>()) throw Error("invalid_input", "all_detected 仅支持 true", 400);
+                json out = agent_config::inject_detected(endpoint);
+                for (const auto& r : out.value("results", json::array())) audit_result(r);
+                return out;
+            }
+            const std::string agent_id = body.contains("agent_id") && body["agent_id"].is_string()
+                                             ? body["agent_id"].get<std::string>()
+                                             : (body.contains("id") && body["id"].is_string() ? body["id"].get<std::string>() : "");
+            if (agent_id.empty()) throw Error("invalid_input", "缺少字符串参数 agent_id", 400);
+            json single = agent_config::inject_agent(agent_id, endpoint);
+            const json& agent = single["agent"];
+            const bool changed = single.value("changed", true);
+            json result = {{"id", agent.value("id", "")},
+                           {"name", agent.value("name", "")},
+                           {"ok", true},
+                           {"changed", changed},
+                           {"config_path", single.value("config_path", "")},
+                           {"message", changed ? "已写入配置" : "配置已是最新"}};
+            audit_result(result);
+            return json{{"results", json::array({result})}, {"injected", 1}, {"total", 1}};
+        }));
         svr.Get("/api/mcp/requests", wrap([this](const Request&) { return mcp.list_pending_requests(); }));
         svr.Post(R"(/api/mcp/requests/([A-Za-z0-9_-]+)/approve)", wrap([this](const Request& req) {
             return mcp.approve_request(req.matches[1].str(), parse_body(req));
@@ -1054,10 +1409,16 @@ struct ApiServer::Impl {
             return mcp.deny_request(req.matches[1].str());
         }));
         svr.Get("/api/mcp/grants", wrap([this](const Request&) { return mcp.list_grants(); }));
+        svr.Post(R"(/api/mcp/grants/([A-Za-z0-9_-]+)/extend)", wrap([this](const Request& req) {
+            return mcp.extend_grant(req.matches[1].str(), parse_body(req));
+        }));
         svr.Delete(R"(/api/mcp/grants/([A-Za-z0-9_-]+))", wrap([this](const Request& req) {
             return mcp.revoke_grant(req.matches[1].str());
         }));
         svr.Get("/api/mcp/auto-rules", wrap([this](const Request&) { return mcp.list_auto_rules(); }));
+        svr.Post(R"(/api/mcp/auto-rules/([A-Za-z0-9_-]+)/extend)", wrap([this](const Request& req) {
+            return mcp.extend_auto_rule(req.matches[1].str(), parse_body(req));
+        }));
         svr.Delete(R"(/api/mcp/auto-rules/([A-Za-z0-9_-]+))", wrap([this](const Request& req) {
             return mcp.revoke_auto_rule(req.matches[1].str());
         }));
@@ -1068,10 +1429,48 @@ struct ApiServer::Impl {
         svr.Post("/api/ai/test", wrap([this](const Request&) { return service.ai_test_connection(); }));
         svr.Post("/api/ai/chat", wrap([this](const Request& req) {
             const json body = parse_body(req);
-            const json target = body.is_object() && body.contains("terminal_tool") ? body["terminal_tool"] : json();
-            return service.ai_chat(body, [this, target](const std::string& name, const json& args) {
+            const json target = body.is_object() && body.contains("terminal_tool") && !body["terminal_tool"].is_null()
+                                    ? body["terminal_tool"]
+                                    : json();
+            std::string approval_token;
+            if (!target.is_null() && body.is_object() && body.contains("tool_approval_token") &&
+                !body["tool_approval_token"].is_null()) {
+                approval_token = body["tool_approval_token"].is_string() ? body["tool_approval_token"].get<std::string>() : "";
+                if (!approval_token.empty() && !ai_tool_approval_token_ok(approval_token)) {
+                    throw Error("invalid_input", "tool_approval_token 无效", 400);
+                }
+            }
+            return service.ai_chat(body, [this, target, approval_token](
+                                              const std::string& name, const json& args,
+                                              bool auto_approved_by_review) {
+                if (!auto_approved_by_review) {
+                    if (!ai_tool_approval_token_ok(approval_token)) {
+                        throw Error("invalid_input", "安全预审核未自动批准时必须提供有效的 tool_approval_token", 400);
+                    }
+                    const std::string command =
+                        args.is_object() && args.contains("command") && args["command"].is_string()
+                            ? args["command"].get<std::string>()
+                            : args.dump();
+                    ai_tool_gate.wait_for_approval(approval_token, "execute_command: " + command);
+                }
                 return execute_terminal_tool(target, name, args);
             });
+        }));
+        svr.Get("/api/ai/tool-approvals", wrap([this](const Request& req) {
+            const std::string token = req.has_param("token") ? req.get_param_value("token") : "";
+            if (!ai_tool_approval_token_ok(token)) throw Error("invalid_input", "工具确认 token 无效", 400);
+            return ai_tool_gate.pending_json(token);
+        }));
+        svr.Post("/api/ai/tool-approvals/decision", wrap([this](const Request& req) {
+            const json body = parse_body(req);
+            const std::string token = body.value("token", "");
+            const std::string id = body.value("id", "");
+            const std::string decision = body.value("decision", "");
+            if (!ai_tool_approval_token_ok(token) || id.empty() || id.size() > 128 ||
+                (decision != "approve" && decision != "deny")) {
+                throw Error("invalid_input", "AI 工具确认参数无效", 400);
+            }
+            return ai_tool_gate.decide(token, id, decision == "approve");
         }));
         svr.Post("/api/ai/review", wrap([this](const Request& req) { return service.ai_review(parse_body(req)); }));
 
@@ -1140,6 +1539,14 @@ struct ApiServer::Impl {
                 send_error(res, 403, "forbidden_host", "仅允许通过本机回环地址访问");
                 return httplib::Server::HandlerResponse::Handled;
             }
+            if (!req.get_header_value("Origin").empty() || !req.get_header_value("Sec-Fetch-Site").empty()) {
+                send_error(res, 403, "forbidden_origin", "MCP 端点不接受浏览器跨源请求，请使用本机 Agent / CLI 直连");
+                return httplib::Server::HandlerResponse::Handled;
+            }
+            if (req.method == "POST" && !json_content_type_ok(req.get_header_value("Content-Type"))) {
+                send_error(res, 415, "unsupported_media_type", "MCP 请求必须使用 Content-Type: application/json");
+                return httplib::Server::HandlerResponse::Handled;
+            }
             return httplib::Server::HandlerResponse::Unhandled;
         });
         mcp_svr.Post("/mcp/auth/request", wrap([this](const Request& req) {
@@ -1161,7 +1568,7 @@ struct ApiServer::Impl {
                 while (!token_value.empty() && token_value.front() == ' ') token_value.erase(token_value.begin());
             }
             if (token_value.empty()) token_value = req.get_header_value("Mcp-Session-Id");
-            if (token_value.empty()) token_value = req.get_header_value("X-Keymaker-Mcp-Token");
+            if (token_value.empty()) token_value = req.get_header_value("X-Keybox-Mcp-Token");
             json body;
             try {
                 body = req.body.empty() ? json::object() : json::parse(req.body);
@@ -1213,6 +1620,10 @@ ApiServer::ApiServer(Service& service, std::string token, std::string web_dir)
 
 ApiServer::~ApiServer() {
     try {
+        impl_->takeover.shutdown();
+    } catch (...) {
+    }
+    try {
         impl_->mcp.shutdown();
     } catch (...) {
     }
@@ -1243,7 +1654,7 @@ int ApiServer::bind(const std::string& host, int port, int mcp_port) {
     }
     if (actual_mcp < 0) {
         throw Error("io_error", "无法监听 MCP 端口 " + host + ":" + std::to_string(mcp_port) +
-                                    "（端口可能已被占用，可用 --mcp-port 或 KEYMAKER_MCP_PORT 指定其他端口）",
+                                    "（端口可能已被占用，可用 --mcp-port 或 KEYBOX_MCP_PORT 指定其他端口）",
                     500);
     }
     int actual = -1;
@@ -1271,6 +1682,7 @@ int ApiServer::mcp_port() const {
 }
 
 void ApiServer::stop() {
+    impl_->ai_tool_gate.shutdown();
     try {
         impl_->mcp.shutdown();
     } catch (...) {
@@ -1290,4 +1702,4 @@ void ApiServer::stop() {
     impl_->svr.stop();
 }
 
-} // namespace km
+} // namespace keybox

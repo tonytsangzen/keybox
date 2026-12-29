@@ -644,7 +644,7 @@ export function DeployKeyModal({
                     description={
                       existingExportPath
                         ? `该密钥已导出到 ${existingExportPath}（未修改），不会重复写出文件；仍会同步 ~/.ssh/config 中绑定到该密钥的主机。`
-                        : `把私钥（0600）与 .pub 公钥导出到 ${sshDir}，并更新 ~/.ssh/config 把绑定到该密钥的主机指向导出的私钥；不会覆盖同名文件。`
+                        : `把私钥（0600）与 .pub 公钥导出到 ${sshDir}，并更新 ~/.ssh/config 把绑定到该密钥的主机指向导出的私钥；不会覆盖同名文件。导出文件对同用户进程与 AI Agent 可见，不受保险库保护。`
                     }
                   />
                 </div>

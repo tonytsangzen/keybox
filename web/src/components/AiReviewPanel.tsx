@@ -12,20 +12,26 @@ function verdictMeta(review: AiReviewAssessment): { label: string; tone: string;
   return { label: 'AI 未预审核', tone: 'muted', icon: Bot };
 }
 
+function riskLabel(level?: string): string {
+  if (level === 'high') return '高风险';
+  if (level === 'low' || level === 'medium') return '低风险';
+  if (level === 'none') return '无风险';
+  return '';
+}
+
 export function AiReviewPanel({ review, compact = false }: { review?: AiReviewAssessment | null; compact?: boolean }) {
   if (!review || review.verdict === 'skipped' || review.status === 'skipped') return null;
   const meta = verdictMeta(review);
   const Icon = meta.icon;
   const reasons = review.reasons ?? [];
+  const levelText = riskLabel(review.risk_level);
   return (
     <div className={cx('ai-review-panel', `ai-review-${meta.tone}`, compact && 'ai-review-compact')}>
       <div className="ai-review-head">
         <span className="ai-review-label">
           <Icon size={compact ? 12 : 15} /> {meta.label}
         </span>
-        {review.risk_level && review.risk_level !== 'unknown' && (
-          <span className="ai-review-risk">{review.risk_level === 'high' ? '高风险' : review.risk_level === 'medium' ? '中风险' : '低风险'}</span>
-        )}
+        {levelText && <span className="ai-review-risk">{levelText}</span>}
         {review.model && <span className="ai-review-model" title="用于预审核的模型">{review.model}</span>}
         {typeof review.latency_ms === 'number' && review.latency_ms > 0 && (
           <span className="ai-review-latency mono">{review.latency_ms} ms</span>
