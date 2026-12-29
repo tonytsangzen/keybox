@@ -4,6 +4,8 @@
 
 Full details: `docs/mcp.md`, `docs/api.md`, `docs/limitations.md`.
 
+> **Why authorization exists:** MCP is the controlled channel between agents and your infrastructure. See [Built to Govern Agent Permissions](Agent-Isolation) for the agent risk model and isolation layers.
+
 ## Endpoint
 
 - Standalone fixed-port Streamable HTTP listener: `POST /mcp`, default `http://127.0.0.1:17321/mcp`, bound to `127.0.0.1` only.

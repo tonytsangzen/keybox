@@ -6,12 +6,35 @@ Keybox is a local-first desktop SSH key and credential manager built with **C++1
 
 Its core goal is to **prevent LLMs and external agents from obtaining passwords and keys themselves**: credentials stay in an encrypted vault and only enter controlled in-memory connections, while agents use MCP to request explicitly approved commands without ever touching keys or passwords.
 
+## Built to Govern Agent Permissions
+
+Keybox exists so that LLMs and external agents can **use** authorized SSH and Kubernetes capabilities without ever **holding** the credentials. Keys, passphrases, host passwords, and kubeconfigs stay in an encrypted local vault and only enter controlled in-memory connections; agents must request explicit, named commands and receive only execution output.
+
+```mermaid
+flowchart LR
+  Agent["Agent / LLM"] -->|"request explicit commands"| Gate["Keybox control boundary"]
+  Vault[("Encrypted local vault")] -->|"credentials only in process memory"| Gate
+  Gate -->|"exact approved commands only"| Exec["SSH / kubectl / port forward"]
+```
+
+| Agent risk | How Keybox isolates it |
+| --- | --- |
+| Prompt injection & privilege abuse | Explicit command allowlist, exact matching, manual approval, `-32004` without execution |
+| Credential & token exposure | Private keys, passwords, and kubeconfigs stay in the AES-256-GCM vault and are never returned to agents |
+| Lateral movement & destructive mistakes | Device scope, sudo flag matching, risk hints, AI security pre-review |
+| Audit black box | Redacted activity/request logs, explicit grants, tokens revoked on vault lock |
+
+Read [Built to Govern Agent Permissions](Agent-Isolation) for the full agent risk model and the four isolation layers.
+
+> **Boundary note:** Files exported to `~/.ssh`, `~/.kube`, or `~/.ssh/config` are ordinary files readable by same-user processes and agents — they are not part of the vault's isolation boundary.
+
 ## Wiki Pages
 
 | Page | Summary |
 | --- | --- |
 | [Getting Started](Getting-Started) | Dependencies, build, run options, macOS app packaging, first run |
 | [Features](Features) | Vault, keys, hosts, SSH client, password vault, Kubernetes, MCP, AI assistant |
+| [Agent Isolation](Agent-Isolation) | Why Keybox exists for agent permission control: risks, threat model, four isolation layers |
 | [Security](Security) | Encryption, data locations, locking, biometrics, security boundary |
 | [SSH and Terminal](SSH-and-Terminal) | `~/.ssh` import, built-in SSH client, jump hosts, port forwarding, system ssh takeover |
 | [Kubernetes](Kubernetes) | kubeconfig vault, cluster entries, Pods, built-in pod terminal |

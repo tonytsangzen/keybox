@@ -10,6 +10,10 @@ Full details: `docs/security.md`, `docs/ssh.md`, `docs/mcp.md`, `docs/kubernetes
 - Files exported to `~/.ssh`, `~/.kube`, or written to `~/.ssh/config` are ordinary files readable by same-user processes and AI agents — **they are not part of the vault's security boundary**. Keep keys in the vault and use the built-in terminal or MCP allowlists to limit agent access.
 - The vault master password cannot be recovered. Single-machine, single-user only; no cloud sync.
 
+## Agent Threat Model and Isolation
+
+Keybox exists to govern what untrusted or compromised agents can access and do: credentials stay in the encrypted vault, agents only request explicitly approved commands, and execution happens inside controlled process memory. The main risk categories are prompt injection / privilege abuse, credential and token exposure, lateral movement / destructive mistakes, and audit gaps. See [Built to Govern Agent Permissions](Agent-Isolation) for the diagrams, risk table, four isolation layers, and threat model.
+
 ## Data Locations
 
 | Platform | Default data directory |

@@ -3,6 +3,7 @@
 **English**
 
 - [Home](Home)
+- [Agent Isolation](Agent-Isolation)
 - [Getting Started](Getting-Started)
 - [Features](Features)
 - [Security](Security)
@@ -15,6 +16,7 @@
 **简体中文**
 
 - [首页](Home-zh-CN)
+- [Agent 权限与隔离](Agent-Isolation-zh-CN)
 - [快速开始](Getting-Started-zh-CN)
 - [功能概览](Features-zh-CN)
 - [安全模型](Security-zh-CN)
