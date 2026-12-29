@@ -97,6 +97,14 @@ int64_t now_seconds() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+std::string takeover_home_for_ssh_dir(const std::string& ssh_dir) {
+    std::string trimmed = ssh_dir;
+    while (trimmed.size() > 1 && (trimmed.back() == '/' || trimmed.back() == '\\')) trimmed.pop_back();
+    fs::path parent = fs::path(trimmed).parent_path();
+    if (!parent.empty() && parent.string() != "/") return parent.string();
+    return fsutil::home_dir();
+}
+
 #ifndef _WIN32
 
 struct WireWriter {
@@ -744,14 +752,6 @@ std::string lower_copy(std::string s) {
 }
 
 #endif // !_WIN32
-
-std::string takeover_home_for_ssh_dir(const std::string& ssh_dir) {
-    std::string trimmed = ssh_dir;
-    while (trimmed.size() > 1 && (trimmed.back() == '/' || trimmed.back() == '\\')) trimmed.pop_back();
-    fs::path parent = fs::path(trimmed).parent_path();
-    if (!parent.empty() && parent.string() != "/") return parent.string();
-    return fsutil::home_dir();
-}
 
 } // namespace
 
