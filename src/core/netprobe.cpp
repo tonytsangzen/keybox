@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 #ifdef _WIN32
@@ -18,7 +19,6 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <map>
-#include <mutex>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>

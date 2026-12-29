@@ -420,14 +420,6 @@ int connect_unix_socket(const std::string& path, int timeout_ms) {
     return fd;
 }
 
-std::string takeover_home_for_ssh_dir(const std::string& ssh_dir) {
-    std::string trimmed = ssh_dir;
-    while (trimmed.size() > 1 && (trimmed.back() == '/' || trimmed.back() == '\\')) trimmed.pop_back();
-    fs::path parent = fs::path(trimmed).parent_path();
-    if (!parent.empty() && parent.string() != "/") return parent.string();
-    return fsutil::home_dir();
-}
-
 std::string find_real_ssh(const std::string& skip_dir) {
     const char* path_env = std::getenv("PATH");
     std::string path = path_env ? path_env : "";
@@ -752,6 +744,14 @@ std::string lower_copy(std::string s) {
 }
 
 #endif // !_WIN32
+
+std::string takeover_home_for_ssh_dir(const std::string& ssh_dir) {
+    std::string trimmed = ssh_dir;
+    while (trimmed.size() > 1 && (trimmed.back() == '/' || trimmed.back() == '\\')) trimmed.pop_back();
+    fs::path parent = fs::path(trimmed).parent_path();
+    if (!parent.empty() && parent.string() != "/") return parent.string();
+    return fsutil::home_dir();
+}
 
 } // namespace
 

@@ -1781,7 +1781,7 @@ struct SshClientManager::Impl {
     explicit Impl(Service& svc)
         : service(svc),
           ssh_dir(svc.ssh_dir()),
-          upload_dir(fs::path(svc.data_dir()) / "tmp" / "uploads") {}
+          upload_dir((fs::path(svc.data_dir()) / "tmp" / "uploads").string()) {}
 
     // ---- session lookup ----
     std::shared_ptr<SshSession> require_session(const std::string& id) {
