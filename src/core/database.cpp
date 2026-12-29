@@ -44,10 +44,6 @@ Statement& Statement::bind(int idx, int64_t value) {
     return *this;
 }
 
-Statement& Statement::bind(int idx, int value) {
-    return bind(idx, static_cast<int64_t>(value));
-}
-
 Statement& Statement::bind(int idx, double value) {
     if (sqlite3_bind_double(stmt_, idx, value) != SQLITE_OK) {
         throw Error("internal", std::string("SQL 绑定失败: ") + sqlite3_errmsg(db_), 500);

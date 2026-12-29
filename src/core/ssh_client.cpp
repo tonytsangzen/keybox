@@ -1403,9 +1403,11 @@ void sftp_write_atomic(LIBSSH2_SESSION* session, LIBSSH2_SFTP* sftp, const std::
                                     static_cast<unsigned int>(target.size()),
                                     LIBSSH2_SFTP_RENAME_OVERWRITE | LIBSSH2_SFTP_RENAME_ATOMIC |
                                         LIBSSH2_SFTP_RENAME_NATIVE);
+#if defined(LIBSSH2_VERSION_NUM) && LIBSSH2_VERSION_NUM >= 0x010b01
     if (rc != 0) {
         rc = libssh2_sftp_posix_rename_ex(sftp, tmp.c_str(), tmp.size(), target.c_str(), target.size());
     }
+#endif
     if (rc != 0) {
         // Fallback for servers without atomic overwrite rename: rewrite the target in place.
         libssh2_sftp_unlink_ex(sftp, tmp.c_str(), static_cast<unsigned int>(tmp.size()));

@@ -90,9 +90,17 @@ jobs:
           npm run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Cache vcpkg binary packages
+        uses: actions/cache@v4
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
       - name: Install C++ dependencies with vcpkg
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force (Join-Path $env:GITHUB_WORKSPACE '.vcpkg-cache') | Out-Null
+          "VCPKG_DEFAULT_BINARY_CACHE=$env:GITHUB_WORKSPACE\.vcpkg-cache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           $vcpkg = $env:VCPKG_ROOT
           if (-not $vcpkg) { $vcpkg = $env:VCPKG_INSTALLATION_ROOT }
           if (-not $vcpkg) { $vcpkg = 'C:\vcpkg' }

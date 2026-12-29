@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <type_traits>
 #include <string>
 #include <string_view>
 
@@ -20,9 +21,15 @@ public:
     Statement& bind(int idx, const std::string& value);
     Statement& bind(int idx, std::string_view value);
     Statement& bind(int idx, int64_t value);
-    Statement& bind(int idx, int value);
     Statement& bind(int idx, double value);
     Statement& bind(int idx, bool value) = delete;
+    template <typename T,
+              typename std::enable_if<std::is_integral<T>::value && !std::is_same<T, bool>::value &&
+                                          !std::is_same<T, int64_t>::value,
+                                      int>::type = 0>
+    Statement& bind(int idx, T value) {
+        return bind(idx, static_cast<int64_t>(value));
+    }
     Statement& bind_blob(int idx, const std::string& value);
     Statement& bind_null(int idx);
 
