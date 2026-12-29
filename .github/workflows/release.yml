@@ -1,0 +1,233 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    name: Build macOS package
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install build dependencies
+        run: brew install cmake ninja openssl sqlite libssh2
+
+      - name: Build and test
+        run: ./scripts/build.sh "-DOPENSSL_ROOT_DIR=$(brew --prefix openssl)" "-DCMAKE_PREFIX_PATH=$(brew --prefix)"
+
+      - name: Package macOS app
+        run: |
+          ./scripts/package_macos.sh
+          VERSION="$(sed -nE 's/^project\(keybox VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n1)"
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent build/Keybox.app "dist/keybox-${VERSION}-macos-$(uname -m).zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keybox-macos
+          path: dist/*.zip
+          if-no-files-found: error
+
+  linux:
+    name: Build Linux package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config \
+            libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libssl-dev libsqlite3-dev libssh2-1-dev libcurl4-openssl-dev
+
+      - name: Build web UI
+        working-directory: web
+        run: npm ci --no-audit --no-fund && npm run build
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+
+      - name: Smoke test CLI
+        run: |
+          ./build/keybox --version
+          ./build/keybox --help > /dev/null
+
+      - name: Package Linux artifact
+        run: |
+          VERSION="$(sed -nE 's/^project\(keybox VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n1)"
+          STAGE="dist/keybox-${VERSION}-linux-x64"
+          mkdir -p "$STAGE"
+          cp build/keybox LICENSE README.md "$STAGE/"
+          tar -C dist -czf "dist/keybox-${VERSION}-linux-x64.tar.gz" "keybox-${VERSION}-linux-x64"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keybox-linux
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Build Windows package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build web UI
+        working-directory: web
+        shell: pwsh
+        run: |
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-${{ runner.os }}-x64-v1
+          restore-keys: |
+            vcpkg-${{ runner.os }}-
+
+      - name: Install C++ dependencies with vcpkg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force (Join-Path $env:GITHUB_WORKSPACE '.vcpkg-cache') | Out-Null
+          "VCPKG_DEFAULT_BINARY_CACHE=$env:GITHUB_WORKSPACE\\.vcpkg-cache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $vcpkg = $env:VCPKG_ROOT
+          if (-not $vcpkg) { $vcpkg = $env:VCPKG_INSTALLATION_ROOT }
+          if (-not $vcpkg) { $vcpkg = 'C:\vcpkg' }
+          if (-not (Test-Path (Join-Path $vcpkg 'vcpkg.exe'))) {
+            $vcpkg = Join-Path $env:RUNNER_TEMP 'vcpkg'
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git $vcpkg
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & (Join-Path $vcpkg 'bootstrap-vcpkg.bat') -disableMetrics
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & (Join-Path $vcpkg 'vcpkg.exe') install openssl:x64-windows sqlite3:x64-windows libssh2:x64-windows curl:x64-windows --clean-after-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "VCPKG_ROOT=$vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VCPKG_TOOLCHAIN=$vcpkg/scripts/buildsystems/vcpkg.cmake" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Save vcpkg binary cache
+        if: steps.vcpkg-cache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-${{ runner.os }}-x64-v1
+
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_TOOLCHAIN" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DKEYBOX_BUILD_TESTS=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test CLI
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path build -Recurse -Filter keybox.exe | Select-Object -First 1
+          if (-not $exe) {
+            Write-Error "keybox.exe not found under build/"
+            exit 1
+          }
+          & $exe.FullName --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe.FullName --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows artifact
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path CMakeLists.txt -Pattern 'project\(keybox VERSION ([0-9]+\.[0-9]+\.[0-9]+)' ).Matches[0].Groups[1].Value
+          $stage = Join-Path $PWD "dist\keybox-$version-windows-x64"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          $releaseDir = Get-ChildItem -Path build -Recurse -Directory -Filter Release | Select-Object -First 1
+          if (-not $releaseDir) { throw "Release output directory not found under build/" }
+          Get-ChildItem -Path $releaseDir.FullName -File |
+            Where-Object { $_.Extension -in '.exe', '.dll' } |
+            Copy-Item -Destination $stage
+          Copy-Item LICENSE, README.md -Destination $stage
+          if (-not (Test-Path (Join-Path $stage 'keybox.exe'))) { throw "keybox.exe not found in package stage" }
+          New-Item -ItemType Directory -Force (Join-Path $PWD 'dist') | Out-Null
+          Compress-Archive -Path $stage -DestinationPath "dist\keybox-$version-windows-x64.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keybox-windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          ls -lh dist
+          NOTES="$(mktemp)"
+          awk -v pat="## [${VERSION}]" '
+            index($0, pat) == 1 { found=1; print; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > "$NOTES"
+          if [ ! -s "$NOTES" ]; then
+            printf 'Release %s\n' "$TAG" > "$NOTES"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Keybox ${VERSION}" --notes-file "$NOTES"
+          fi
