@@ -90,8 +90,9 @@ jobs:
           npm run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Cache vcpkg binary packages
-        uses: actions/cache@v4
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache-restore
+        uses: actions/cache/restore@v4
         with:
           path: .vcpkg-cache
           key: vcpkg-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
@@ -116,10 +117,17 @@ jobs:
           "VCPKG_ROOT=$vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "VCPKG_TOOLCHAIN=$vcpkg/scripts/buildsystems/vcpkg.cmake" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Save vcpkg binary cache
+        if: steps.vcpkg-cache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
       - name: Configure and build
         shell: pwsh
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+          cmake -S . -B build -A x64 `
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_TOOLCHAIN" `
             -DVCPKG_TARGET_TRIPLET=x64-windows `
             -DCMAKE_BUILD_TYPE=Release `
@@ -131,12 +139,12 @@ jobs:
       - name: Smoke test CLI
         shell: pwsh
         run: |
-          $exe = Join-Path $PWD 'build\Release\keybox.exe'
-          if (-not (Test-Path $exe)) {
-            Write-Error "keybox.exe not found at $exe"
+          $exe = Get-ChildItem -Path build -Recurse -Filter keybox.exe | Select-Object -First 1
+          if (-not $exe) {
+            Write-Error "keybox.exe not found under build/"
             exit 1
           }
-          & $exe --version
+          & $exe.FullName --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $exe --help | Out-Null
+          & $exe.FullName --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
