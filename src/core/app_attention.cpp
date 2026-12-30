@@ -9,6 +9,7 @@ namespace {
 
 std::mutex g_mu;
 std::function<void()> g_handler;
+std::function<void()> g_focus_handler;
 std::function<void(size_t)> g_pending_handler;
 std::atomic<long long> g_last_pending{-1};
 
@@ -24,6 +25,20 @@ void request() {
     {
         std::lock_guard<std::mutex> lk(g_mu);
         handler = g_handler;
+    }
+    if (handler) handler();
+}
+
+void set_focus_handler(std::function<void()> handler) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_focus_handler = std::move(handler);
+}
+
+void request_focus() {
+    std::function<void()> handler;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        handler = g_focus_handler;
     }
     if (handler) handler();
 }

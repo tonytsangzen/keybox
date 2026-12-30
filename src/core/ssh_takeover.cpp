@@ -1,5 +1,6 @@
 #include "ssh_takeover.h"
 
+#include "app_attention.h"
 #include "crypto.h"
 #include "error.h"
 #include "fsutil.h"
@@ -1065,7 +1066,10 @@ struct SshTakeoverManager::Impl {
             std::lock_guard<std::mutex> lk(mu);
             if (approved.count(cache_key) > 0) return;
             if (stopping) throw Error("server_stopping", "Keybox 服务正在停止", 503);
-            if (ui_locked) throw Error("ui_locked", "Keybox 主界面已锁定，无法确认新的系统 ssh 接管请求", 423);
+            if (ui_locked) {
+                app_attention::request_focus();
+                throw Error("ui_locked", "Keybox 主界面已锁定，无法确认新的系统 ssh 接管请求", 423);
+            }
             for (auto& kv : pending) {
                 auto& p = kv.second;
                 if (p && p->status == "pending" && p->host_id == info.id && p->session_key == session.key) {
@@ -1100,6 +1104,8 @@ struct SshTakeoverManager::Impl {
                 item_id = item->id;
             }
         }
+
+        if (!item_id.empty()) app_attention::request_focus();
 
         std::unique_lock<std::mutex> lk(mu);
         const bool done = item->cv.wait_until(lk, item->deadline, [&] { return item->status != "pending"; });

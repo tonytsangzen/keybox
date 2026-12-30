@@ -13,6 +13,12 @@ void set_handler(std::function<void()> handler);
 // Safe to call when no GUI handler is registered (e.g. --no-gui or tests).
 void request();
 
+// Native UI shell handler that ensures the main window exists, is visible and is brought to
+// the foreground. Used for interactive system-ssh takeover approvals that block the user's
+// terminal command (the dialog only exists inside the main window).
+void set_focus_handler(std::function<void()> handler);
+void request_focus();
+
 // Status-bar pending indicator: handler receives the current number of pending MCP requests.
 using PendingCountHandler = std::function<void(size_t pending_count)>;
 void set_pending_handler(PendingCountHandler handler);

@@ -184,6 +184,24 @@ void request_attention_from_any_thread() {
     }
 }
 
+void focus_main_window_on_main_thread() {
+    if (g_quitting.load()) return;
+    show_main_window_on_main_thread();
+}
+
+void focus_main_window_cb(void*) {
+    focus_main_window_on_main_thread();
+}
+
+void focus_main_window_from_any_thread() {
+    if (g_quitting.load()) return;
+    if ([NSThread isMainThread]) {
+        focus_main_window_on_main_thread();
+    } else {
+        dispatch_async_f(dispatch_get_main_queue(), nullptr, focus_main_window_cb);
+    }
+}
+
 void stop_app_run_loop() {
     NSApplication* app = [NSApplication sharedApplication];
     [app stop:nil];
@@ -516,6 +534,7 @@ int run_gui(const std::string& url, const std::string& title, int width, int hei
         install_main_menu(g_app_delegate);
         install_status_item(g_app_delegate);
         app_attention::set_handler([] { request_attention_from_any_thread(); });
+        app_attention::set_focus_handler([] { focus_main_window_from_any_thread(); });
         app_attention::set_pending_handler([](size_t count) { update_status_item_pending_from_any_thread(count); });
     }
 
@@ -523,6 +542,7 @@ int run_gui(const std::string& url, const std::string& title, int width, int hei
     [main_app run];
 
     app_attention::set_handler(nullptr);
+    app_attention::set_focus_handler(nullptr);
     app_attention::set_pending_handler(nullptr);
     @autoreleasepool {
         webview_t w = g_window.exchange(nullptr);
