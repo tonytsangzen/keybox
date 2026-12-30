@@ -6,6 +6,10 @@
 
 > **为什么需要授权：** MCP 是 Agent 与基础设施之间的受控通道。Agent 风险模型与隔离层级见 [为管控 Agent 权限而生](Agent-Isolation-zh-CN)。
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/tonytsangzen/keybox/images/agent-isolation-zh-CN.svg" alt="Agent 风险与 Keybox 隔离边界" width="100%">
+</p>
+
 ## 端点
 
 - 独立固定端口 Streamable HTTP 监听器：`POST /mcp`，默认 `http://127.0.0.1:17321/mcp`，仅监听 `127.0.0.1`。

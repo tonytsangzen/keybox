@@ -14,6 +14,10 @@
 
 Keybox 为管控不可信或被攻陷的 Agent 能访问什么、能做什么而生：凭据留在加密保险库中，Agent 只能请求明确批准的命令，执行只在受控进程内存内完成。主要风险包括提示注入 / 越权指令、密钥与令牌外泄、横向移动 / 破坏性误操作，以及缺少审计。完整图示、风险表、四层隔离与威胁模型见 [为管控 Agent 权限而生](Agent-Isolation-zh-CN)。
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/tonytsangzen/keybox/images/agent-isolation-zh-CN.svg" alt="Agent 风险与 Keybox 隔离边界" width="100%">
+</p>
+
 ## 数据位置
 
 | 平台 | 默认数据目录 |

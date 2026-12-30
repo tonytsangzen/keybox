@@ -6,6 +6,10 @@ Keybox is not built to make agents more powerful. It exists so that teams can gi
 
 The boundary is simple: private keys, passphrases, host passwords, and kubeconfig bodies stay inside a local encrypted vault and controlled in-memory connections. Agents only submit requests for explicitly named commands and receive execution output — never keys, passwords, or kubeconfig contents.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/tonytsangzen/keybox/images/agent-isolation.svg" alt="Agent risk and Keybox isolation boundary" width="100%">
+</p>
+
 ## Why Agent Permissions Need Isolation
 
 Once an agent can call tools, run shell commands, and reach servers, its failures are no longer just wrong answers: they become real operations on production systems.

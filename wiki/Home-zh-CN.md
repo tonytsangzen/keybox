@@ -10,12 +10,9 @@ Keybox 是一个本地优先的桌面端 SSH 密钥与凭据管理工具：核�
 
 Keybox 的目标不是让 Agent 更强，而是让大模型与外部 Agent 能够**使用**受控的 SSH / Kubernetes 能力，却始终**拿不到**凭据本身。私钥、口令、主机密码与 kubeconfig 保存在本机加密保险库中，只进入受控的内存连接；Agent 只能请求执行明确列出的具名命令，并只收到执行输出。
 
-```mermaid
-flowchart LR
-  Agent["Agent / 大模型"] -->|"只能提交明确命令的申请"| Gate["Keybox 管控边界"]
-  Vault[("本机加密保险库")] -->|"凭据仅在进程内存使用"| Gate
-  Gate -->|"仅限精确批准的具名命令"| Exec["SSH / kubectl / 端口映射"]
-```
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/tonytsangzen/keybox/images/agent-isolation-zh-CN.svg" alt="Agent 风险与 Keybox 隔离边界" width="100%">
+</p>
 
 | Agent 风险 | Keybox 的隔离方式 |
 | --- | --- |
@@ -26,7 +23,9 @@ flowchart LR
 
 完整的 Agent 风险模型与四层隔离说明见 [为管控 Agent 权限而生](Agent-Isolation-zh-CN)。
 
-> **边界说明：** 导出到 `~/.ssh`、`~/.kube` 或写入 `~/.ssh/config` 的文件是普通文件，同用户进程与 Agent 仍可读取，不属于保险库的隔离边界。
+<blockquote>
+<p><strong>边界说明：</strong> 导出到 <code>~/.ssh</code>、<code>~/.kube</code> 或写入 <code>~/.ssh/config</code> 的文件是普通文件，同用户进程与 Agent 仍可读取，不属于保险库的隔离边界。</p>
+</blockquote>
 
 ## Wiki 页面
 

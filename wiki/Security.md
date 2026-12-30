@@ -14,6 +14,10 @@ Full details: `docs/security.md`, `docs/ssh.md`, `docs/mcp.md`, `docs/kubernetes
 
 Keybox exists to govern what untrusted or compromised agents can access and do: credentials stay in the encrypted vault, agents only request explicitly approved commands, and execution happens inside controlled process memory. The main risk categories are prompt injection / privilege abuse, credential and token exposure, lateral movement / destructive mistakes, and audit gaps. See [Built to Govern Agent Permissions](Agent-Isolation) for the diagrams, risk table, four isolation layers, and threat model.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/tonytsangzen/keybox/images/agent-isolation.svg" alt="Agent risk and Keybox isolation boundary" width="100%">
+</p>
+
 ## Data Locations
 
 | Platform | Default data directory |

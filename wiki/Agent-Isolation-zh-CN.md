@@ -6,6 +6,10 @@ Keybox 不是为了让 Agent 更强，而是为了在把 SSH / Kubernetes 能力
 
 **密钥、口令与 kubeconfig 只进入本机加密保险库和受控连接；Agent 拿不到凭据明文，只能请求执行被明确批准的具名命令。**
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/tonytsangzen/keybox/images/agent-isolation-zh-CN.svg" alt="Agent 风险与 Keybox 隔离边界" width="100%">
+</p>
+
 ## 为什么必须隔离 Agent
 
 当 Agent 可以调用工具、执行 Shell、访问服务器时，它的风险不再只是"回答错问题"，而是会变成生产环境上的真实操作。

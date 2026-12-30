@@ -10,12 +10,9 @@ Its core goal is to **prevent LLMs and external agents from obtaining passwords 
 
 Keybox exists so that LLMs and external agents can **use** authorized SSH and Kubernetes capabilities without ever **holding** the credentials. Keys, passphrases, host passwords, and kubeconfigs stay in an encrypted local vault and only enter controlled in-memory connections; agents must request explicit, named commands and receive only execution output.
 
-```mermaid
-flowchart LR
-  Agent["Agent / LLM"] -->|"request explicit commands"| Gate["Keybox control boundary"]
-  Vault[("Encrypted local vault")] -->|"credentials only in process memory"| Gate
-  Gate -->|"exact approved commands only"| Exec["SSH / kubectl / port forward"]
-```
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/tonytsangzen/keybox/images/agent-isolation.svg" alt="Agent risk and Keybox isolation boundary" width="100%">
+</p>
 
 | Agent risk | How Keybox isolates it |
 | --- | --- |
@@ -26,7 +23,9 @@ flowchart LR
 
 Read [Built to Govern Agent Permissions](Agent-Isolation) for the full agent risk model and the four isolation layers.
 
-> **Boundary note:** Files exported to `~/.ssh`, `~/.kube`, or `~/.ssh/config` are ordinary files readable by same-user processes and agents — they are not part of the vault's isolation boundary.
+<blockquote>
+<p><strong>Boundary note:</strong> Files exported to <code>~/.ssh</code>, <code>~/.kube</code>, or <code>~/.ssh/config</code> are ordinary files readable by same-user processes and agents — they are not part of the vault's isolation boundary.</p>
+</blockquote>
 
 ## Wiki Pages
 
