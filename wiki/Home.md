@@ -53,11 +53,15 @@ See [UI Overview](UI-Overview) for the complete visual tour: lock screen, keys, 
 | [Features](Features) | Vault, keys, hosts, SSH client, password vault, Kubernetes, MCP, AI assistant |
 | [UI Overview](UI-Overview) | Screenshot tour: lock screen, workspace, keys, hosts, password vault, Kubernetes, terminal, port forwarding, MCP, security policies |
 | [Agent Isolation](Agent-Isolation) | Why Keybox exists for agent permission control: risks, threat model, four isolation layers |
+| [Architecture](Architecture) | Single-process runtime boundaries, module responsibilities, terminal streaming, directory layout |
 | [Security](Security) | Encryption, data locations, locking, biometrics, security boundary |
 | [SSH and Terminal](SSH-and-Terminal) | `~/.ssh` import, built-in SSH client, jump hosts, port forwarding, system ssh takeover |
 | [Kubernetes](Kubernetes) | kubeconfig vault, cluster entries, Pods, built-in pod terminal |
 | [MCP](MCP) | Fixed-port endpoint, command allowlist, approvals, risk hints, auto-approval |
+| [HTTP API](API) | Authentication, response envelopes, UI/MCP endpoint groups, error codes |
 | [Development and Testing](Development-and-Testing) | Modules, build, C++ and end-to-end tests, contributing |
+| [Testing](Testing) | Test commands, core and API coverage, CI, UI verification |
+| [Third-Party Components](Third-Party) | Bundled dependencies, licenses, runtime system libraries |
 | [Limitations](Limitations) | Platform limits, protocol support, known boundaries |
 
 Chinese pages are available with the `-zh-CN` suffix (see [首页](Home-zh-CN)).

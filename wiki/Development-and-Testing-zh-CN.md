@@ -2,7 +2,7 @@
 
 # 开发与测试
 
-完整细节见 `docs/zh-CN/development.md`、`docs/zh-CN/architecture.md`、`docs/zh-CN/testing.md`、`CONTRIBUTING.zh-CN.md`。
+完整细节见 `docs/zh-CN/development.md`、`docs/zh-CN/architecture.md`、`docs/zh-CN/testing.md`、`CONTRIBUTING.zh-CN.md`。专页见 [架构与目录结构](Architecture-zh-CN)、[测试](Testing-zh-CN)、[HTTP API 摘要](API-zh-CN)。
 
 ## 架构
 

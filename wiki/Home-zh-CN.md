@@ -53,11 +53,15 @@ Keybox 以原生桌面应用运行：左侧为深色导航栏，右侧为浅色�
 | [功能概览](Features-zh-CN) | 保险库、密钥、主机、SSH 客户端、密码箱、Kubernetes、MCP、AI 助手 |
 | [UI 界面概览](UI-Overview-zh-CN) | 界面截图导览：锁屏、工作台、密钥、主机、密码箱、Kubernetes、终端、端口映射、MCP、安全策略 |
 | [Agent 权限与隔离](Agent-Isolation-zh-CN) | 为什么项目为管控 Agent 权限而生：风险、威胁模型与四层隔离 |
+| [架构与目录结构](Architecture-zh-CN) | 单进程运行边界、模块职责、终端流式传输与目录结构 |
 | [安全模型](Security-zh-CN) | 加密、数据位置、锁定、生物识别、安全边界 |
 | [SSH 与终端](SSH-and-Terminal-zh-CN) | `~/.ssh` 导入、内建 SSH 客户端、跳板机、端口映射、系统 ssh 接管 |
 | [Kubernetes](Kubernetes-zh-CN) | kubeconfig 保险库、集群入口、Pods、内建 Pod 终端 |
 | [MCP](MCP-zh-CN) | 固定端口端点、命令白名单、授权弹窗、风险提示、自动授权 |
+| [HTTP API 摘要](API-zh-CN) | 认证方式、响应信封、界面 / MCP 接口分组与错误码 |
 | [开发与测试](Development-and-Testing-zh-CN) | 模块架构、构建、C++ 与端到端测试、贡献方式 |
+| [测试](Testing-zh-CN) | 测试命令、核心与端到端覆盖、CI 与界面验证 |
+| [第三方组件与许可](Third-Party-zh-CN) | 内置依赖、许可证与运行时系统库 |
 | [已知限制](Limitations-zh-CN) | 平台限制、协议支持、已知边界 |
 
 英文页面使用不带后缀的页面名（见 [Home](Home)）。

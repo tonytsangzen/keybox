@@ -2,7 +2,7 @@
 
 # Development and Testing
 
-Full details: `docs/development.md`, `docs/architecture.md`, `docs/testing.md`, `CONTRIBUTING.md`.
+Full details: `docs/development.md`, `docs/architecture.md`, `docs/testing.md`, `CONTRIBUTING.md`. Dedicated pages: [Architecture](Architecture), [Testing](Testing), [HTTP API](API).
 
 ## Architecture
 
