@@ -2,8 +2,6 @@
 
 # Keybox Wiki
 
-Keybox is a local-first desktop SSH key and credential manager built with **C++17 + SQLite + OpenSSL** and a **React + TypeScript** UI hosted in a native WebView (macOS WKWebView / Windows WebView2 / Linux WebKitGTK).
-
 Its core goal is to **prevent LLMs and external agents from obtaining passwords and keys themselves**: credentials stay in an encrypted vault and only enter controlled in-memory connections, while agents use MCP to request explicitly approved commands without ever touching keys or passwords.
 
 ## Built to Govern Agent Permissions
@@ -13,6 +11,8 @@ Keybox exists so that LLMs and external agents can **use** authorized SSH and Ku
 <p align="center">
   <img src="https://raw.githubusercontent.com/wiki/tonytsangzen/keybox/images/agent-isolation.svg" alt="Agent risk and Keybox isolation boundary" width="100%">
 </p>
+
+Keybox is a local-first desktop SSH key and credential manager built with **C++17 + SQLite + OpenSSL** and a **React + TypeScript** UI hosted in a native WebView (macOS WKWebView / Windows WebView2 / Linux WebKitGTK).
 
 | Agent risk | How Keybox isolates it |
 | --- | --- |
@@ -27,12 +27,31 @@ Read [Built to Govern Agent Permissions](Agent-Isolation) for the full agent ris
 <p><strong>Boundary note:</strong> Files exported to <code>~/.ssh</code>, <code>~/.kube</code>, or <code>~/.ssh/config</code> are ordinary files readable by same-user processes and agents — they are not part of the vault's isolation boundary.</p>
 </blockquote>
 
+## Interface at a Glance
+
+Keybox runs as a native desktop app with a dark navigation rail and a light operational workspace. All screenshots use synthetic demo data.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/tonytsangzen/keybox/images/ui-dashboard.png" alt="Keybox workspace dashboard with vault overview, active keys, hosts, rotation reminders, and recent activity" width="100%">
+</p>
+
+**Workspace overview** — active keys, remote hosts, ephemeral-key countdowns, rotation reminders, and recent activity in one view.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/tonytsangzen/keybox/images/ui-mcp-dialog.png" alt="Keybox MCP client approval dialog showing requested commands, risk hints, and grant duration" width="100%">
+</p>
+
+**Controlled agent access** — each MCP authorization request shows the exact command list, risk hints, and grant duration before anything runs.
+
+See [UI Overview](UI-Overview) for the complete visual tour: lock screen, keys, hosts, password vault, Kubernetes, built-in SSH terminal, port forwarding, MCP, and three-tier security policies.
+
 ## Wiki Pages
 
 | Page | Summary |
 | --- | --- |
 | [Getting Started](Getting-Started) | Dependencies, build, run options, macOS app packaging, first run |
 | [Features](Features) | Vault, keys, hosts, SSH client, password vault, Kubernetes, MCP, AI assistant |
+| [UI Overview](UI-Overview) | Screenshot tour: lock screen, workspace, keys, hosts, password vault, Kubernetes, terminal, port forwarding, MCP, security policies |
 | [Agent Isolation](Agent-Isolation) | Why Keybox exists for agent permission control: risks, threat model, four isolation layers |
 | [Security](Security) | Encryption, data locations, locking, biometrics, security boundary |
 | [SSH and Terminal](SSH-and-Terminal) | `~/.ssh` import, built-in SSH client, jump hosts, port forwarding, system ssh takeover |

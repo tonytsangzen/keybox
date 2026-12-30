@@ -15,4 +15,4 @@ Internal links use GitHub Wiki page-name links (for example `[Security](Security
 
 When updating user-facing behavior, keep the wiki pages and both language versions in sync with `docs/` and `docs/zh-CN/`.
 
-Illustrated pages reference the SVG infographics via `https://raw.githubusercontent.com/wiki/<owner>/<repo>/images/...`, which resolves once the `images/` directory is pushed to the wiki repository.
+Illustrated pages reference the SVG infographics and PNG UI screenshots via `https://raw.githubusercontent.com/wiki/<owner>/<repo>/images/...`, which resolves once the `images/` directory is pushed to the wiki repository.
