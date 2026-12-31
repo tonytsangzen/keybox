@@ -8,6 +8,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **MCP SCP 文件传输**：新增受控 `scp_upload` / `scp_download` MCP 工具，单文件传输、精确主机与绝对路径白名单、支持跳板链、拒绝符号链接 / 目录目标、高风险提示以及 `mcp.scp_upload` / `mcp.scp_download` 审计事件。
+
 ## [1.0.0] - 2026-12-30
 
 首个公开版本。

@@ -34,9 +34,11 @@ HTTP API 服务于桌面界面、自动化脚本与 MCP 桥接。完整参数、
 
 - `list_hosts` —— 可按可选 `kind` 过滤，仅返回主机元数据。
 - `ssh_exec` —— 精确匹配 `host_id`、命令原文与 `sudo` 标记。
+- `scp_upload` / `scp_download` —— 单文件 SCP 传输，精确匹配 `host_id`、`local_path` 与绝对路径 `remote_path`；支持跳板链，拒绝本机符号链接 / 目录目标（上传需 SFTP + SCP，下载需 SCP）。
 - `list_kube_configs` —— 返回 kubeconfig 摘要，不包含秘密正文。
 - `kubectl` —— 精确匹配解析后的 `config_id` 与参数数组。
 - `port_forward` / `port_forward_delete` —— 持久回环端口映射，仅创建者可删除。
+- `get_password` —— 密码箱取密，按条目授权策略（`allow` / `approve` / `deny`）决定。
 
 未授权工具返回 `-32002`；未列入白名单的命令返回 `-32004` 且不执行。
 

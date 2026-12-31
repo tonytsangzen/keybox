@@ -2075,6 +2075,49 @@ async function main() {
       const wrongHostExec = await toolCall(agentToken, 'ssh_exec', { host_id: behindJump.id, command: sshDirectCmd });
       eq(wrongHostExec.json.error?.code, -32004, 'MCP ssh_exec same command on unlisted host rejected');
 
+      // scp_upload / scp_download: exact path whitelist, jump chain, upload/download round trip.
+      {
+        const scpSrc = path.join(tmp, 'mcp-scp-src.txt');
+        const scpRemote = path.join(tmp, 'mcp-scp-remote', 'nested', 'file.txt');
+        const scpDst = path.join(tmp, 'mcp-scp-dst.txt');
+        const scpOther = path.join(tmp, 'mcp-scp-other.txt');
+        const scpPayload = 'mcp-scp-e2e-payload\n';
+        fs.writeFileSync(scpSrc, scpPayload);
+        fs.writeFileSync(scpOther, 'not-approved\n');
+        const scpCommands = [
+          { tool: 'scp_upload', host_id: sshHost.id, local_path: scpSrc, remote_path: scpRemote },
+          { tool: 'scp_download', host_id: behindJump.id, remote_path: scpRemote, local_path: scpDst },
+        ];
+        const scpReq = data(await mcpRaw('POST', '/mcp/auth/request', { auth: false, body: { client_name: 'scp-e2e-agent', commands: scpCommands, duration_seconds: 600 } }));
+        eq(scpReq.commands.length, 2, 'scp commands normalized');
+        eq(scpReq.commands[0].tool, 'scp_upload', 'scp upload command tool');
+        eq(scpReq.commands[0].local_path, scpSrc, 'scp upload carries local path');
+        eq(scpReq.commands[0].remote_path, scpRemote, 'scp upload carries remote path');
+        eq(scpReq.scopes[0], 'ssh', 'scp commands derive ssh scope');
+        eq(scpReq.risk.level, 'high', 'scp commands are high risk');
+        check(!('host_name' in scpReq.commands[0]), 'agent-facing scp response hides host label');
+        const scpApproved = data(await api('POST', `/mcp/requests/${scpReq.request_id}/approve`, { ttl_seconds: 600 }));
+        const scpToken = scpApproved.grant.token;
+        const scpTools = await mcpPost({ jsonrpc: '2.0', id: 6, method: 'tools/list' }, { Authorization: `Bearer ${scpToken}` });
+        const scpToolNames = scpTools.json.result.tools.map((t) => t.name).sort();
+        check(scpToolNames.includes('scp_upload') && scpToolNames.includes('scp_download'), 'MCP tools/list exposes scp tools for scp grant');
+        const scpUp = await toolCall(scpToken, 'scp_upload', { host_id: sshHost.id, local_path: scpSrc, remote_path: scpRemote });
+        eq(scpUp.json.result.isError, false, 'MCP scp_upload succeeds');
+        const scpUpOut = JSON.parse(toolText(scpUp));
+        eq(scpUpOut.direction, 'upload', 'MCP scp_upload response direction');
+        eq(scpUpOut.size, Buffer.byteLength(scpPayload), 'MCP scp_upload reports size');
+        eq(fs.readFileSync(scpRemote, 'utf8'), scpPayload, 'MCP scp_upload writes remote file');
+        const scpDown = await toolCall(scpToken, 'scp_download', { host_id: behindJump.id, remote_path: scpRemote, local_path: scpDst });
+        eq(scpDown.json.result.isError, false, 'MCP scp_download through jump host succeeds');
+        const scpDownOut = JSON.parse(toolText(scpDown));
+        eq(scpDownOut.direction, 'download', 'MCP scp_download response direction');
+        eq(fs.readFileSync(scpDst, 'utf8'), scpPayload, 'MCP scp_download writes local file');
+        const scpWrongPath = await toolCall(scpToken, 'scp_upload', { host_id: sshHost.id, local_path: scpOther, remote_path: scpRemote });
+        eq(scpWrongPath.json.error?.code, -32004, 'MCP scp_upload unlisted path rejected');
+        const scpWrongHost = await toolCall(scpToken, 'scp_upload', { host_id: behindJump.id, local_path: scpSrc, remote_path: scpRemote });
+        eq(scpWrongHost.json.error?.code, -32004, 'MCP scp_upload unlisted host rejected');
+      }
+
       // list_kube_configs + kubectl via temporary internal kubeconfig.
       const kubeListRes = await toolCall(agentToken, 'list_kube_configs', {});
       eq(kubeListRes.json.result.isError, false, 'MCP list_kube_configs succeeded');
@@ -2351,7 +2394,7 @@ async function main() {
       // Audit: metadata only, never secrets or command text.
       const mcpAudit = data(await api('GET', '/audit?limit=300')).entries;
       const mcpActions = new Set(mcpAudit.map((e) => e.action));
-      for (const act of ['mcp.authorize', 'mcp.deny', 'mcp.revoke', 'mcp.ssh_exec', 'mcp.kubectl', 'mcp.port_forward', 'mcp.port_forward_delete']) {
+      for (const act of ['mcp.authorize', 'mcp.deny', 'mcp.revoke', 'mcp.ssh_exec', 'mcp.kubectl', 'mcp.scp_upload', 'mcp.scp_download', 'mcp.port_forward', 'mcp.port_forward_delete']) {
         check(mcpActions.has(act), `audit contains ${act}`);
       }
       let mcpLeaked = false;

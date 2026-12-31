@@ -36,7 +36,7 @@
 
 ## MCP 与 AI
 
-- 独立固定端口 Streamable HTTP MCP 端点，明确命令白名单、授权时长与应用内授权弹窗。
+- 独立固定端口 Streamable HTTP MCP 端点，明确命令白名单（SSH 命令、单文件 SCP 上传 / 下载、kubectl、端口映射、密码箱获取）、授权时长与应用内授权弹窗。
 - 启发式风险提示与可选 AI 安全预审核；请求者指纹 + 证明密钥自动授权规则，带命令与设备范围约束。
 - 主流 Agent 配置注入（Claude Code、Qoder、Cursor、VS Code、Copilot CLI、Windsurf、Gemini CLI、Codex CLI）。
 - OpenAI 兼容大模型配置与终端 AI 助手（`execute_command` 工具调用与安全审核）。

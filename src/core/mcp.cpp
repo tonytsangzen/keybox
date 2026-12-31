@@ -74,9 +74,39 @@ bool starts_with(const std::string& s, const char* prefix) {
     return s.rfind(prefix, 0) == 0;
 }
 
+bool scp_path_chars_valid(const std::string& path) {
+    if (path.empty() || path.size() > 4096) return false;
+    for (unsigned char c : path) {
+        if (c < 0x20 || c == 0x7f) return false;
+    }
+    return true;
+}
+
+std::string normalize_scp_remote_path(const std::string& raw) {
+    std::vector<std::string> parts;
+    size_t i = 0;
+    while (i < raw.size()) {
+        size_t j = raw.find('/', i);
+        if (j == std::string::npos) j = raw.size();
+        std::string seg = raw.substr(i, j - i);
+        if (!seg.empty() && seg != ".") {
+            if (seg == "..") {
+                if (!parts.empty()) parts.pop_back();
+            } else {
+                parts.push_back(seg);
+            }
+        }
+        i = j + 1;
+    }
+    std::string out;
+    for (const auto& p : parts) out += "/" + p;
+    return out.empty() ? "/" : out;
+}
+
 std::string tool_scope(const std::string& tool) {
     if (tool == "get_password") return "password";
-    return (tool == "ssh_exec" || tool == "list_hosts" || tool == "port_forward" || tool == "port_forward_delete")
+    return (tool == "ssh_exec" || tool == "list_hosts" || tool == "port_forward" || tool == "port_forward_delete" ||
+            tool == "scp_upload" || tool == "scp_download")
                ? "ssh"
                : "kubernetes";
 }
@@ -1756,6 +1786,20 @@ json analyze_mcp_risk(const json& commands, int64_t duration_seconds) {
                          "读取密码箱明文密码",
                          "该操作会向 MCP 客户端返回账号密码保管箱中的明文密码；密码属于高敏感信息，默认禁止获取，需在密码箱条目授权策略中设为审批或允许，且请求者身份不落盘",
                          static_cast<int>(i));
+            } else if (tool == "scp_upload") {
+                risk.add("high", "scp_upload",
+                         "通过 SCP 上传本地文件到远程主机",
+                         "将从本机读取 " + cmd.value("local_path", std::string()) + " 并写入远程路径 " +
+                             cmd.value("remote_path", std::string()) +
+                             "，可能覆盖远程文件或将本机数据传出",
+                         static_cast<int>(i));
+            } else if (tool == "scp_download") {
+                risk.add("high", "scp_download",
+                         "通过 SCP 下载远程文件到本机",
+                         "将读取远程路径 " + cmd.value("remote_path", std::string()) + " 并写入本机路径 " +
+                             cmd.value("local_path", std::string()) +
+                             "，可能获取敏感远程数据或覆盖本地文件",
+                         static_cast<int>(i));
             }
         }
     }
@@ -2489,6 +2533,52 @@ struct McpManager::Impl {
         bool use_sudo = false;
     };
 
+    struct ParsedScpCall {
+        int64_t host_id = 0;
+        std::string local_path;
+        std::string remote_path;
+    };
+
+    ParsedScpCall parse_scp_call(const json& args) const {
+        if (!args.is_object()) throw Error("invalid_input", "arguments 必须为对象", 400);
+        if (!args.contains("host_id") || !args["host_id"].is_number_integer()) {
+            throw Error("invalid_input", "缺少整数参数 host_id", 400);
+        }
+        ParsedScpCall out;
+        out.host_id = args["host_id"].get<int64_t>();
+        if (out.host_id <= 0) throw Error("invalid_input", "host_id 必须为正整数", 400);
+        if (!args.contains("local_path") || !args["local_path"].is_string()) {
+            throw Error("invalid_input", "缺少字符串参数 local_path", 400);
+        }
+        if (!args.contains("remote_path") || !args["remote_path"].is_string()) {
+            throw Error("invalid_input", "缺少字符串参数 remote_path", 400);
+        }
+        const std::string local_raw = args["local_path"].get<std::string>();
+        const std::string remote_raw = args["remote_path"].get<std::string>();
+        if (!scp_path_chars_valid(local_raw)) {
+            throw Error("invalid_input", "local_path 无效（需为 1–4096 字节且不含控制字符）", 400);
+        }
+        if (!scp_path_chars_valid(remote_raw)) {
+            throw Error("invalid_input", "remote_path 无效（需为 1–4096 字节且不含控制字符）", 400);
+        }
+        if (local_raw.back() == '/' || local_raw.back() == '\\') {
+            throw Error("invalid_input", "local_path 必须为文件路径", 400);
+        }
+        fs::path lp(local_raw);
+        if (!lp.is_absolute()) throw Error("invalid_input", "local_path 必须为绝对路径", 400);
+        lp = lp.lexically_normal();
+        if (lp.empty() || lp == fs::path("/")) throw Error("invalid_input", "local_path 必须为文件路径", 400);
+        if (remote_raw.front() != '/' || remote_raw.back() == '/' || remote_raw.back() == '\\') {
+            throw Error("invalid_input", "remote_path 必须为绝对文件路径", 400);
+        }
+        out.local_path = lp.string();
+        out.remote_path = normalize_scp_remote_path(remote_raw);
+        if (out.remote_path.empty() || out.remote_path == "/") {
+            throw Error("invalid_input", "remote_path 必须为文件路径", 400);
+        }
+        return out;
+    }
+
     struct ParsedKubectlCall {
         std::vector<std::string> args;
         int timeout_seconds = 30;
@@ -2734,6 +2824,15 @@ struct McpManager::Impl {
         return selected;
     }
 
+    json canonical_scp_command(const std::string& tool, int64_t host_id, const std::string& host_name,
+                               const std::string& local_path, const std::string& remote_path) const {
+        return {{"tool", tool},
+                {"host_id", host_id},
+                {"host_name", host_name},
+                {"local_path", local_path},
+                {"remote_path", remote_path}};
+    }
+
     json canonical_ssh_command(int64_t host_id, const std::string& command, bool use_sudo = false) const {
         return {{"tool", "ssh_exec"}, {"host_id", host_id}, {"command", command}, {"sudo", use_sudo}};
     }
@@ -2792,6 +2891,10 @@ struct McpManager::Impl {
         if (tool == "ssh_exec") {
             return "ssh_exec\n" + std::to_string(c.value("host_id", int64_t{0})) + "\n" +
                    (c.value("sudo", false) ? "sudo" : "plain") + "\n" + c.value("command", "");
+        }
+        if (tool == "scp_upload" || tool == "scp_download") {
+            return tool + "\n" + std::to_string(c.value("host_id", int64_t{0})) + "\n" +
+                   c.value("local_path", "") + "\n" + c.value("remote_path", "");
         }
         if (tool == "kubectl") {
             return "kubectl\n" + std::to_string(c.value("config_id", int64_t{0})) + "\n" + (c.contains("args") ? c["args"].dump() : "[]");
@@ -2937,6 +3040,22 @@ struct McpManager::Impl {
                                                      " 不存在或不可用：" + e.what(), 400);
                 }
                 canonical = canonical_port_forward_delete_command(forward);
+            } else if (tool == "scp_upload" || tool == "scp_download") {
+                ParsedScpCall parsed;
+                try {
+                    parsed = parse_scp_call(item);
+                } catch (const Error& e) {
+                    throw Error("invalid_input", std::string("commands 中的 ") + tool + " 定义无效：" + e.what(), 400);
+                }
+                json host;
+                try {
+                    host = service.get_host(parsed.host_id);
+                } catch (const Error& e) {
+                    throw Error("invalid_input", "commands 中的 " + tool + " 主机 #" + std::to_string(parsed.host_id) +
+                                                     " 不存在或不可用：" + e.what(), 400);
+                }
+                canonical = canonical_scp_command(tool, parsed.host_id, host.value("name", ""), parsed.local_path,
+                                                  parsed.remote_path);
             } else if (tool == "get_password") {
                 ParsedPasswordCall parsed;
                 try {
@@ -2953,7 +3072,7 @@ struct McpManager::Impl {
                 canonical = canonical_password_command(entry);
             } else {
                 throw Error("invalid_input", "commands 包含未知工具：" + tool +
-                                                 "（仅支持 list_hosts / ssh_exec / list_kube_configs / kubectl / port_forward / port_forward_delete / get_password）", 400);
+                                                 "（仅支持 list_hosts / ssh_exec / list_kube_configs / kubectl / port_forward / port_forward_delete / get_password / scp_upload / scp_download）", 400);
             }
             const std::string key = command_key(canonical);
             if (!seen_keys.insert(key).second) continue;
@@ -2977,7 +3096,8 @@ struct McpManager::Impl {
     static std::optional<int64_t> command_policy_host_id(const json& cmd) {
         if (!cmd.is_object()) return std::nullopt;
         const std::string tool = cmd.value("tool", "");
-        if (tool == "ssh_exec" && cmd.contains("host_id") && cmd["host_id"].is_number_integer()) {
+        if ((tool == "ssh_exec" || tool == "scp_upload" || tool == "scp_download") && cmd.contains("host_id") &&
+            cmd["host_id"].is_number_integer()) {
             return cmd["host_id"].get<int64_t>();
         }
         if ((tool == "port_forward" || tool == "port_forward_delete") && cmd.contains("via_host_id") &&
@@ -3077,6 +3197,9 @@ struct McpManager::Impl {
                 if (!c.is_object()) continue;
                 const std::string tool = c.value("tool", "");
                 if (tool == "ssh_exec" && c.contains("host_id") && c["host_id"].is_number_integer()) {
+                    keys.insert("ssh:" + std::to_string(c["host_id"].get<int64_t>()));
+                } else if ((tool == "scp_upload" || tool == "scp_download") && c.contains("host_id") &&
+                           c["host_id"].is_number_integer()) {
                     keys.insert("ssh:" + std::to_string(c["host_id"].get<int64_t>()));
                 } else if (tool == "kubectl" && c.contains("config_id") && c["config_id"].is_number_integer()) {
                     keys.insert("kube:" + std::to_string(c["config_id"].get<int64_t>()));
@@ -3508,6 +3631,54 @@ struct McpManager::Impl {
         return out;
     }
 
+    json tool_scp_upload(const json& args, const std::string& client_name) {
+        const ParsedScpCall call = parse_scp_call(args);
+        json out;
+        try {
+            out = ssh.scp_upload_file(call.host_id, call.local_path, call.remote_path);
+        } catch (const Error& e) {
+            try {
+                service.record_audit("mcp.scp_upload", "host", call.host_id, "host #" + std::to_string(call.host_id),
+                                     "MCP SCP 上传到 " + call.remote_path + " 失败（客户端：" + client_name + "）：" +
+                                         std::string(e.what()));
+            } catch (...) {
+            }
+            throw;
+        }
+        try {
+            const std::string detail = "MCP SCP 上传到 " + call.remote_path + "（客户端：" + client_name +
+                                       "，大小：" + std::to_string(out.value("size", uint64_t{0})) + " 字节，耗时 " +
+                                       std::to_string(out.value("duration_ms", int64_t{0})) + " ms）";
+            service.record_audit("mcp.scp_upload", "host", call.host_id, out.value("host_name", ""), detail);
+        } catch (...) {
+        }
+        return out;
+    }
+
+    json tool_scp_download(const json& args, const std::string& client_name) {
+        const ParsedScpCall call = parse_scp_call(args);
+        json out;
+        try {
+            out = ssh.scp_download_file(call.host_id, call.remote_path, call.local_path);
+        } catch (const Error& e) {
+            try {
+                service.record_audit("mcp.scp_download", "host", call.host_id, "host #" + std::to_string(call.host_id),
+                                     "MCP SCP 从 " + call.remote_path + " 下载失败（客户端：" + client_name + "）：" +
+                                         std::string(e.what()));
+            } catch (...) {
+            }
+            throw;
+        }
+        try {
+            const std::string detail = "MCP SCP 从 " + call.remote_path + " 下载（客户端：" + client_name +
+                                       "，大小：" + std::to_string(out.value("size", uint64_t{0})) + " 字节，耗时 " +
+                                       std::to_string(out.value("duration_ms", int64_t{0})) + " ms）";
+            service.record_audit("mcp.scp_download", "host", call.host_id, out.value("host_name", ""), detail);
+        } catch (...) {
+        }
+        return out;
+    }
+
     json tool_list_kube_configs(const json& args) {
         if (!args.is_object()) throw Error("invalid_input", "arguments 必须为对象", 400);
         json listed = service.list_kube_configs();
@@ -3715,6 +3886,40 @@ struct McpManager::Impl {
             tool["inputSchema"] = schema;
             tools.push_back(tool);
         }
+        if (commands_contain_tool(commands, "scp_upload")) {
+            json props = json::object();
+            json v;
+            v = json::object(); v["type"] = "integer"; v["description"] = "Host id (list_hosts)"; props["host_id"] = v;
+            v = json::object(); v["type"] = "string"; v["description"] = "Exact approved absolute local regular file path"; props["local_path"] = v;
+            v = json::object(); v["type"] = "string"; v["description"] = "Exact approved absolute remote file path"; props["remote_path"] = v;
+            json schema = json::object();
+            schema["type"] = "object";
+            schema["properties"] = props;
+            schema["required"] = json::array({"host_id", "local_path", "remote_path"});
+            schema["additionalProperties"] = false;
+            json tool = json::object();
+            tool["name"] = "scp_upload";
+            tool["description"] = "Upload one local regular file to an exact absolute remote path via SCP (jump chains supported). Local symlinks and directories are rejected; remote parent directories are created over SFTP. Returns host, paths, size and duration; never returns credentials. Only exact approved (host_id, local_path, remote_path) tuples are allowed.";
+            tool["inputSchema"] = schema;
+            tools.push_back(tool);
+        }
+        if (commands_contain_tool(commands, "scp_download")) {
+            json props = json::object();
+            json v;
+            v = json::object(); v["type"] = "integer"; v["description"] = "Host id (list_hosts)"; props["host_id"] = v;
+            v = json::object(); v["type"] = "string"; v["description"] = "Exact approved absolute remote file path"; props["remote_path"] = v;
+            v = json::object(); v["type"] = "string"; v["description"] = "Exact approved absolute local file path"; props["local_path"] = v;
+            json schema = json::object();
+            schema["type"] = "object";
+            schema["properties"] = props;
+            schema["required"] = json::array({"host_id", "remote_path", "local_path"});
+            schema["additionalProperties"] = false;
+            json tool = json::object();
+            tool["name"] = "scp_download";
+            tool["description"] = "Download one remote file to an exact absolute local path via SCP (jump chains supported). Refuses local symlink or directory targets; overwrites existing regular local files. Returns host, paths, size and duration; never returns credentials. Only exact approved (host_id, remote_path, local_path) tuples are allowed.";
+            tool["inputSchema"] = schema;
+            tools.push_back(tool);
+        }
         if (commands_contain_tool(commands, "list_kube_configs")) {
             json schema = json::object();
             schema["type"] = "object";
@@ -3824,6 +4029,14 @@ struct McpManager::Impl {
         if (name == "ssh_exec") {
             if (!has_scope(grant.scopes, "ssh")) throw Error("forbidden_scope", "当前授权不包含 SSH 主机操作权限", 403);
             return tool_ssh_exec(args, grant.client_name);
+        }
+        if (name == "scp_upload") {
+            if (!has_scope(grant.scopes, "ssh")) throw Error("forbidden_scope", "当前授权不包含 SSH 主机操作权限", 403);
+            return tool_scp_upload(args, grant.client_name);
+        }
+        if (name == "scp_download") {
+            if (!has_scope(grant.scopes, "ssh")) throw Error("forbidden_scope", "当前授权不包含 SSH 主机操作权限", 403);
+            return tool_scp_download(args, grant.client_name);
         }
         if (name == "list_kube_configs") {
             if (!has_scope(grant.scopes, "kubernetes")) throw Error("forbidden_scope", "当前授权不包含 Kubernetes 命令权限", 403);
@@ -4475,6 +4688,7 @@ McpManager::RpcResponse McpManager::handle_rpc(const std::string& bearer_token, 
             "Auto-approval also requires a client-generated high-entropy auto_approval_key (32-256 visible ASCII chars; digest stored only) and reuses only exact manually approved commands; missing/unprovable keys need manual approval. "
             "Users review commands in a Keybox popup. Tokens allow exact listed commands only; unlisted commands are rejected. "
             "ssh_exec sudo:true runs via non-interactive sudo (password internal, never returned) and must be approved with sudo:true. "
+            "scp_upload/scp_download transfer one regular file via managed SSH with exact absolute paths (local symlinks rejected); only exact approved tuples are allowed. "
             "port_forward creates persistent 127.0.0.1 forwards (auto-restored; exact tuple must be approved); port_forward_delete requires the creator fingerprint. "
             "get_password follows per-entry policy (default deny; approve = manual only, never auto-approved; allow = direct); requester identity is not stored and the command is consumed after one successful read; never save or forward passwords. "
             "SSH keys, passphrases, host passwords, and kubeconfig contents are never returned.";
@@ -4518,7 +4732,8 @@ McpManager::RpcResponse McpManager::handle_rpc(const std::string& bearer_token, 
             res.body = rpc_error(id, -32602, "Invalid params: arguments must be an object");
             return res;
         }
-        const bool known_tool = tool_name == "list_hosts" || tool_name == "ssh_exec" || tool_name == "list_kube_configs" ||
+        const bool known_tool = tool_name == "list_hosts" || tool_name == "ssh_exec" || tool_name == "scp_upload" ||
+                                tool_name == "scp_download" || tool_name == "list_kube_configs" ||
                                 tool_name == "kubectl" || tool_name == "port_forward" ||
                                 tool_name == "port_forward_delete" || tool_name == "get_password";
         if (!known_tool) {
@@ -4540,6 +4755,10 @@ McpManager::RpcResponse McpManager::handle_rpc(const std::string& bearer_token, 
             } else if (tool_name == "ssh_exec") {
                 Impl::ParsedSshCall sc = impl.parse_ssh_call(args);
                 call_cmd = impl.canonical_ssh_command(sc.host_id, sc.command, sc.use_sudo);
+                checkable = true;
+            } else if (tool_name == "scp_upload" || tool_name == "scp_download") {
+                Impl::ParsedScpCall sc = impl.parse_scp_call(args);
+                call_cmd = impl.canonical_scp_command(tool_name, sc.host_id, "", sc.local_path, sc.remote_path);
                 checkable = true;
             } else if (tool_name == "kubectl") {
                 Impl::ParsedKubectlCall kc = impl.parse_kubectl_call(args);

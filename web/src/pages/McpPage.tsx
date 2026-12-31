@@ -62,6 +62,8 @@ function maskToken(token: string): string {
 const TOOL_DOCS: { name: string; scope: 'ssh' | 'kubernetes' | 'password'; desc: string }[] = [
   { name: 'list_hosts', scope: 'ssh', desc: '列出已登记的远程主机连接元数据（可按 standard / kubernetes 过滤），不包含密钥、密码或指纹；三层授权策略全部为禁止的主机会从结果中隐藏；需在授权命令列表中包含本工具。' },
   { name: 'ssh_exec', scope: 'ssh', desc: '使用 Keybox 托管凭据在多级跳板链主机上执行非交互命令；仅允许执行授权命令列表中明确列出的主机 + 命令文本。' },
+  { name: 'scp_upload', scope: 'ssh', desc: '通过 SCP 将本机单个普通文件上传到远程主机绝对路径（支持多级跳板链）；本地符号链接与目录会被拒绝，上传前经 SFTP 创建远端父目录；仅允许执行授权命令列表中明确列出的主机 + 本机路径 + 远程路径，不返回任何凭据。' },
+  { name: 'scp_download', scope: 'ssh', desc: '通过 SCP 将远程主机单个文件下载到本机绝对路径（支持多级跳板链）；拒绝写入本机符号链接或目录目标，覆盖已有普通文件；仅允许执行授权命令列表中明确列出的主机 + 远程路径 + 本机路径，不返回任何凭据。' },
   { name: 'port_forward', scope: 'ssh', desc: '建立持久 SSH 本地端口映射（仅监听 127.0.0.1），支持多级跳板链；映射持久化，网络中断、应用重启后自动恢复；创建者请求者指纹会记录在映射上，仅允许授权列表中明确列出的映射。' },
   { name: 'port_forward_delete', scope: 'ssh', desc: '删除指定的持久 SSH 本地端口映射并停止隧道；只有创建该映射的同一请求者指纹（创建者）才能删除，其他客户端或未记录创建者的映射会被拒绝。' },
   { name: 'list_kube_configs', scope: 'kubernetes', desc: '列出保险库中的 kubeconfig 摘要（上下文、集群数量等），不返回正文或凭据；需在授权命令列表中包含本工具。' },

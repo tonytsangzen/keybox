@@ -75,14 +75,14 @@ export function UiLockScreen({ status, onUnlocked, onVaultLocked }: Props) {
         <h1>主界面已锁定</h1>
         <p className="ui-lock-desc">
           为保护屏幕内容，主界面已自动锁定。保险库仍在后台保持解锁，
-          <strong>已授权的 MCP 调用继续运行</strong>；锁屏期间不会弹出 MCP 授权窗口，也不会自动批准新请求，请先解锁主界面后再处理。
+          <strong>已授权的 MCP 调用继续运行</strong>，安全策略「允许」与请求者指纹自动授权规则命中的新请求仍会自动放行；需人工确认的请求只进入待处理队列，解锁后再处理。
         </p>
         <div className="ui-lock-badge">
-          <ShieldCheck size={14} /> 已授权 MCP 调用保持运行 · 新授权需解锁
+          <ShieldCheck size={14} /> 已授权与自动审批保持运行 · 人工审批需解锁
         </div>
         {(status.mcp_pending_requests ?? 0) > 0 && (
           <Alert kind="warning" className="ui-lock-pending">
-            <strong>有 {status.mcp_pending_requests} 个 MCP 授权请求等待处理</strong>
+            <strong>有 {status.mcp_pending_requests} 个 MCP 授权请求等待人工确认</strong>
             <div>为避免在锁定状态下误授权，请先使用主密码或 Touch ID 解锁主界面，再核对命令列表并允许或拒绝。</div>
           </Alert>
         )}

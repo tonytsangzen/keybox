@@ -294,7 +294,7 @@ export function McpApprovalGate({ unlocked, onChanged, onPendingChange }: Props)
             <ShieldAlert size={15} />
             <span className="mcp-auto-rule-text">
               <strong>密码箱获取需人工确认</strong>
-              <span>默认禁止访问；当前条目授权策略为「审批」（或界面锁定时的「允许」）。审批模式不能开启自动授权，请求者身份不落盘、不记录，获取成功后对应授权命令立即失效。</span>
+              <span>默认禁止访问；当前条目授权策略为「审批」。审批模式不能开启自动授权，请求者身份不落盘、不记录，获取成功后对应授权命令立即失效。</span>
             </span>
           </div>
         ) : (

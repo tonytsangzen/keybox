@@ -34,9 +34,11 @@ Only tools included in the approved command list are available through `/mcp`:
 
 - `list_hosts` — host metadata filtered by optional `kind`.
 - `ssh_exec` — exact match on `host_id`, command text, and `sudo` flag.
+- `scp_upload` / `scp_download` — single regular-file SCP transfer with exact `host_id`, `local_path`, and absolute `remote_path` match; jump chains supported, local symlink / directory targets rejected (upload requires SFTP + SCP; download requires SCP).
 - `list_kube_configs` — kubeconfig summaries without secret bodies.
 - `kubectl` — exact match on resolved `config_id` and argument array.
 - `port_forward` / `port_forward_delete` — persistent loopback forwarding, with creator-only deletion.
+- `get_password` — password-vault retrieval governed by per-entry policy (`allow` / `approve` / `deny`).
 
 Unauthorized tools return `-32002`; commands outside the allowlist return `-32004` without execution.
 

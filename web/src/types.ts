@@ -693,7 +693,16 @@ export interface KubeExportResult {
 }
 
 export type McpScope = 'ssh' | 'kubernetes' | 'password';
-export type McpToolName = 'list_hosts' | 'ssh_exec' | 'list_kube_configs' | 'kubectl' | 'port_forward' | 'port_forward_delete' | 'get_password';
+export type McpToolName =
+  | 'list_hosts'
+  | 'ssh_exec'
+  | 'scp_upload'
+  | 'scp_download'
+  | 'list_kube_configs'
+  | 'kubectl'
+  | 'port_forward'
+  | 'port_forward_delete'
+  | 'get_password';
 
 export interface McpCommand {
   tool: McpToolName;
@@ -711,6 +720,8 @@ export interface McpCommand {
   local_port?: number;
   remote_host?: string;
   remote_port?: number;
+  local_path?: string;
+  remote_path?: string;
   name?: string;
   account?: string;
   auto_start?: boolean;

@@ -4031,6 +4031,179 @@ json SshClientManager::exec_command(int64_t host_id, const std::string& command,
     return result;
 }
 
+json SshClientManager::scp_upload_file(int64_t host_id, const std::string& local_path,
+                                       const std::string& remote_path) {
+    Impl& impl = *impl_;
+    if (host_id <= 0) throw Error("invalid_input", "host_id 必须为正整数", 400);
+    if (local_path.empty() || local_path.size() > 4096 || remote_path.empty() || remote_path.size() > 4096) {
+        throw Error("invalid_input", "本地或远程路径无效（长度需为 1–4096 字节）", 400);
+    }
+    for (unsigned char c : local_path) {
+        if (c < 0x20 || c == 0x7f) throw Error("invalid_input", "本地路径包含控制字符", 400);
+    }
+    for (unsigned char c : remote_path) {
+        if (c < 0x20 || c == 0x7f) throw Error("invalid_input", "远程路径包含控制字符", 400);
+    }
+    if (local_path.back() == '/' || local_path.back() == '\\') {
+        throw Error("invalid_input", "本地路径必须为文件路径", 400);
+    }
+    fs::path lp(local_path);
+    if (!lp.is_absolute()) throw Error("invalid_input", "本地路径必须为绝对路径", 400);
+    lp = lp.lexically_normal();
+    std::error_code ec;
+    auto lst = fs::symlink_status(lp, ec);
+    if (ec || lst.type() == fs::file_type::not_found) {
+        throw Error("local_path_error", "本地文件不存在：" + lp.string(), 404);
+    }
+    if (fs::is_symlink(lst)) throw Error("local_path_error", "不支持上传符号链接：" + lp.string(), 400);
+    if (!fs::is_regular_file(lst)) throw Error("local_path_error", "只能上传普通文件：" + lp.string(), 400);
+    if (remote_path.front() != '/' || remote_path.back() == '/' || remote_path.back() == '\\') {
+        throw Error("invalid_input", "远程目标必须为绝对文件路径", 400);
+    }
+    const std::string rp = normalize_remote("/", remote_path);
+    if (rp.empty() || rp == "/") throw Error("invalid_input", "远程目标必须为文件路径", 400);
+
+    const auto start_tp = std::chrono::steady_clock::now();
+    std::vector<HostCredentials> chain = impl.service.host_connection_chain(host_id);
+    HostRow host = chain.back().host;
+    Conn conn;
+    try {
+        conn = open_connection(chain, impl.service, kConnectTimeoutMs);
+    } catch (...) {
+        for (auto& c : chain) zero_creds(c);
+        throw;
+    }
+    for (auto& c : chain) zero_creds(c);
+
+    LIBSSH2_SFTP* sftp = nullptr;
+    auto cleanup = [&]() {
+        if (sftp) {
+            libssh2_sftp_shutdown(sftp);
+            sftp = nullptr;
+        }
+        close_conn(conn);
+    };
+    try {
+        sftp = libssh2_sftp_init(conn.session);
+        if (!sftp) throw Error("sftp_error", "无法启动 SFTP 子系统：" + ssh_error_text(conn.session), 502);
+        TransferJob job;
+        job.direction = "upload";
+        job.host_id = host.id;
+        job.host_name = host.name;
+        job.remote_dir = parent_remote(rp);
+        TransferItem item;
+        item.name = basename_remote(rp);
+        item.local_path = lp.string();
+        item.remote_path = rp;
+        item.mode = 0644;
+        item.mtime = now_s();
+        item.status = "running";
+        job.items.push_back(item);
+        std::string err;
+        bool canceled = false;
+        if (!impl.do_upload(conn.session, sftp, job, job.items[0], err, canceled)) {
+            throw Error("ssh_error", err.empty() ? "SCP 上传失败" : err, 502);
+        }
+        const uint64_t size = job.items[0].size;
+        cleanup();
+        json out;
+        out["host_id"] = host.id;
+        out["host_name"] = host.name;
+        out["direction"] = "upload";
+        out["local_path"] = lp.string();
+        out["remote_path"] = rp;
+        out["size"] = size;
+        out["bytes_transferred"] = size;
+        out["duration_ms"] = static_cast<int64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count());
+        return out;
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+}
+
+json SshClientManager::scp_download_file(int64_t host_id, const std::string& remote_path,
+                                         const std::string& local_path) {
+    Impl& impl = *impl_;
+    if (host_id <= 0) throw Error("invalid_input", "host_id 必须为正整数", 400);
+    if (local_path.empty() || local_path.size() > 4096 || remote_path.empty() || remote_path.size() > 4096) {
+        throw Error("invalid_input", "本地或远程路径无效（长度需为 1–4096 字节）", 400);
+    }
+    for (unsigned char c : local_path) {
+        if (c < 0x20 || c == 0x7f) throw Error("invalid_input", "本地路径包含控制字符", 400);
+    }
+    for (unsigned char c : remote_path) {
+        if (c < 0x20 || c == 0x7f) throw Error("invalid_input", "远程路径包含控制字符", 400);
+    }
+    if (local_path.back() == '/' || local_path.back() == '\\') {
+        throw Error("invalid_input", "本地目标必须为文件路径", 400);
+    }
+    if (remote_path.front() != '/' || remote_path.back() == '/' || remote_path.back() == '\\') {
+        throw Error("invalid_input", "远程源必须为绝对文件路径", 400);
+    }
+    const std::string rp = normalize_remote("/", remote_path);
+    if (rp.empty() || rp == "/") throw Error("invalid_input", "远程源必须为文件路径", 400);
+    fs::path lp(local_path);
+    if (!lp.is_absolute()) throw Error("invalid_input", "本地路径必须为绝对路径", 400);
+    lp = lp.lexically_normal();
+    std::error_code ec;
+    auto lst = fs::symlink_status(lp, ec);
+    if (!ec) {
+        if (fs::is_symlink(lst)) throw Error("local_path_error", "目标路径是符号链接，拒绝写入：" + lp.string(), 400);
+        if (fs::is_directory(lst)) throw Error("local_path_error", "目标路径是目录：" + lp.string(), 400);
+    }
+
+    const auto start_tp = std::chrono::steady_clock::now();
+    std::vector<HostCredentials> chain = impl.service.host_connection_chain(host_id);
+    HostRow host = chain.back().host;
+    Conn conn;
+    try {
+        conn = open_connection(chain, impl.service, kConnectTimeoutMs);
+    } catch (...) {
+        for (auto& c : chain) zero_creds(c);
+        throw;
+    }
+    for (auto& c : chain) zero_creds(c);
+
+    auto cleanup = [&]() { close_conn(conn); };
+    try {
+        TransferJob job;
+        job.direction = "download";
+        job.host_id = host.id;
+        job.host_name = host.name;
+        job.local_dir = lp.parent_path().string();
+        TransferItem item;
+        item.name = lp.filename().string();
+        item.local_path = lp.string();
+        item.remote_path = rp;
+        item.mtime = now_s();
+        item.status = "running";
+        job.items.push_back(item);
+        std::string err;
+        bool canceled = false;
+        if (!impl.do_download(conn.session, job, job.items[0], err, canceled)) {
+            throw Error("ssh_error", err.empty() ? "SCP 下载失败" : err, 502);
+        }
+        const uint64_t size = job.items[0].size;
+        cleanup();
+        json out;
+        out["host_id"] = host.id;
+        out["host_name"] = host.name;
+        out["direction"] = "download";
+        out["local_path"] = lp.string();
+        out["remote_path"] = rp;
+        out["size"] = size;
+        out["bytes_transferred"] = size;
+        out["duration_ms"] = static_cast<int64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count());
+        return out;
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+}
+
 json SshClientManager::list_local(const std::string& path) {
     return impl_->list_local(path);
 }

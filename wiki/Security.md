@@ -39,7 +39,7 @@ Directory `0700`, database `keybox.db` `0600`, WAL enabled, `PRAGMA secure_delet
 ## Two-Level Locking
 
 - **Lock Vault** (`POST /api/vault/lock`): erases master key, closes SSH/Pod sessions and tunnels, revokes MCP grants and persisted rules.
-- **Lock UI** (`POST /api/ui/lock`): hides main UI only; vault stays unlocked, authorized MCP calls continue; new authorization requests become pending without dialog or auto-approval; management APIs return 423 `ui_locked`.
+- **Lock UI** (`POST /api/ui/lock`): hides main UI only; vault stays unlocked, authorized MCP calls continue; allow security policies and requester-fingerprint auto-approval rules continue to auto-approve new requests, while requests needing manual approval become pending without a dialog; management APIs return 423 `ui_locked`.
 - Idle auto-lock (`auto_lock_seconds`, default 900; 0 disables).
 - Touch ID unlock on macOS for both UI and vault (wrapping key stored in login keychain; 32-byte wrapper ciphertext stored in DB meta).
 
@@ -49,7 +49,7 @@ Directory `0700`, database `keybox.db` `0600`, WAL enabled, `PRAGMA secure_delet
 - Modified deployment files are kept with warnings; forced removal deletes only regular files.
 - HTTP binds `127.0.0.1` only; `/api/*` checks `X-Keybox-Token` and `Host`; strict CSP (`default-src 'self'`).
 - Activity log, request audit log, and errors never contain keys, passphrases, passwords, tokens, raw requester fingerprints, or kubeconfig contents; payloads are recursively redacted and credential patterns replaced with `[REDACTED]`.
-- MCP endpoint rejects browser `Origin` / `Sec-Fetch-Site`, requires JSON content type, and enforces command allowlists on every tool call.
+- MCP endpoint rejects browser `Origin` / `Sec-Fetch-Site`, requires JSON content type, and enforces command allowlists on every tool call; MCP SCP tools require exact absolute paths, reject local symlink / directory targets, and never return credentials or file contents in audit logs.
 
 ## Reporting Vulnerabilities
 

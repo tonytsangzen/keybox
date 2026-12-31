@@ -27,7 +27,7 @@ node tests/e2e_api.mjs
 - **Hosts and configuration** — `~/.ssh/config` (including `Include`) and `known_hosts` parsing, host import, groups, activity status, probe persistence, system proxy rules, jump-host chains up to 8 levels with cycle rejection, sudo password behavior.
 - **Built-in SSH stack** — real temporary `sshd` tests for in-memory key auth, PTY and SSE streaming, TOFU and host-key mismatch, SFTP, SCP batch transfers, jump chains, public-key deployment, port forwarding, and MCP creator-only deletion checks.
 - **Kubernetes** — kubeconfig summary and structured YAML / JSON round-trip editing, reference validation, cluster jump tunnels, Pods parsing, built-in Pod terminal sessions, temporary kubeconfig `0600` cleanup.
-- **MCP** — command allowlist validation and normalization, approval / expiry / revocation, token auth, exact `ssh_exec` and `kubectl` matching, risk hints, requester fingerprint auto-approval rules, cross-restart persistence without raw secrets.
+- **MCP** — command allowlist validation and normalization, approval / expiry / revocation, token auth, exact `ssh_exec` and `kubectl` matching, single-file SCP upload/download exact path matching, symlink rejection and jump-chain transfer, risk hints, requester fingerprint auto-approval rules, cross-restart persistence without raw secrets.
 - **Audit and redaction** — activity and request logs exclude secrets, raw fingerprints, tokens, kubeconfig contents, and passwords.
 
 ### HTTP API End-to-End Tests

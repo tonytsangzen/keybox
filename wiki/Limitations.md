@@ -52,6 +52,7 @@ Full list: `docs/limitations.md`.
 - Risk hints are heuristic (shell tokenization / keywords; kubectl lexical subcommands), may false-positive or miss, are advisory only, and do not block execution.
 - Raw tokens / raw fingerprints never touch disk (only encrypted tokens and irreversible digests); offline digest comparison is possible by local DB readers, so use high-entropy fingerprints.
 - MCP sudo is non-interactive (`sudo -S` / `sudo -n`); no TTY, one-time passwords, or MFA.
+- MCP `scp_upload` / `scp_download` transfer one regular local file per call with exact absolute paths; upload needs SFTP + SCP (rejects local symlinks/directories), download needs SCP (refuses local symlink/directory targets, overwrites regular files); transfers are synchronous and audit logs omit local paths and file contents.
 
 ## UI and AI
 

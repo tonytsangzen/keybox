@@ -5273,6 +5273,146 @@ void test_mcp() {
         CHECK(saw_ssh_exec);
     }
 
+    // ---- scp_upload / scp_download: exact path whitelist, jump chains, symlink protection ----
+    {
+        const std::string payload = "mcp-scp-payload-0123456789\n";
+        fs::path local_up = fx.tmp.path / "mcp-scp-upload.txt";
+        write_text(local_up, payload);
+        fs::path remote_target = sshd.tmp.path / "mcp-scp-remote" / "nested" / "uploaded.txt";
+        fs::path local_down = fx.tmp.path / "mcp-scp-downloaded.txt";
+        json scp_req = mcp_create(mgr, {{"client_name", "scp-agent"},
+                                        {"commands", json::array({
+                                                         json{{"tool", "scp_upload"},
+                                                              {"host_id", host_id},
+                                                              {"local_path", local_up.string()},
+                                                              {"remote_path", remote_target.string()}},
+                                                         json{{"tool", "scp_download"},
+                                                              {"host_id", jump_target_id},
+                                                              {"remote_path", remote_target.string()},
+                                                              {"local_path", local_down.string()}},
+                                                     })},
+                                        {"duration_seconds", 600}});
+        CHECK_EQ(scp_req["commands"].size(), static_cast<size_t>(2));
+        CHECK_EQ(scp_req["scopes"].size(), static_cast<size_t>(1));
+        CHECK_EQ(scp_req["scopes"][0].get<std::string>(), std::string("ssh"));
+        CHECK(!scp_req["commands"][0].contains("host_name"));
+        CHECK_EQ(scp_req["commands"][0]["local_path"].get<std::string>(), local_up.string());
+        CHECK_EQ(scp_req["risk"]["level"].get<std::string>(), std::string("high"));
+        bool saw_scp_up_risk = false;
+        bool saw_scp_down_risk = false;
+        for (const auto& r : scp_req["risk"]["reasons"]) {
+            if (r.value("code", "") == "scp_upload") saw_scp_up_risk = true;
+            if (r.value("code", "") == "scp_download") saw_scp_down_risk = true;
+        }
+        CHECK(saw_scp_up_risk);
+        CHECK(saw_scp_down_risk);
+        CHECK_THROWS_CODE(mcp_create(mgr, {{"client_name", "scp-bad"},
+                                           {"commands", json::array({{{"tool", "scp_upload"},
+                                                                      {"host_id", host_id},
+                                                                      {"local_path", "relative.txt"},
+                                                                      {"remote_path", remote_target.string()}}})},
+                                           {"duration_seconds", 600}}),
+                          "invalid_input");
+        CHECK_THROWS_CODE(mcp_create(mgr, {{"client_name", "scp-bad"},
+                                           {"commands", json::array({{{"tool", "scp_download"},
+                                                                      {"host_id", host_id},
+                                                                      {"remote_path", "relative.txt"},
+                                                                      {"local_path", local_down.string()}}})},
+                                           {"duration_seconds", 600}}),
+                          "invalid_input");
+        CHECK_THROWS_CODE(mcp_create(mgr, {{"client_name", "scp-bad"},
+                                           {"commands", json::array({{{"tool", "scp_upload"},
+                                                                      {"host_id", 999999},
+                                                                      {"local_path", local_up.string()},
+                                                                      {"remote_path", remote_target.string()}}})},
+                                           {"duration_seconds", 600}}),
+                          "invalid_input");
+        mgr.deny_request(scp_req["request_id"].get<std::string>());
+        json scp_approved = mcp_create(mgr, {{"client_name", "scp-agent"},
+                                             {"commands", json::array({
+                                                              json{{"tool", "scp_upload"},
+                                                                   {"host_id", host_id},
+                                                                   {"local_path", local_up.string()},
+                                                                   {"remote_path", remote_target.string()}},
+                                                              json{{"tool", "scp_download"},
+                                                                   {"host_id", jump_target_id},
+                                                                   {"remote_path", remote_target.string()},
+                                                                   {"local_path", local_down.string()}},
+                                                          })},
+                                             {"duration_seconds", 600}});
+        std::string scp_rid = scp_approved["request_id"].get<std::string>();
+        json scp_ap = mgr.approve_request(scp_rid, json::object());
+        std::string scp_token = scp_ap["grant"]["token"].get<std::string>();
+        auto scp_tools = mgr.handle_rpc(scp_token, {{"jsonrpc", "2.0"}, {"id", 8}, {"method", "tools/list"}});
+        bool has_up_tool = false;
+        bool has_down_tool = false;
+        for (const auto& t : scp_tools.body["result"]["tools"]) {
+            if (t["name"] == "scp_upload") has_up_tool = true;
+            if (t["name"] == "scp_download") has_down_tool = true;
+        }
+        CHECK(has_up_tool);
+        CHECK(has_down_tool);
+
+        auto up_res = call_tool(scp_token, "scp_upload",
+                                {{"host_id", host_id},
+                                 {"local_path", local_up.string()},
+                                 {"remote_path", remote_target.string()}});
+        CHECK_EQ(up_res.body["result"]["isError"].get<bool>(), false);
+        json up_out = json::parse(tool_text(up_res));
+        CHECK_EQ(up_out["direction"].get<std::string>(), std::string("upload"));
+        CHECK_EQ(up_out["size"].get<uint64_t>(), static_cast<uint64_t>(payload.size()));
+        CHECK_EQ(read_text(remote_target), payload);
+
+        auto down_res = call_tool(scp_token, "scp_download",
+                                  {{"host_id", jump_target_id},
+                                   {"remote_path", remote_target.string()},
+                                   {"local_path", local_down.string()}});
+        CHECK_EQ(down_res.body["result"]["isError"].get<bool>(), false);
+        json down_out = json::parse(tool_text(down_res));
+        CHECK_EQ(down_out["direction"].get<std::string>(), std::string("download"));
+        CHECK_EQ(read_text(local_down), payload);
+
+        auto wrong_path = call_tool(scp_token, "scp_upload",
+                                    {{"host_id", host_id},
+                                     {"local_path", (fx.tmp.path / "other.txt").string()},
+                                     {"remote_path", remote_target.string()}});
+        CHECK(wrong_path.body.contains("error"));
+        CHECK_EQ(wrong_path.body["error"]["code"].get<int>(), -32004);
+        auto wrong_host = call_tool(scp_token, "scp_upload",
+                                    {{"host_id", jump_target_id},
+                                     {"local_path", local_up.string()},
+                                     {"remote_path", remote_target.string()}});
+        CHECK(wrong_host.body.contains("error"));
+        CHECK_EQ(wrong_host.body["error"]["code"].get<int>(), -32004);
+
+        json sym_req = mcp_create(mgr, {{"client_name", "scp-symlink-agent"},
+                                        {"commands", json::array({{{"tool", "scp_upload"},
+                                                                   {"host_id", host_id},
+                                                                   {"local_path", (fx.tmp.path / "mcp-scp-link.txt").string()},
+                                                                   {"remote_path", (sshd.tmp.path / "mcp-scp-remote" / "link.txt").string()}}})},
+                                        {"duration_seconds", 600}});
+        fs::path symlink_path = fx.tmp.path / "mcp-scp-link.txt";
+        fs::create_symlink(local_up, symlink_path);
+        json sym_ap = mgr.approve_request(sym_req["request_id"].get<std::string>(), json::object());
+        auto sym_res = call_tool(sym_ap["grant"]["token"].get<std::string>(), "scp_upload",
+                                 {{"host_id", host_id},
+                                  {"local_path", symlink_path.string()},
+                                  {"remote_path", (sshd.tmp.path / "mcp-scp-remote" / "link.txt").string()}});
+        CHECK_EQ(sym_res.body["result"]["isError"].get<bool>(), true);
+        CHECK(tool_text(sym_res).find("local_path_error") != std::string::npos);
+        CHECK(tool_text(sym_res).find("符号链接") != std::string::npos);
+
+        json audit = fx.svc->list_audit(200);
+        bool saw_scp_up = false;
+        bool saw_scp_down = false;
+        for (const auto& e : audit["entries"]) {
+            if (e["action"] == "mcp.scp_upload") saw_scp_up = true;
+            if (e["action"] == "mcp.scp_download") saw_scp_down = true;
+        }
+        CHECK(saw_scp_up);
+        CHECK(saw_scp_down);
+    }
+
     // ---- kubernetes scope: explicit commands, resolution, kubectl whitelist ----
     std::string kube_token;
     std::string kube_grant_id;

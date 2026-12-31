@@ -5,7 +5,8 @@ import { formatTtl } from '../lib/format';
 
 export function commandScope(tool: McpToolName): 'ssh' | 'kubernetes' | 'password' {
   if (tool === 'get_password') return 'password';
-  return tool === 'ssh_exec' || tool === 'list_hosts' || tool === 'port_forward' || tool === 'port_forward_delete'
+  return tool === 'ssh_exec' || tool === 'scp_upload' || tool === 'scp_download' || tool === 'list_hosts' ||
+    tool === 'port_forward' || tool === 'port_forward_delete'
     ? 'ssh'
     : 'kubernetes';
 }
@@ -18,6 +19,10 @@ export function commandSummary(cmd: McpCommand): string {
       return 'list_kube_configs · 列出 kubeconfig 摘要';
     case 'ssh_exec':
       return `${cmd.sudo ? 'sudo ' : ''}ssh_exec 主机 #${cmd.host_id}${cmd.host_name ? `（${cmd.host_name}）` : ''}：${cmd.command ?? ''}`;
+    case 'scp_upload':
+      return `scp_upload 主机 #${cmd.host_id}${cmd.host_name ? `（${cmd.host_name}）` : ''}：${cmd.local_path ?? '?'} → ${cmd.remote_path ?? '?'}`;
+    case 'scp_download':
+      return `scp_download 主机 #${cmd.host_id}${cmd.host_name ? `（${cmd.host_name}）` : ''}：${cmd.remote_path ?? '?'} → ${cmd.local_path ?? '?'}`;
     case 'kubectl': {
       const cfg = cmd.config_name || (cmd.config_id != null ? `#${cmd.config_id}` : '');
       return `kubectl ${cfg ? `[${cfg}] ` : ''}${(cmd.args ?? []).join(' ')}`;
@@ -131,6 +136,23 @@ export function McpCommandList({ commands, compact, riskReasons }: Props) {
                     {riskTag}
                   </div>
                   <code className="mcp-cmd-code">{cmd.command}</code>
+                </>
+              )}
+              {(cmd.tool === 'scp_upload' || cmd.tool === 'scp_download') && (
+                <>
+                  <div className="mcp-cmd-head">
+                    <code>{cmd.tool}</code>
+                    <span className="mcp-cmd-target">
+                      主机 #{cmd.host_id}
+                      {cmd.host_name ? ` · ${cmd.host_name}` : ''}
+                    </span>
+                    {riskTag}
+                  </div>
+                  <code className="mcp-cmd-code">
+                    {cmd.tool === 'scp_upload'
+                      ? `${cmd.local_path ?? '?'} → ${cmd.remote_path ?? '?'}（单文件 SCP 上传）`
+                      : `${cmd.remote_path ?? '?'} → ${cmd.local_path ?? '?'}（单文件 SCP 下载）`}
+                  </code>
                 </>
               )}
               {cmd.tool === 'kubectl' && (

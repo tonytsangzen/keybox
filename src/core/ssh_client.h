@@ -78,6 +78,12 @@ public:
     nlohmann::json list_transfers(const std::string& id);
     nlohmann::json cancel_transfer(const std::string& id, const std::string& job_id);
 
+    // ---- synchronous single-file SCP transfers (used by MCP controlled tools) ----
+    nlohmann::json scp_upload_file(int64_t host_id, const std::string& local_path,
+                                   const std::string& remote_path);
+    nlohmann::json scp_download_file(int64_t host_id, const std::string& remote_path,
+                                     const std::string& local_path);
+
     // ---- local files ----
     nlohmann::json list_local(const std::string& path);
 

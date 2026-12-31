@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **MCP SCP file transfer**: added controlled `scp_upload` / `scp_download` MCP tools for single regular files with exact host and absolute path allowlists, jump-chain support, symlink/directory protection, high-risk hints, and `mcp.scp_upload` / `mcp.scp_download` audit events.
+
 ## [1.0.0] - 2026-12-30
 
 First public release.

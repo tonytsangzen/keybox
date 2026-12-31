@@ -36,7 +36,7 @@ For full behavior and constraints see `docs/features.md`.
 
 ## MCP and AI
 
-- Standalone fixed-port Streamable HTTP MCP endpoint with explicit command allowlists, duration limits, and in-app approval dialogs.
+- Standalone fixed-port Streamable HTTP MCP endpoint with explicit command allowlists (SSH commands, single-file SCP upload/download, kubectl, port forwarding, password retrieval), duration limits, and in-app approval dialogs.
 - Heuristic risk hints and optional AI security pre-review; requester fingerprint + proof-key auto-approval rules with command and device scopes.
 - Mainstream agent config injection (Claude Code, Qoder, Cursor, VS Code, Copilot CLI, Windsurf, Gemini CLI, Codex CLI).
 - OpenAI-compatible LLM config and terminal AI assistant with `execute_command` tool calls and security gates.
